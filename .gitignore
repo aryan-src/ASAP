@@ -2,7 +2,9 @@
 .env
 backend/.env
 *.env
-*.env.*
+.env.*
+!.env.example
+!backend/.env.example
 *.json.secret
 *firebase*.json
 *service_account*.json
