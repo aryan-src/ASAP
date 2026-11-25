@@ -3,15 +3,17 @@ import io
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.main import app, incidents_db
+from backend import db
+from backend.main import app
 
 
 @pytest.fixture(autouse=True)
-def clean_db():
-    """Clear in-memory database before every test."""
-    incidents_db.clear()
+def clean_db(monkeypatch):
+    """Force isolated in-memory mode and clear local database before every test."""
+    monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
+    db.local_incidents_db.clear()
     yield
-    incidents_db.clear()
+    db.local_incidents_db.clear()
 
 
 client = TestClient(app)
@@ -75,6 +77,15 @@ def test_audio_upload_verified_hash():
     assert data["status"] == "saved"
     assert data["chunk_index"] == 1
     assert data["hash_verified"] is True
+
+    # 3. Verify active endpoint returns nested audio_evidence
+    active_resp = client.get("/api/v1/sos/active")
+    assert active_resp.status_code == 200
+    active_list = active_resp.json()
+    assert len(active_list) == 1
+    assert len(active_list[0]["audio_evidence"]) == 1
+    assert active_list[0]["audio_evidence"][0]["chunk_index"] == 1
+    assert active_list[0]["audio_evidence"][0]["hash_verified"] is True
 
 
 def test_audio_upload_tampered_hash_fails_verification():

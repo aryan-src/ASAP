@@ -1,13 +1,15 @@
+from contextlib import asynccontextmanager
 import hashlib
+import logging
 import random
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import List, Optional
 import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.geo_math import find_nearby_sanctuaries
+from backend import db, redis_geo
 from backend.schemas import (
     AudioUploadResponse,
     IncidentActiveResponse,
@@ -18,10 +20,27 @@ from backend.schemas import (
     SOSTriggerResponse,
 )
 
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Seed active sanctuaries into Upstash Redis GEO on server boot."""
+    try:
+        sanctuaries_map = db.get_sanctuaries_map()
+        seeded = redis_geo.seed_sanctuaries_redis(list(sanctuaries_map.values()))
+        if seeded:
+            logger.info("Seeded %d sanctuaries into Upstash Redis GEO.", seeded)
+    except Exception as exc:
+        logger.warning("Startup Redis GEO seed skipped (%s).", exc)
+    yield
+
+
 app = FastAPI(
     title="ASAP Campus SOS API",
     description="Campus Safety and Emergency Response Backend",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # Enable CORS so local web dashboards and mobile clients can communicate
@@ -32,9 +51,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# In-memory storage for Phase 1 Step 3 local testing
-incidents_db: Dict[str, dict] = {}
 
 # High-contrast colors and phonetic words for 10-meter Visual OTP handshake
 OTP_COLORS = [
@@ -49,12 +65,6 @@ OTP_COLORS = [
 
 OTP_ADJECTIVES = ["AMBER", "BLUE", "CRIMSON", "GOLDEN", "JADE", "SILVER", "SOLAR", "RAPID"]
 OTP_NOUNS = ["FALCON", "BEACON", "EAGLE", "TIGER", "SHIELD", "HARBOR", "ORBIT", "ARROW"]
-
-# Mock student profiles for demo/testing
-MOCK_USERS = {
-    "STU_101": {"full_name": "Student A", "real_pin": "1234", "duress_pin": "9999"},
-    "STU_102": {"full_name": "Student B", "real_pin": "1234", "duress_pin": "9999"},
-}
 
 
 def generate_visual_otp():
@@ -75,15 +85,16 @@ def health_check():
     tags=["SOS"],
 )
 def trigger_sos(payload: SOSTriggerRequest):
-    # Incident ID generation
     incident_id = f"INC_{uuid.uuid4().hex[:8].upper()}"
 
-    # Query nearest safe haven (stationary havens use min_radius_m=0)
-    nearby_havens = find_nearby_sanctuaries(
+    # Load sanctuary metadata and query Redis GEO (<10ms) with Haversine fallback
+    sanctuary_lookup = db.get_sanctuaries_map()
+    nearby_havens = redis_geo.find_nearby_sanctuaries_redis(
         lat=payload.latitude,
         lon=payload.longitude,
         max_radius_m=500.0,
         min_radius_m=0.0,
+        sanctuary_lookup=sanctuary_lookup,
     )
 
     nearest_haven_obj: Optional[NearestHavenResponse] = None
@@ -102,17 +113,17 @@ def trigger_sos(payload: SOSTriggerRequest):
 
     otp_color, otp_code = generate_visual_otp()
     created_at = payload.timestamp or datetime.now(timezone.utc).isoformat()
-
-    user_info = MOCK_USERS.get(payload.user_id, {"full_name": "Campus Student"})
+    initial_status = "DURESS_ACTIVE" if payload.is_duress else "ACTIVE"
+    user_info = db.get_user_by_reg_id(payload.user_id)
 
     incident_record = {
         "incident_id": incident_id,
         "user_id": payload.user_id,
-        "user_name": user_info.get("full_name"),
+        "user_name": user_info.get("full_name", "Campus Student"),
         "latitude": payload.latitude,
         "longitude": payload.longitude,
         "battery_level": payload.battery_level,
-        "status": "ACTIVE",
+        "status": initial_status,
         "is_duress": payload.is_duress,
         "visual_otp_color": otp_color,
         "visual_otp_code": otp_code,
@@ -121,11 +132,11 @@ def trigger_sos(payload: SOSTriggerRequest):
         "audio_evidence": [],
     }
 
-    incidents_db[incident_id] = incident_record
+    db.create_incident(incident_record)
 
     return SOSTriggerResponse(
         incident_id=incident_id,
-        status="ACTIVE",
+        status=initial_status,
         visual_otp_color=otp_color,
         visual_otp_code=otp_code,
         nearest_haven=nearest_haven_obj,
@@ -144,7 +155,7 @@ async def upload_audio_evidence(
     sha256_hash: str = Form(...),
     recorded_at: str = Form(...),
 ):
-    if incident_id not in incidents_db:
+    if db.get_incident(incident_id) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Incident {incident_id} not found",
@@ -154,18 +165,14 @@ async def upload_audio_evidence(
     server_hash = hashlib.sha256(audio_bytes).hexdigest()
     hash_verified = server_hash.lower() == sha256_hash.strip().lower()
 
-    # In local testing, construct mock storage URL (wired to Supabase in Step 4)
-    audio_url = f"https://mock-storage.supabase.co/storage/v1/object/public/sos-audio/{incident_id}_chunk_{chunk_index}.m4a"
-
-    evidence_item = {
-        "chunk_index": chunk_index,
-        "audio_url": audio_url,
-        "sha256_hash": server_hash,
-        "hash_verified": hash_verified,
-        "recorded_at": recorded_at,
-    }
-
-    incidents_db[incident_id]["audio_evidence"].append(evidence_item)
+    audio_url = db.save_audio_evidence(
+        incident_id=incident_id,
+        chunk_index=chunk_index,
+        audio_bytes=audio_bytes,
+        sha256_hash=server_hash,
+        hash_verified=hash_verified,
+        recorded_at=recorded_at,
+    )
 
     return AudioUploadResponse(
         status="saved",
@@ -182,25 +189,21 @@ async def upload_audio_evidence(
     tags=["SOS"],
 )
 def cancel_sos(incident_id: str, payload: SOSCancelRequest):
-    if incident_id not in incidents_db:
+    if db.get_incident(incident_id) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Incident {incident_id} not found",
         )
 
-    incident = incidents_db[incident_id]
-    user_info = MOCK_USERS.get(
-        payload.user_id, {"real_pin": "1234", "duress_pin": "9999"}
-    )
-    real_pin = user_info.get("real_pin", "1234")
-    duress_pin = user_info.get("duress_pin", "9999")
+    user_info = db.get_user_by_reg_id(payload.user_id)
+    real_pin = user_info.get("real_pin") or "1234"
+    duress_pin = user_info.get("duress_pin") or "9999"
 
     if payload.pin == real_pin:
-        incident["status"] = "CANCELLED"
+        db.update_incident_status(incident_id, "CANCELLED")
         return SOSCancelResponse(action="STOP_ALL", status="CANCELLED")
     elif payload.pin == duress_pin:
-        incident["status"] = "DURESS_ACTIVE"
-        incident["is_duress"] = True
+        db.update_incident_status(incident_id, "DURESS_ACTIVE", is_duress=True)
         return SOSCancelResponse(
             action="FAKE_CANCEL_CONTINUE_SILENTLY", status="DURESS_ACTIVE"
         )
@@ -217,9 +220,5 @@ def cancel_sos(incident_id: str, payload: SOSCancelRequest):
     tags=["Security Portal"],
 )
 def get_active_incidents():
-    active_list = [
-        IncidentActiveResponse(**inc)
-        for inc in incidents_db.values()
-        if inc["status"] in ("ACTIVE", "DURESS_ACTIVE")
-    ]
-    return active_list
+    active_list = db.list_active_incidents()
+    return [IncidentActiveResponse(**inc) for inc in active_list]
