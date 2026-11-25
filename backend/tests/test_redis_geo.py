@@ -85,3 +85,9 @@ def test_non_redis_scheme_url_returns_none_safely(monkeypatch):
     monkeypatch.delenv("ASAP_USE_LOCAL_MOCK", raising=False)
     monkeypatch.setenv("UPSTASH_REDIS_URL", "https://example.upstash.io")
     assert get_redis_client() is None
+
+
+def test_masked_password_url_returns_none_safely(monkeypatch):
+    monkeypatch.delenv("ASAP_USE_LOCAL_MOCK", raising=False)
+    monkeypatch.setenv("UPSTASH_REDIS_URL", "rediss://default:********@working-fawn.upstash.io:6379")
+    assert get_redis_client() is None

@@ -1,15 +1,14 @@
 import logging
 import os
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from dotenv import load_dotenv
 from supabase import Client, create_client
 
+from backend.env_loader import load_backend_env
 from backend.geo_math import STANDARD_SANCTUARIES, haversine_meters
 
-# Load secrets from backend/.env if present
-load_dotenv(Path(__file__).resolve().parent / ".env")
+# Load secrets from backend/.env (regardless of current working directory)
+load_backend_env()
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +62,7 @@ def get_sanctuaries_map() -> Dict[str, Dict[str, Any]]:
         if rows:
             return {row["id"]: row for row in rows}
     except Exception as exc:
-        logger.warning("Failed to load sanctuaries from Supabase (%s); using defaults.", exc)
+        logger.error("Failed to load sanctuaries from Supabase: %s", exc, exc_info=True)
 
     return {s["id"]: s for s in STANDARD_SANCTUARIES}
 
@@ -83,7 +82,7 @@ def get_user_by_reg_id(campus_reg_id: str) -> Dict[str, Any]:
             if resp.data:
                 return resp.data[0]
         except Exception as exc:
-            logger.warning("Supabase user lookup failed (%s); using mock fallback.", exc)
+            logger.error("Supabase user lookup failed: %s", exc, exc_info=True)
 
     return MOCK_USERS.get(
         campus_reg_id,
@@ -95,6 +94,10 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
     """Persist a newly triggered SOS incident to Supabase PostgreSQL or local memory."""
     client = get_supabase_client()
     if client is None:
+        logger.warning(
+            "Supabase client inactive; saving incident %s to local memory only.",
+            incident_record["incident_id"],
+        )
         local_incidents_db[incident_record["incident_id"]] = incident_record
         return
 
@@ -112,7 +115,12 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
         "nearest_sanctuary_id": nearest["id"] if nearest else None,
         "created_at": incident_record["created_at"],
     }
-    client.table("incidents").insert(row).execute()
+    try:
+        client.table("incidents").insert(row).execute()
+        logger.info("Persisted incident %s to Supabase PostgreSQL.", row["id"])
+    except Exception as exc:
+        logger.error("Supabase incident insert failed for %s: %s", row["id"], exc, exc_info=True)
+        raise
 
 
 def get_incident(incident_id: str) -> Optional[Dict[str, Any]]:

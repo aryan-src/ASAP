@@ -1,15 +1,14 @@
 import logging
 import os
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from dotenv import load_dotenv
 import redis
 
+from backend.env_loader import load_backend_env
 from backend.geo_math import STANDARD_SANCTUARIES, find_nearby_sanctuaries
 
-# Load secrets from backend/.env if present
-load_dotenv(Path(__file__).resolve().parent / ".env")
+# Load secrets from backend/.env (regardless of current working directory)
+load_backend_env()
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +36,23 @@ def get_redis_client() -> Optional[redis.Redis]:
     if not redis_url or "your_password" in redis_url or "your_endpoint" in redis_url:
         return None
 
+    if "****" in redis_url:
+        logger.warning(
+            "UPSTASH_REDIS_URL contains masked asterisks (****). Copy the unmasked password from Upstash Console; falling back to local Haversine."
+        )
+        return None
+
     if not redis_url.startswith(("redis://", "rediss://", "unix://")):
         logger.warning(
             "UPSTASH_REDIS_URL does not start with rediss:// or redis://; falling back to local Haversine."
         )
         return None
+
+    if redis_url.startswith("redis://") and "upstash.io" in redis_url:
+        logger.warning(
+            "Upstash requires TLS (rediss://); auto-upgrading redis:// to rediss:// for this session."
+        )
+        redis_url = "rediss://" + redis_url[len("redis://") :]
 
     return redis.from_url(
         redis_url,

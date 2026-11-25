@@ -25,14 +25,20 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Seed active sanctuaries into Upstash Redis GEO on server boot."""
+    """Verify cloud connections and seed active sanctuaries into Upstash Redis GEO on boot."""
+    supa_ready = db.get_supabase_client() is not None
+    print(f"[ASAP Startup] Supabase PostgreSQL & Storage: {'CONNECTED' if supa_ready else 'IN-MEMORY FALLBACK'}")
+
     try:
         sanctuaries_map = db.get_sanctuaries_map()
         seeded = redis_geo.seed_sanctuaries_redis(list(sanctuaries_map.values()))
         if seeded:
-            logger.info("Seeded %d sanctuaries into Upstash Redis GEO.", seeded)
+            print(f"[ASAP Startup] Upstash Redis GEO: CONNECTED ({seeded} sanctuaries seeded)")
+        else:
+            print("[ASAP Startup] Upstash Redis GEO: FALLBACK (using local Haversine)")
     except Exception as exc:
         logger.warning("Startup Redis GEO seed skipped (%s).", exc)
+        print(f"[ASAP Startup] Upstash Redis GEO: FALLBACK ({exc})")
     yield
 
 
