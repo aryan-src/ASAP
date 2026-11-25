@@ -1,0 +1,69 @@
+from typing import List, Optional
+from pydantic import BaseModel, Field
+
+
+class NearestHavenResponse(BaseModel):
+    id: str
+    name: str
+    distance_m: float
+    latitude: float
+    longitude: float
+
+
+class SOSTriggerRequest(BaseModel):
+    user_id: str
+    latitude: float
+    longitude: float
+    timestamp: Optional[str] = None
+    battery_level: Optional[int] = Field(default=None, ge=0, le=100)
+    is_duress: bool = False
+
+
+class SOSTriggerResponse(BaseModel):
+    incident_id: str
+    status: str
+    visual_otp_color: str
+    visual_otp_code: str
+    nearest_haven: Optional[NearestHavenResponse] = None
+
+
+class AudioUploadResponse(BaseModel):
+    status: str
+    incident_id: str
+    chunk_index: int
+    audio_url: str
+    hash_verified: bool
+
+
+class SOSCancelRequest(BaseModel):
+    user_id: str
+    pin: str
+
+
+class SOSCancelResponse(BaseModel):
+    action: str
+    status: str
+
+
+class AudioEvidenceItem(BaseModel):
+    chunk_index: int
+    audio_url: str
+    sha256_hash: str
+    hash_verified: bool
+    recorded_at: str
+
+
+class IncidentActiveResponse(BaseModel):
+    incident_id: str
+    user_id: str
+    user_name: Optional[str] = None
+    latitude: float
+    longitude: float
+    battery_level: Optional[int] = None
+    status: str
+    is_duress: bool
+    visual_otp_color: str
+    visual_otp_code: str
+    nearest_haven: Optional[NearestHavenResponse] = None
+    created_at: str
+    audio_evidence: List[AudioEvidenceItem] = []

@@ -1,0 +1,168 @@
+import hashlib
+import io
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.main import app, incidents_db
+
+
+@pytest.fixture(autouse=True)
+def clean_db():
+    """Clear in-memory database before every test."""
+    incidents_db.clear()
+    yield
+    incidents_db.clear()
+
+
+client = TestClient(app)
+
+
+def test_health_check():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ASAP backend alive"}
+
+
+def test_sos_trigger_creates_incident():
+    payload = {
+        "user_id": "STU_101",
+        "latitude": 26.512300,
+        "longitude": 80.232900,
+        "timestamp": "2026-11-25T22:15:00Z",
+        "battery_level": 85,
+        "is_duress": False,
+    }
+    response = client.post("/api/v1/sos/trigger", json=payload)
+    assert response.status_code == 201
+
+    data = response.json()
+    assert "incident_id" in data
+    assert data["status"] == "ACTIVE"
+    assert data["visual_otp_color"].startswith("#")
+    assert len(data["visual_otp_code"].split()) == 2
+    assert data["nearest_haven"] is not None
+    assert data["nearest_haven"]["id"] == "SANC_01"  # Library desk ~116m
+
+
+def test_audio_upload_verified_hash():
+    # 1. Trigger SOS
+    trigger_resp = client.post(
+        "/api/v1/sos/trigger",
+        json={
+            "user_id": "STU_101",
+            "latitude": 26.512300,
+            "longitude": 80.232900,
+            "battery_level": 80,
+        },
+    )
+    incident_id = trigger_resp.json()["incident_id"]
+
+    # 2. Prepare sample audio bytes and true SHA-256 hash
+    sample_audio = b"MOCK_AAC_AUDIO_DATA_CHUNK_1_TEST_BYTES"
+    correct_hash = hashlib.sha256(sample_audio).hexdigest()
+
+    response = client.post(
+        f"/api/v1/sos/{incident_id}/audio",
+        files={"file": ("chunk_1.m4a", io.BytesIO(sample_audio), "audio/mp4")},
+        data={
+            "chunk_index": 1,
+            "sha256_hash": correct_hash,
+            "recorded_at": "2026-11-25T22:15:30Z",
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "saved"
+    assert data["chunk_index"] == 1
+    assert data["hash_verified"] is True
+
+
+def test_audio_upload_tampered_hash_fails_verification():
+    # 1. Trigger SOS
+    trigger_resp = client.post(
+        "/api/v1/sos/trigger",
+        json={
+            "user_id": "STU_101",
+            "latitude": 26.512300,
+            "longitude": 80.232900,
+        },
+    )
+    incident_id = trigger_resp.json()["incident_id"]
+
+    sample_audio = b"ACTUAL_RECORDED_AUDIO_STREAM"
+    tampered_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    response = client.post(
+        f"/api/v1/sos/{incident_id}/audio",
+        files={"file": ("chunk_1.m4a", io.BytesIO(sample_audio), "audio/mp4")},
+        data={
+            "chunk_index": 1,
+            "sha256_hash": tampered_hash,
+            "recorded_at": "2026-11-25T22:15:30Z",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["hash_verified"] is False
+
+
+def test_cancel_invalid_pin():
+    trigger_resp = client.post(
+        "/api/v1/sos/trigger",
+        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+    )
+    incident_id = trigger_resp.json()["incident_id"]
+
+    response = client.post(
+        f"/api/v1/sos/{incident_id}/cancel",
+        json={"user_id": "STU_101", "pin": "0000"},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid PIN"
+
+
+def test_duress_pin_protocol():
+    trigger_resp = client.post(
+        "/api/v1/sos/trigger",
+        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+    )
+    incident_id = trigger_resp.json()["incident_id"]
+
+    # Enter Duress PIN 9999
+    response = client.post(
+        f"/api/v1/sos/{incident_id}/cancel",
+        json={"user_id": "STU_101", "pin": "9999"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["action"] == "FAKE_CANCEL_CONTINUE_SILENTLY"
+    assert data["status"] == "DURESS_ACTIVE"
+
+    # Must still appear in GET /api/v1/sos/active
+    active_resp = client.get("/api/v1/sos/active")
+    active_incidents = active_resp.json()
+    assert len(active_incidents) == 1
+    assert active_incidents[0]["incident_id"] == incident_id
+    assert active_incidents[0]["is_duress"] is True
+    assert active_incidents[0]["status"] == "DURESS_ACTIVE"
+
+
+def test_real_pin_cancels_incident():
+    trigger_resp = client.post(
+        "/api/v1/sos/trigger",
+        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+    )
+    incident_id = trigger_resp.json()["incident_id"]
+
+    # Enter Real PIN 1234
+    response = client.post(
+        f"/api/v1/sos/{incident_id}/cancel",
+        json={"user_id": "STU_101", "pin": "1234"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["action"] == "STOP_ALL"
+    assert data["status"] == "CANCELLED"
+
+    # Must NOT appear in GET /api/v1/sos/active
+    active_resp = client.get("/api/v1/sos/active")
+    assert len(active_resp.json()) == 0
