@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_app/services/api_service.dart';
+import 'package:mobile_app/services/audio_evidence_service.dart';
 import 'package:mobile_app/services/location_service.dart';
 
 void main() {
@@ -60,10 +61,13 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   // Active SOS response state
   SosTriggerResult? _activeResult;
   Position? _lastPosition;
+  final AudioEvidenceService _audioService = AudioEvidenceService();
+  AudioEvidenceState _audioState = const AudioEvidenceState();
 
   @override
   void dispose() {
     _countdownTimer?.cancel();
+    unawaited(_audioService.dispose());
     _urlController.dispose();
     super.dispose();
   }
@@ -163,6 +167,18 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         _activeResult = result;
         _screenState = SosScreenState.active;
       });
+
+      unawaited(
+        _audioService.start(
+          baseUrl: _urlController.text,
+          incidentId: result.incidentId,
+          onStatusChanged: (state) {
+            if (mounted) {
+              setState(() => _audioState = state);
+            }
+          },
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -178,12 +194,15 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     }
   }
 
-  void _resetScreen() {
+  Future<void> _resetScreen() async {
     _countdownTimer?.cancel();
+    await _audioService.stop();
+    if (!mounted) return;
     setState(() {
       _screenState = SosScreenState.idle;
       _activeResult = null;
       _lastPosition = null;
+      _audioState = const AudioEvidenceState();
       _cancelSlideValue = 0.0;
     });
   }
@@ -634,7 +653,45 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
             ),
           ),
 
-          const SizedBox(height: 24),
+          const SizedBox(height: 16),
+
+          // Live Audio Evidence Status Strip
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF161B22),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _audioState.isRecording
+                    ? const Color(0xFFFF3B30)
+                    : Colors.white24,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  _audioState.isRecording ? Icons.mic : Icons.mic_off,
+                  color: _audioState.isRecording
+                      ? const Color(0xFFFF3B30)
+                      : Colors.white54,
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _audioState.statusSummary,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 20),
 
           // Temporary Reset Button (replaced by PIN Cancel dialog later)
           OutlinedButton.icon(

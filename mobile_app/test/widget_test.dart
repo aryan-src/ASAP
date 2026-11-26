@@ -1,7 +1,10 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_app/main.dart';
 import 'package:mobile_app/services/api_service.dart';
+import 'package:mobile_app/services/audio_evidence_service.dart';
 
 void main() {
   testWidgets('ASAP home screen enters 5s countdown and can slide to cancel', (
@@ -60,5 +63,32 @@ void main() {
     expect(result.visualOtpCode, 'AMBER FALCON');
     expect(result.nearestHaven?.name, '24/7 Library Desk');
     expect(result.nearestHaven?.distanceM, 120.4);
+  });
+
+  test('AudioUploadResult and AudioEvidenceState format cleanly', () {
+    final upload = AudioUploadResult.fromJson({
+      'status': 'saved',
+      'incident_id': 'INC_42',
+      'chunk_index': 1,
+      'audio_url': 'https://example.supabase.co/storage/v1/object/public/sos-audio/INC_42_chunk_1.m4a',
+      'hash_verified': true,
+    });
+    expect(upload.status, 'saved');
+    expect(upload.chunkIndex, 1);
+    expect(upload.hashVerified, isTrue);
+
+    const state = AudioEvidenceState(
+      isRecording: true,
+      currentChunkIndex: 1,
+      elapsedSeconds: 14,
+      verifiedCount: 0,
+    );
+    expect(
+      state.statusSummary,
+      'Recording Clip #1 (14s / 30s) • Uploaded & Verified: 0',
+    );
+
+    final digest = sha256.convert(utf8.encode('asap-audio-test')).toString();
+    expect(digest.length, 64);
   });
 }

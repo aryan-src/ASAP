@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
 
 class NearestHaven {
   final String id;
@@ -51,6 +52,32 @@ class SosTriggerResult {
       visualOtpCode: json['visual_otp_code'] as String,
       nearestHaven:
           havenJson != null ? NearestHaven.fromJson(havenJson) : null,
+    );
+  }
+}
+
+class AudioUploadResult {
+  final String status;
+  final String incidentId;
+  final int chunkIndex;
+  final String audioUrl;
+  final bool hashVerified;
+
+  const AudioUploadResult({
+    required this.status,
+    required this.incidentId,
+    required this.chunkIndex,
+    required this.audioUrl,
+    required this.hashVerified,
+  });
+
+  factory AudioUploadResult.fromJson(Map<String, dynamic> json) {
+    return AudioUploadResult(
+      status: json['status'] as String,
+      incidentId: json['incident_id'] as String,
+      chunkIndex: (json['chunk_index'] as num).toInt(),
+      audioUrl: json['audio_url'] as String,
+      hashVerified: json['hash_verified'] as bool,
     );
   }
 }
@@ -122,6 +149,48 @@ class ApiService {
         return SosTriggerResult.fromJson(data);
       }
       throw Exception('Server error (${response.statusCode}): ${response.body}');
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Uploads a 30s .m4a clip via multipart/form-data to `POST <baseUrl>/api/v1/sos/<incidentId>/audio`.
+  static Future<AudioUploadResult> uploadAudioChunk({
+    required String rawBaseUrl,
+    required String incidentId,
+    required String filePath,
+    required int chunkIndex,
+    required String sha256Hash,
+    required String recordedAt,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final uri = Uri.parse('$baseUrl/api/v1/sos/$incidentId/audio');
+    final request = http.MultipartRequest('POST', uri)
+      ..fields['chunk_index'] = chunkIndex.toString()
+      ..fields['sha256_hash'] = sha256Hash
+      ..fields['recorded_at'] = recordedAt
+      ..files.add(
+        await http.MultipartFile.fromPath(
+          'file',
+          filePath,
+          contentType: MediaType('audio', 'mp4'),
+        ),
+      );
+
+    final httpClient = client ?? http.Client();
+    try {
+      final streamed =
+          await httpClient.send(request).timeout(const Duration(seconds: 20));
+      final response = await http.Response.fromStream(streamed);
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return AudioUploadResult.fromJson(data);
+      }
+      throw Exception('Audio upload failed (${response.statusCode}): ${response.body}');
     } finally {
       if (client == null) {
         httpClient.close();
