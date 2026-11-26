@@ -16,11 +16,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 object AsapAlarmHelper {
+    private const val TAG = "AsapAlarmHelper"
     private const val ALARM_CHANNEL_ID = "asap_emergency_alarm"
     private const val ALARM_NOTIFICATION_ID = 4201
+    private const val SCREEN_WAKE_TIMEOUT_MS = 10_000L
 
     private var mediaPlayer: MediaPlayer? = null
     private var toneGenerator: ToneGenerator? = null
@@ -30,6 +33,7 @@ object AsapAlarmHelper {
     private var scheduledHandler: Handler? = null
     private var scheduledRunnable: Runnable? = null
     private var testWakeLock: PowerManager.WakeLock? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
     private var lastTriggeredIncidentId: String? = null
     private var lastTriggeredAtMs: Long = 0L
 
@@ -94,6 +98,8 @@ object AsapAlarmHelper {
         lastTriggeredAtMs = now
 
         val appContext = context.applicationContext
+        // Physically light up sleeping/locked Android displays before firing full-screen intent
+        acquireScreenWakeLock(appContext, incidentId)
         ensureAlarmChannel(appContext)
         startAlarmSound(appContext)
 
@@ -144,10 +150,41 @@ object AsapAlarmHelper {
     fun stopAlarm(context: Context) {
         cancelScheduledAlert()
         stopAlarmSound()
+        releaseScreenWakeLock()
         lastTriggeredIncidentId = null
         lastTriggeredAtMs = 0L
         val manager = context.applicationContext.getSystemService(NotificationManager::class.java)
         manager.cancel(ALARM_NOTIFICATION_ID)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireScreenWakeLock(context: Context, incidentId: String) {
+        try {
+            releaseScreenWakeLock()
+            val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            screenWakeLock = powerManager.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "ASAP::EmergencyScreenWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(SCREEN_WAKE_TIMEOUT_MS)
+            }
+            Log.i(TAG, "Acquired 10s screen wake lock for $incidentId")
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not acquire screen wake lock for $incidentId: ${e.message}")
+        }
+    }
+
+    private fun releaseScreenWakeLock() {
+        try {
+            if (screenWakeLock?.isHeld == true) {
+                screenWakeLock?.release()
+            }
+        } catch (_: Exception) {
+            // Ignore release errors if wake lock timed out automatically
+        } finally {
+            screenWakeLock = null
+        }
     }
 
     private fun resolveAlarmUri(): Uri? {

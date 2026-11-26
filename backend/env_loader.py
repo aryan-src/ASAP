@@ -39,5 +39,8 @@ def load_backend_env() -> Optional[Path]:
         load_dotenv(txt_file, override=False)
         return txt_file
 
-    logger.warning("No backend/.env found; backend will use in-memory fallback mode.")
+    if os.getenv("SUPABASE_URL"):
+        logger.info("No local backend/.env file; using process environment variables.")
+    else:
+        logger.warning("No backend/.env found; backend will use in-memory fallback mode.")
     return None

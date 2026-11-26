@@ -1,3 +1,5 @@
+import base64
+import json
 import logging
 import os
 from pathlib import Path
@@ -20,6 +22,13 @@ def _is_test_mock_mode() -> bool:
     return os.getenv("ASAP_USE_LOCAL_MOCK", "").strip().lower() in ("1", "true", "yes")
 
 
+def reset_fcm_state() -> None:
+    """Reset cached initialization flags (primarily for isolated unit tests)."""
+    global _fcm_init_attempted, _fcm_app
+    _fcm_init_attempted = False
+    _fcm_app = None
+
+
 def _resolve_credentials_path(raw_path: str) -> Optional[Path]:
     candidate = Path(raw_path)
     if candidate.is_absolute():
@@ -36,6 +45,66 @@ def _resolve_credentials_path(raw_path: str) -> Optional[Path]:
     return None
 
 
+def _parse_credentials_json(raw_value: str) -> Optional[Dict[str, Any]]:
+    """
+    Parse FIREBASE_CREDENTIALS_JSON from either raw JSON or base64-encoded JSON
+    without ever logging secret key material.
+    """
+    trimmed = raw_value.strip().strip("'").strip('"')
+    if not trimmed:
+        return None
+
+    json_text = trimmed
+    if not trimmed.startswith("{"):
+        try:
+            decoded_bytes = base64.b64decode(trimmed, validate=True)
+            json_text = decoded_bytes.decode("utf-8").strip()
+        except Exception:
+            logger.error("FIREBASE_CREDENTIALS_JSON is neither valid JSON nor valid base64.")
+            return None
+
+    try:
+        parsed = json.loads(json_text)
+    except Exception:
+        logger.error("FIREBASE_CREDENTIALS_JSON could not be parsed as valid JSON.")
+        return None
+
+    required_fields = {"type", "project_id", "private_key", "client_email"}
+    if not isinstance(parsed, dict) or not required_fields.issubset(parsed.keys()):
+        logger.error("FIREBASE_CREDENTIALS_JSON is missing required Firebase service-account fields.")
+        return None
+
+    return parsed
+
+
+def _load_firebase_certificate() -> Optional[credentials.Certificate]:
+    """Load Firebase Admin Certificate from env JSON/base64 first, then file path."""
+    raw_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
+    if raw_json:
+        cert_dict = _parse_credentials_json(raw_json)
+        if cert_dict is not None:
+            logger.info(
+                "Initializing Firebase Admin SDK from FIREBASE_CREDENTIALS_JSON (project=%s).",
+                cert_dict.get("project_id", "unknown"),
+            )
+            return credentials.Certificate(cert_dict)
+        return None
+
+    raw_path = os.getenv("FIREBASE_CREDENTIALS_PATH", "").strip()
+    if not raw_path:
+        logger.warning(
+            "Neither FIREBASE_CREDENTIALS_JSON nor FIREBASE_CREDENTIALS_PATH is set; FCM push disabled."
+        )
+        return None
+
+    resolved = _resolve_credentials_path(raw_path)
+    if resolved is None:
+        logger.warning("Firebase credentials file not found at %s; FCM push disabled.", raw_path)
+        return None
+
+    return credentials.Certificate(str(resolved))
+
+
 def get_fcm_app() -> Optional[firebase_admin.App]:
     """Initialize Firebase Admin SDK safely with a graceful fallback if unconfigured."""
     global _fcm_init_attempted, _fcm_app
@@ -49,21 +118,14 @@ def get_fcm_app() -> Optional[firebase_admin.App]:
         return None
     _fcm_init_attempted = True
 
-    raw_path = os.getenv("FIREBASE_CREDENTIALS_PATH", "").strip()
-    if not raw_path:
-        logger.warning("FIREBASE_CREDENTIALS_PATH not set; FCM push disabled.")
-        return None
-
-    resolved = _resolve_credentials_path(raw_path)
-    if resolved is None:
-        logger.warning("Firebase credentials file not found at %s; FCM push disabled.", raw_path)
+    cred = _load_firebase_certificate()
+    if cred is None:
         return None
 
     try:
         if firebase_admin._apps:
             _fcm_app = firebase_admin.get_app()
         else:
-            cred = credentials.Certificate(str(resolved))
             _fcm_app = firebase_admin.initialize_app(cred)
         return _fcm_app
     except Exception as exc:
@@ -75,23 +137,53 @@ def is_fcm_ready() -> bool:
     return get_fcm_app() is not None
 
 
+def _log_batch_failures(incident_id: str, batch_response: Any) -> int:
+    failures = getattr(batch_response, "failure_count", 0) or 0
+    if failures == 0:
+        return 0
+
+    for idx, send_resp in enumerate(getattr(batch_response, "responses", []) or []):
+        if not getattr(send_resp, "success", True):
+            err = getattr(send_resp, "exception", None)
+            err_msg = str(err) if err is not None else "Unknown FCM error"
+            logger.warning(
+                "FCM token #%d delivery error for %s: %s",
+                idx + 1,
+                incident_id,
+                err_msg,
+            )
+            print(f"[ASAP FCM] Delivery error for {incident_id} (recipient #{idx + 1}): {err_msg}")
+    return failures
+
+
 def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int:
     """
     Send a high-priority data-only FCM message to responder devices so locked
     Android phones wake up immediately via AsapFirebaseMessagingService.
     """
+    incident_id = str(incident_data.get("incident_id", "UNKNOWN"))
     unique_tokens = list(dict.fromkeys(t.strip() for t in tokens if t and t.strip()))
     if not unique_tokens:
+        logger.info("FCM push skipped for %s: zero responder tokens provided.", incident_id)
         return 0
 
     app = get_fcm_app()
     if app is None:
+        logger.warning(
+            "FCM push skipped for %s (%d token(s) queued): Firebase Admin SDK not initialized.",
+            incident_id,
+            len(unique_tokens),
+        )
+        print(
+            f"[ASAP FCM] Skipped push for {incident_id} ({len(unique_tokens)} token(s)): "
+            "Firebase Admin SDK not initialized."
+        )
         return 0
 
     nearest = incident_data.get("nearest_haven") or {}
     data_payload = {
         "type": "ASAP_SOS",
-        "incident_id": str(incident_data.get("incident_id", "")),
+        "incident_id": incident_id,
         "student_id": str(incident_data.get("user_id", "")),
         "visual_otp_code": str(incident_data.get("visual_otp_code", "")),
         "visual_otp_color": str(incident_data.get("visual_otp_color", "#FFBF00")),
@@ -105,6 +197,7 @@ def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int
     fids = [t for t in unique_tokens if ":" not in t]
     legacy_tokens = [t for t in unique_tokens if ":" in t]
     total_sent = 0
+    total_failed = 0
 
     try:
         if fids:
@@ -115,6 +208,7 @@ def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int
             )
             batch_response = messaging.send_each_for_multicast(fid_msg, app=app)
             total_sent += batch_response.success_count
+            total_failed += _log_batch_failures(incident_id, batch_response)
 
         if legacy_tokens:
             token_msg = messaging.MulticastMessage(
@@ -124,14 +218,21 @@ def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int
             )
             batch_response = messaging.send_each_for_multicast(token_msg, app=app)
             total_sent += batch_response.success_count
+            total_failed += _log_batch_failures(incident_id, batch_response)
 
         logger.info(
-            "Dispatched FCM emergency push for %s: %d/%d succeeded.",
-            data_payload["incident_id"],
+            "Dispatched FCM emergency push for %s: %d/%d succeeded (%d failed).",
+            incident_id,
             total_sent,
             len(unique_tokens),
+            total_failed,
+        )
+        print(
+            f"[ASAP FCM] Dispatched emergency push for {incident_id}: "
+            f"{total_sent}/{len(unique_tokens)} succeeded ({total_failed} failed)."
         )
         return total_sent
     except Exception as exc:
-        logger.error("FCM push dispatch failed: %s", exc, exc_info=True)
+        logger.error("FCM push dispatch failed for %s: %s", incident_id, exc, exc_info=True)
+        print(f"[ASAP FCM] Dispatch exception for {incident_id}: {exc}")
         return total_sent

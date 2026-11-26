@@ -1,5 +1,8 @@
+import base64
 import hashlib
 import io
+import json
+from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
@@ -239,3 +242,68 @@ def test_register_fcm_token_and_dispatch_on_sos(monkeypatch):
     assert len(dispatched) == 1
     assert dispatched[0][0] == ["fake-guard-token-abc"]
     assert dispatched[0][1] == incident_id
+
+
+def test_fcm_parse_credentials_json_raw_and_base64():
+    sample_sa = {
+        "type": "service_account",
+        "project_id": "asap-test-proj",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n",
+        "client_email": "firebase@asap-test-proj.iam.gserviceaccount.com",
+    }
+    raw_json = json.dumps(sample_sa)
+    encoded_b64 = base64.b64encode(raw_json.encode("utf-8")).decode("utf-8")
+
+    assert fcm_service._parse_credentials_json(raw_json)["project_id"] == "asap-test-proj"
+    assert fcm_service._parse_credentials_json(encoded_b64)["project_id"] == "asap-test-proj"
+    assert fcm_service._parse_credentials_json("{not-json}") is None
+    assert fcm_service._parse_credentials_json(json.dumps({"project_id": "missing-fields"})) is None
+
+
+def test_fcm_init_from_env_json_and_dispatch_logging(monkeypatch, capsys):
+    sample_sa = {
+        "type": "service_account",
+        "project_id": "asap-cloud-proj",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n",
+        "client_email": "firebase@asap-cloud-proj.iam.gserviceaccount.com",
+    }
+    monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "0")
+    monkeypatch.setenv("FIREBASE_CREDENTIALS_JSON", json.dumps(sample_sa))
+    fcm_service.reset_fcm_state()
+
+    fake_app = object()
+    monkeypatch.setattr(fcm_service.firebase_admin, "_apps", {})
+    monkeypatch.setattr(fcm_service.credentials, "Certificate", lambda val: val)
+    monkeypatch.setattr(fcm_service.firebase_admin, "initialize_app", lambda cred: fake_app)
+
+    fake_batch = SimpleNamespace(
+        success_count=1,
+        failure_count=1,
+        responses=[
+            SimpleNamespace(success=True, exception=None),
+            SimpleNamespace(success=False, exception=RuntimeError("Unregistered token")),
+        ],
+    )
+    monkeypatch.setattr(
+        fcm_service.messaging,
+        "send_each_for_multicast",
+        lambda msg, app=None: fake_batch,
+    )
+
+    try:
+        sent = fcm_service.send_emergency_push(
+            ["tok_a:1", "tok_b:2"],
+            {
+                "incident_id": "INC_LOG_1",
+                "user_id": "STU_101",
+                "visual_otp_code": "AMBER FALCON",
+                "visual_otp_color": "#FFBF00",
+                "nearest_haven": {"name": "24/7 Library Desk", "distance_m": 116.4},
+            },
+        )
+        assert sent == 1
+        captured = capsys.readouterr().out
+        assert "1/2 succeeded (1 failed)" in captured
+        assert "Unregistered token" in captured
+    finally:
+        fcm_service.reset_fcm_state()

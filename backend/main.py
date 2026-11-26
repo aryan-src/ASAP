@@ -173,13 +173,28 @@ def trigger_sos(payload: SOSTriggerRequest, background_tasks: BackgroundTasks):
     try:
         responder_tokens = db.get_responder_fcm_tokens()
         if responder_tokens:
+            print(
+                f"[ASAP FCM] Queueing emergency push for {incident_id} "
+                f"to {len(responder_tokens)} responder token(s)."
+            )
+            logger.info(
+                "Queueing FCM emergency push for %s to %d responder token(s).",
+                incident_id,
+                len(responder_tokens),
+            )
             background_tasks.add_task(
                 fcm_service.send_emergency_push,
                 responder_tokens,
                 incident_record,
             )
+        else:
+            print(
+                f"[ASAP FCM] No responder FCM tokens registered for {incident_id}; push skipped."
+            )
+            logger.info("No responder FCM tokens registered for %s.", incident_id)
     except Exception as exc:
         logger.warning("Failed to queue FCM push for %s: %s", incident_id, exc)
+        print(f"[ASAP FCM] Failed to queue FCM push for {incident_id}: {exc}")
 
     return SOSTriggerResponse(
         incident_id=incident_id,

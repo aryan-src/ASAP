@@ -1,0 +1,117 @@
+# Project ASAP — Campus SOS Network
+
+**Project ASAP** is an Android-first campus personal safety MVP engineered around sub-second **Asymmetric Routing** to verified 24/7 Safe Havens, tamper-evident `.m4a` SHA-256 audio forensics, silent **Duress PIN (`9999`)** protection, high-priority Firebase Cloud Messaging (**FCM**) lock-screen responder wakeups, and dead-zone **SQLite Store-and-Forward + SMS fallback**.
+
+---
+
+## Architecture Overview
+
+| Layer | Technology | Role |
+| :--- | :--- | :--- |
+| **Mobile App** | Flutter (Android), Kotlin (`AsapForegroundService`, `AsapAlarmHelper`, `AsapFirebaseMessagingService`), SQLite (`sqflite`) | 5s haptic countdown, slide-to-cancel, rolling 30s `.m4a` SHA-256 chunks, Duress stealth mode, offline Haversine routing, SQLite queue + `sms:` composer, Full-Screen Visual OTP, Guard lock-screen alarm |
+| **Backend API** | FastAPI + Uvicorn (`backend/main.py`) | Incident lifecycle, Redis GEO Safe Haven matching, SHA-256 audio verification, FCM push dispatch, and static serving of `/dashboard` |
+| **Geospatial Cache** | Upstash Redis GEO (`rediss://`) + in-process Haversine fallback | Sub-10ms nearest Safe Haven lookup within 500 m (`SANC_01`–`SANC_06`) |
+| **Database & Storage** | Supabase PostgreSQL + `sos-audio` Storage bucket | Persistent incidents, users, sanctuaries, verified `.m4a` evidence URLs, and responder FCM tokens |
+| **Responder Alerts** | Firebase Admin SDK (data-only high-priority Android FCM) | Wakes locked, backgrounded, or silent guard phones via `SCREEN_BRIGHT_WAKE_LOCK \| ACQUIRE_CAUSES_WAKEUP` + `STREAM_ALARM` |
+| **Guard Portal** | Single-file dark-mode **Leaflet.js** web dashboard (`dashboard/index.html`) | Auto-polls `/api/v1/sos/active` every 3s, displays live Safe Haven pins, flashing `CODE RED — DURESS` banners, Visual OTP badges, and uninterrupted inline `.m4a` audio playback |
+
+---
+
+## Repository Structure
+
+```text
+safe/
+├── API_CONTRACT.md           # Authoritative REST schemas & test credentials
+├── render.yaml               # Render.com Blueprint config for FastAPI + /dashboard
+├── Procfile                  # Process command for PaaS web hosting
+├── backend/
+│   ├── main.py               # FastAPI routes & Guard Dashboard mount (/dashboard)
+│   ├── db.py                 # Supabase client + isolated in-memory test fallback
+│   ├── redis_geo.py          # Upstash Redis GEO + Haversine fallback
+│   ├── fcm_service.py        # Firebase Admin SDK push wake (JSON/Base64 or file)
+│   ├── env_loader.py         # Loads backend/.env locally or host env vars in cloud
+│   ├── schema.sql            # Supabase Postgres tables, storage policy & seed data
+│   ├── requirements.txt      # Python dependencies
+│   └── tests/                # Isolated pytest suite
+├── dashboard/
+│   └── index.html            # Live Leaflet.js Security Guard Dashboard
+└── mobile_app/
+    ├── lib/main.dart         # Student SOS & Guard / Haven Mode UI
+    ├── lib/services/         # api_service, location_service, audio_evidence_service,
+    │                         # fcm_client_service, offline_queue_service, local_geo_math
+    └── android/app/src/main/ # AndroidManifest, AsapAlarmHelper, AsapForegroundService,
+                              # AsapFirebaseMessagingService, MainActivity
+```
+
+---
+
+## Environment Variables (`backend/`)
+
+All cloud integrations gracefully fall back to in-memory local mode if unset, or when `ASAP_USE_LOCAL_MOCK=1` during `pytest`.
+
+| Variable | Required in Prod | Description |
+| :--- | :---: | :--- |
+| `SUPABASE_URL` | Yes | Your Supabase project URL (`https://<project>.supabase.co`). |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes | Supabase `service_role` key used server-side for DB inserts & `sos-audio` bucket uploads. Never ship this in the Android app. |
+| `UPSTASH_REDIS_URL` | Recommended | `rediss://default:<password>@<endpoint>.upstash.io:6379`. Falls back to pure-Python Haversine if unset. |
+| `FIREBASE_CREDENTIALS_JSON` | Recommended (Cloud) | Full Firebase Service Account JSON string **or base64-encoded JSON string** (ideal for Render/cloud env vars). |
+| `FIREBASE_CREDENTIALS_PATH` | Optional (Local) | Local path to `firebase-service-account.json` (git-ignored) if not using `FIREBASE_CREDENTIALS_JSON`. |
+| `ASAP_USE_LOCAL_MOCK` | Tests only | Set to `1` in automated tests to guarantee zero external network calls. |
+
+> **Firebase Android Note:** `mobile_app/android/app/google-services.json` is intentionally git-ignored. Place your Firebase Android config there before building the Android APK locally.
+
+---
+
+## Local Quickstart
+
+### 1. Run the Backend & Guard Dashboard
+```bash
+python3 -m venv backend/venv
+source backend/venv/bin/activate
+pip install -r backend/requirements.txt
+
+# Run isolated tests
+ASAP_USE_LOCAL_MOCK=1 pytest backend/tests -v
+
+# Start local API + Dashboard (http://localhost:8000/dashboard)
+uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+### 2. Run / Build the Android App
+```bash
+cd mobile_app
+flutter pub get
+flutter analyze
+flutter test
+
+# Run on connected emulator or USB phone
+flutter run
+
+# Build shareable APK
+flutter build apk --debug
+# Output: mobile_app/build/app/outputs/flutter-apk/app-debug.apk
+```
+
+* **Default Emulator Backend URL:** `http://10.0.2.2:8000`
+* **Cloud Render URL:** `https://<your-service>.onrender.com` (enter in the top URL field and tap **Test Connection**)
+
+---
+
+## Cloud Deploy on Render.com (Free Tier)
+
+1. Push this repository to GitHub (confirm `backend/.env`, `backend/firebase-service-account.json`, and `mobile_app/android/app/google-services.json` do **not** appear in `git status`).
+2. In the [Render Dashboard](https://dashboard.render.com), click **New + -> Blueprint** and select your repo (`render.yaml` sets `pip install -r backend/requirements.txt` and `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`).
+3. Populate `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `UPSTASH_REDIS_URL`, and `FIREBASE_CREDENTIALS_JSON`.
+4. Open `https://<your-app>.onrender.com/health` and `https://<your-app>.onrender.com/dashboard`.
+
+---
+
+## 2-Minute Live Demo Script
+
+**Demo Credentials (`API_CONTRACT.md`):** Student ID `STU_101` | Safe Cancel PIN `1234` | Silent Duress PIN `9999` | Guard Device ID `GRD_01`
+
+1. **Setup (10s):** Open `https://<your-app>.onrender.com/dashboard` (or `http://localhost:8000/dashboard`) showing 6 green Safe Haven markers. On your Android device (or `emulator-5554`), enter the backend URL, tap **Test Connection** (`ASAP backend alive`), switch briefly to **Guard / Haven Mode** -> tap **Sync FCM** (registers `GRD_01`), then switch back to **Student Mode**. *(Optional: test locked screen wake from a second device or second curl SOS).*
+2. **Trigger & Asymmetric Routing (20s):** Tap **TRIGGER SOS**, show the 5-second haptic countdown + **Slide to Cancel**, let it reach `0`, and point out the instant Safe Haven route (**24/7 Library Desk — ~116 m**) and **Full-Screen Visual OTP** (e.g., `AMBER FALCON`).
+3. **Visual OTP & Guard Dashboard Live Sync (20s):** Tap the Visual OTP card to launch the bright strobe full-screen beacon for guard verification at 10 meters. On the Guard Dashboard, show the pulsing red pin and matching Visual OTP updating automatically within 3 seconds.
+4. **Silent Duress PIN (`9999`) + Audio Forensics (30s):** Return from full-screen OTP, tap **Deactivate / PIN**, enter **`9999`**. Show the phone faking *"Alert Cancelled — System Normal"* while the Guard Dashboard flashes **`CODE RED — DURESS`**, rolling 30s `.m4a` clips keep uploading, and clicking play on the dashboard plays your voice with `SHA-256 Verified ✓`. Hold the neutral status badge for **2 seconds** to exit covert stealth cleanly (or enter **`1234`** on a normal SOS to resolve it off the map).
+5. **Offline Dead-Zone Resilience (30s):** Enable **Airplane Mode**, trigger SOS, speak briefly so audio clips queue in SQLite, point out local Haversine Safe Haven routing + amber **`Offline Queue`** banner + **Send Offline SOS via SMS** (`ASAP_SOS|STU_101|...|MoveTo:SANC_01`), then turn Airplane Mode **OFF** and watch everything auto-flush to the Guard Dashboard and resolve with **`1234`**.
