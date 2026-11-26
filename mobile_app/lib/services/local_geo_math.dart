@@ -3,12 +3,14 @@ import 'dart:math' as math;
 import 'package:mobile_app/services/api_service.dart';
 
 class CachedSanctuary {
+  static const String defaultSmsGatewayNumber = '+919999000112';
+
   final String id;
   final String name;
   final String type;
   final double latitude;
   final double longitude;
-  final String? contactPhone;
+  final String contactPhone;
   final bool isActive;
 
   const CachedSanctuary({
@@ -17,9 +19,14 @@ class CachedSanctuary {
     required this.type,
     required this.latitude,
     required this.longitude,
-    this.contactPhone,
+    this.contactPhone = defaultSmsGatewayNumber,
     this.isActive = true,
   });
+
+  static String _resolvePhone(dynamic raw) {
+    final candidate = raw?.toString().trim() ?? '';
+    return candidate.isNotEmpty ? candidate : defaultSmsGatewayNumber;
+  }
 
   factory CachedSanctuary.fromJson(Map<String, dynamic> json) {
     return CachedSanctuary(
@@ -28,7 +35,7 @@ class CachedSanctuary {
       type: (json['type'] as String?) ?? 'security_post',
       latitude: (json['latitude'] as num).toDouble(),
       longitude: (json['longitude'] as num).toDouble(),
-      contactPhone: json['contact_phone'] as String?,
+      contactPhone: _resolvePhone(json['contact_phone']),
       isActive: (json['is_active'] as bool?) ?? true,
     );
   }
@@ -40,7 +47,7 @@ class CachedSanctuary {
       type: (row['type'] as String?) ?? 'security_post',
       latitude: (row['latitude'] as num).toDouble(),
       longitude: (row['longitude'] as num).toDouble(),
-      contactPhone: row['contact_phone'] as String?,
+      contactPhone: _resolvePhone(row['contact_phone']),
       isActive: ((row['is_active'] as num?) ?? 1) == 1,
     );
   }
@@ -154,9 +161,40 @@ class LocalGeoMath {
           distanceM: double.parse(dist.toStringAsFixed(1)),
           latitude: s.latitude,
           longitude: s.longitude,
+          contactPhone: s.contactPhone,
         );
       }
     }
     return closest;
+  }
+
+  /// Resolves a valid campus SMS recipient number with demo gateway fallback.
+  static String resolveSmsRecipient({
+    NearestHaven? haven,
+    List<CachedSanctuary> sanctuaries = const [],
+  }) {
+    final havenPhone = haven?.contactPhone?.trim();
+    if (havenPhone != null && havenPhone.isNotEmpty) {
+      return havenPhone;
+    }
+    if (haven != null) {
+      for (final s in sanctuaries) {
+        if (s.id == haven.id && s.contactPhone.trim().isNotEmpty) {
+          return s.contactPhone.trim();
+        }
+      }
+    }
+    return CachedSanctuary.defaultSmsGatewayNumber;
+  }
+
+  /// Builds `sms:<phone>?body=...` using Uri.encodeComponent so Google Messages
+  /// populates the recipient directly and renders spaces cleanly without `+`.
+  static Uri buildOfflineSmsUri({
+    required String recipientPhone,
+    required String smsBody,
+  }) {
+    return Uri.parse(
+      'sms:$recipientPhone?body=${Uri.encodeComponent(smsBody)}',
+    );
   }
 }

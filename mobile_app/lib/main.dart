@@ -426,9 +426,18 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     final moveTarget = haven?.id ?? 'DISPATCH';
     final smsBody = 'ASAP_SOS|$_userId|$latStr,$lonStr|MoveTo:$moveTarget';
 
-    final smsUri = Uri(
-      scheme: 'sms',
-      queryParameters: {'body': smsBody},
+    List<CachedSanctuary> sanctuaries = const [];
+    if (haven != null && (haven.contactPhone == null || haven.contactPhone!.isEmpty)) {
+      sanctuaries = await OfflineQueueService.instance.getCachedSanctuaries();
+    }
+
+    final recipientPhone = LocalGeoMath.resolveSmsRecipient(
+      haven: haven,
+      sanctuaries: sanctuaries,
+    );
+    final smsUri = LocalGeoMath.buildOfflineSmsUri(
+      recipientPhone: recipientPhone,
+      smsBody: smsBody,
     );
 
     try {
@@ -436,23 +445,30 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         smsUri,
         mode: LaunchMode.externalApplication,
       );
-      if (!launched && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('No SMS app available on this device.'),
-            backgroundColor: Color(0xFF9A6700),
-          ),
-        );
+      if (!launched) {
+        await _copySmsFallbackAndNotify(recipientPhone, smsBody);
       }
     } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Could not open SMS composer.'),
-          backgroundColor: Color(0xFF9A6700),
-        ),
-      );
+      await _copySmsFallbackAndNotify(recipientPhone, smsBody);
     }
+  }
+
+  Future<void> _copySmsFallbackAndNotify(
+    String recipientPhone,
+    String smsBody,
+  ) async {
+    await Clipboard.setData(
+      ClipboardData(text: 'To: $recipientPhone\n$smsBody'),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'No SMS app available. Copied SOS text & gateway ($recipientPhone) to clipboard.',
+        ),
+        backgroundColor: const Color(0xFF9A6700),
+      ),
+    );
   }
 
   void _startDevHoldTimer() {

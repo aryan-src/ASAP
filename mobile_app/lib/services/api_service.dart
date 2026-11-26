@@ -9,6 +9,7 @@ class NearestHaven {
   final double distanceM;
   final double latitude;
   final double longitude;
+  final String? contactPhone;
 
   const NearestHaven({
     required this.id,
@@ -16,15 +17,19 @@ class NearestHaven {
     required this.distanceM,
     required this.latitude,
     required this.longitude,
+    this.contactPhone,
   });
 
   factory NearestHaven.fromJson(Map<String, dynamic> json) {
+    final rawPhone = json['contact_phone']?.toString().trim();
     return NearestHaven(
       id: json['id'] as String,
       name: json['name'] as String,
       distanceM: (json['distance_m'] as num).toDouble(),
       latitude: (json['latitude'] as num).toDouble(),
       longitude: (json['longitude'] as num).toDouble(),
+      contactPhone:
+          (rawPhone != null && rawPhone.isNotEmpty) ? rawPhone : null,
     );
   }
 }

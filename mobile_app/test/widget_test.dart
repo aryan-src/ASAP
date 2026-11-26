@@ -190,6 +190,34 @@ void main() {
     expect(haven!.id, 'SANC_01');
     expect(haven.name, '24/7 Library Desk');
     expect(haven.distanceM, inInclusiveRange(100.0, 130.0));
+    expect(haven.contactPhone, '+919876543210');
+
+    final missingPhoneHaven = CachedSanctuary.fromJson({
+      'id': 'SANC_TEST',
+      'name': 'Test Gate',
+      'latitude': 26.5123,
+      'longitude': 80.2329,
+    });
+    expect(missingPhoneHaven.contactPhone, '+919999000112');
+
+    expect(
+      LocalGeoMath.resolveSmsRecipient(haven: haven),
+      '+919876543210',
+    );
+    expect(
+      LocalGeoMath.resolveSmsRecipient(haven: null),
+      '+919999000112',
+    );
+
+    final smsUri = LocalGeoMath.buildOfflineSmsUri(
+      recipientPhone: '+919999000112',
+      smsBody: 'ASAP_SOS|STU_101|26.512300,80.232900|MoveTo:SANC_01 Help Now',
+    );
+    expect(smsUri.scheme, 'sms');
+    expect(smsUri.path, '+919999000112');
+    expect(smsUri.toString(), startsWith('sms:+919999000112?body='));
+    expect(smsUri.query.contains('Help%20Now'), isTrue);
+    expect(smsUri.query.contains('Help+Now'), isFalse);
 
     final outOfRange = LocalGeoMath.findNearestHaven(
       28.0,
