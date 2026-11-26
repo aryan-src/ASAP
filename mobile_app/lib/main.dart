@@ -4,6 +4,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_app/services/api_service.dart';
 import 'package:mobile_app/services/audio_evidence_service.dart';
+import 'package:mobile_app/services/emergency_platform_service.dart';
 import 'package:mobile_app/services/location_service.dart';
 
 void main() {
@@ -11,6 +12,8 @@ void main() {
 }
 
 enum SosScreenState { idle, countdown, sending, active }
+
+enum AppRoleMode { student, guard }
 
 class AsapApp extends StatelessWidget {
   const AsapApp({super.key});
@@ -66,10 +69,56 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   bool _isFakeIdleStealth = false;
   Timer? _devResetHoldTimer;
 
+  // Guard / Haven Mode & Lock-Screen Alarm state
+  AppRoleMode _roleMode = AppRoleMode.student;
+  IncomingGuardAlert? _activeGuardAlert;
+  bool _canUseFullScreenIntent = true;
+  Timer? _guardTestCountdownTimer;
+  int _guardTestSecondsLeft = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    EmergencyPlatformService.listenForIncomingAlerts(_handleIncomingGuardAlert);
+    unawaited(_initPlatformAlertState());
+  }
+
+  Future<void> _refreshFullScreenPermission() async {
+    final allowed = await EmergencyPlatformService.canUseFullScreenIntent();
+    if (!mounted) return;
+    setState(() => _canUseFullScreenIntent = allowed);
+  }
+
+  Future<void> _initPlatformAlertState() async {
+    final canFullScreen =
+        await EmergencyPlatformService.canUseFullScreenIntent();
+    final pendingAlert =
+        await EmergencyPlatformService.consumePendingEmergencyAlert();
+    if (!mounted) return;
+    setState(() {
+      _canUseFullScreenIntent = canFullScreen;
+      if (pendingAlert != null) {
+        _roleMode = AppRoleMode.guard;
+        _activeGuardAlert = pendingAlert;
+      }
+    });
+  }
+
+  void _handleIncomingGuardAlert(IncomingGuardAlert alert) {
+    if (!mounted) return;
+    _guardTestCountdownTimer?.cancel();
+    setState(() {
+      _guardTestSecondsLeft = 0;
+      _roleMode = AppRoleMode.guard;
+      _activeGuardAlert = alert;
+    });
+  }
+
   @override
   void dispose() {
     _countdownTimer?.cancel();
     _devResetHoldTimer?.cancel();
+    _guardTestCountdownTimer?.cancel();
     unawaited(_audioService.dispose());
     _urlController.dispose();
     super.dispose();
@@ -172,17 +221,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         _screenState = SosScreenState.active;
       });
 
-      unawaited(
-        _audioService.start(
-          baseUrl: _urlController.text,
-          incidentId: result.incidentId,
-          onStatusChanged: (state) {
-            if (mounted) {
-              setState(() => _audioState = state);
-            }
-          },
-        ),
-      );
+      unawaited(_startAudioAndForegroundService(result.incidentId));
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -196,6 +235,19 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         ),
       );
     }
+  }
+
+  Future<void> _startAudioAndForegroundService(String incidentId) async {
+    await _audioService.start(
+      baseUrl: _urlController.text,
+      incidentId: incidentId,
+      onStatusChanged: (state) {
+        if (mounted) {
+          setState(() => _audioState = state);
+        }
+      },
+    );
+    await EmergencyPlatformService.startForegroundService();
   }
 
   void _startDevHoldTimer() {
@@ -215,6 +267,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   Future<void> _forceDevStopStealth() async {
     _countdownTimer?.cancel();
     await _audioService.stop();
+    await EmergencyPlatformService.stopForegroundService();
     if (!mounted) return;
     HapticFeedback.mediumImpact();
     setState(() {
@@ -252,6 +305,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
     if (cancelRes.isStopAll) {
       await _audioService.stop();
+      await EmergencyPlatformService.stopForegroundService();
       if (!mounted) return;
       setState(() {
         _screenState = SosScreenState.idle;
@@ -269,7 +323,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         ),
       );
     } else if (cancelRes.isDuressStealth) {
-      // Duress PIN: Fake calm idle screen while covert audio continues!
+      // Duress PIN: Fake calm idle screen while covert audio & Foreground Service continue!
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = true;
@@ -283,6 +337,64 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         ),
       );
     }
+  }
+
+  Future<void> _startLockScreenAlarmTest() async {
+    await EmergencyPlatformService.requestNotificationPermission();
+    final canFullScreen =
+        await EmergencyPlatformService.canUseFullScreenIntent();
+    if (!mounted) return;
+
+    setState(() {
+      _canUseFullScreenIntent = canFullScreen;
+      _guardTestSecondsLeft = 5;
+    });
+
+    const sampleAlert = IncomingGuardAlert(
+      incidentId: 'INC_LOCK_TEST',
+      studentId: 'STU_101',
+      havenName: '24/7 Library Desk',
+      distanceM: '116.4',
+      visualOtpColor: '#FFBF00',
+      visualOtpCode: 'AMBER FALCON',
+    );
+
+    await EmergencyPlatformService.scheduleLockScreenAlarm(
+      delay: const Duration(seconds: 5),
+      alert: sampleAlert,
+    );
+
+    _guardTestCountdownTimer?.cancel();
+    _guardTestCountdownTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        if (_guardTestSecondsLeft > 1) {
+          setState(() => _guardTestSecondsLeft--);
+        } else {
+          timer.cancel();
+          setState(() => _guardTestSecondsLeft = 0);
+        }
+      },
+    );
+  }
+
+  Future<void> _acknowledgeAndSilenceAlert() async {
+    await EmergencyPlatformService.silenceEmergencyAlarm();
+    if (!mounted) return;
+    setState(() {
+      _activeGuardAlert = null;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Emergency alert acknowledged & silenced.'),
+        backgroundColor: Color(0xFF1F6F3D),
+        duration: Duration(seconds: 2),
+      ),
+    );
   }
 
   void _openFullScreenVisualOtp() {
@@ -311,6 +423,25 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final badgeText = _roleMode == AppRoleMode.student
+        ? 'STU_101 — Student'
+        : 'GUARD_01 — Responder';
+
+    Widget bodyContent;
+    if (_activeGuardAlert != null) {
+      bodyContent = _buildGuardAlertBody(_activeGuardAlert!);
+    } else if (_screenState == SosScreenState.idle &&
+        _roleMode == AppRoleMode.guard) {
+      bodyContent = _buildGuardModeBody();
+    } else {
+      bodyContent = switch (_screenState) {
+        SosScreenState.idle => _buildIdleBody(),
+        SosScreenState.countdown => _buildCountdownBody(),
+        SosScreenState.sending => _buildSendingBody(),
+        SosScreenState.active => _buildActiveBody(),
+      };
+    }
+
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF161B22),
@@ -331,9 +462,9 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
                 borderRadius: BorderRadius.circular(20),
                 border: Border.all(color: Colors.white24),
               ),
-              child: const Text(
-                'STU_101 — Student',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              child: Text(
+                badgeText,
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
               ),
             ),
           ),
@@ -342,14 +473,330 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(20),
-          child: switch (_screenState) {
-            SosScreenState.idle => _buildIdleBody(),
-            SosScreenState.countdown => _buildCountdownBody(),
-            SosScreenState.sending => _buildSendingBody(),
-            SosScreenState.active => _buildActiveBody(),
-          },
+          child: bodyContent,
         ),
       ),
+    );
+  }
+
+  Widget _buildRoleToggle() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: const Color(0xFF161B22),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _roleSegmentButton(
+              label: 'Student Mode',
+              icon: Icons.person_outline,
+              selected: _roleMode == AppRoleMode.student,
+              onTap: () => setState(() => _roleMode = AppRoleMode.student),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Expanded(
+            child: _roleSegmentButton(
+              label: 'Guard / Haven Mode',
+              icon: Icons.shield_outlined,
+              selected: _roleMode == AppRoleMode.guard,
+              onTap: () {
+                setState(() => _roleMode = AppRoleMode.guard);
+                unawaited(_refreshFullScreenPermission());
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _roleSegmentButton({
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFF21262D) : Colors.transparent,
+          borderRadius: BorderRadius.circular(9),
+          border: selected ? Border.all(color: Colors.white24) : null,
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 16,
+              color: selected ? Colors.white : Colors.white54,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: selected ? FontWeight.bold : FontWeight.w500,
+                  color: selected ? Colors.white : Colors.white60,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGuardModeBody() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildRoleToggle(),
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: const Color(0xFF161B22),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFF388BFD), width: 1.5),
+          ),
+          child: const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.security, color: Color(0xFF58A6FF)),
+                  SizedBox(width: 8),
+                  Text(
+                    'RESPONDER STANDBY ACTIVE',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.1,
+                      color: Color(0xFF58A6FF),
+                    ),
+                  ),
+                ],
+              ),
+              SizedBox(height: 10),
+              Text(
+                'Ready for High-Priority SOS Alerts',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.white,
+                ),
+              ),
+              SizedBox(height: 6),
+              Text(
+                'Alerts route via Android STREAM_ALARM to ring over silent mode and wake the lock screen.',
+                style: TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+            ],
+          ),
+        ),
+        if (!_canUseFullScreenIntent) ...[
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF3A240B),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFD29922)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Lock-screen wake permission disabled on this device.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFFFFD33D),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                ElevatedButton(
+                  onPressed:
+                      EmergencyPlatformService.openFullScreenIntentSettings,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFFD29922),
+                    foregroundColor: Colors.black,
+                  ),
+                  child: const Text('Allow Full-Screen Lock Display'),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const Spacer(),
+        if (_guardTestSecondsLeft > 0) ...[
+          Container(
+            padding: const EdgeInsets.all(14),
+            margin: const EdgeInsets.only(bottom: 14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF2B1215),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFFF3B30)),
+            ),
+            child: Text(
+              'Lock your emulator screen now! Waking in ${_guardTestSecondsLeft}s...',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.bold,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        ],
+        ElevatedButton.icon(
+          onPressed:
+              _guardTestSecondsLeft > 0 ? null : _startLockScreenAlarmTest,
+          icon: const Icon(Icons.notifications_active, size: 22),
+          label: const Text('Test Lock-Screen Alarm (5s Delay)'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFFD32F2F),
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            textStyle: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        const Text(
+          'Tap the button, then press Power on your phone/emulator to test locked-screen alarm override.',
+          style: TextStyle(color: Colors.white54, fontSize: 12),
+          textAlign: TextAlign.center,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildGuardAlertBody(IncomingGuardAlert alert) {
+    final otpColor = _parseHexColor(alert.visualOtpColor);
+    final otpTextColor =
+        otpColor.computeLuminance() > 0.5 ? Colors.black : Colors.white;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: const Color(0xFF490B0E),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFFF3B30), width: 2),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.warning_amber_rounded,
+                          color: Colors.white, size: 24),
+                      SizedBox(width: 8),
+                      Text(
+                        'INCOMING CAMPUS SOS',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 1.2,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    alert.incidentId,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white70,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Student ${alert.studentId} requires assistance',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Nearest Safe Haven: ${alert.havenName} (${alert.distanceM}m away)',
+                style: const TextStyle(color: Colors.white70, fontSize: 14),
+              ),
+            ],
+          ),
+        ),
+        Container(
+          padding: const EdgeInsets.symmetric(vertical: 34, horizontal: 20),
+          decoration: BoxDecoration(
+            color: otpColor,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Column(
+            children: [
+              Text(
+                'MATCH THIS VISUAL OTP WITH STUDENT',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 1.3,
+                  color: otpTextColor.withValues(alpha: 0.85),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                alert.visualOtpCode,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 40,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 2.5,
+                  color: otpTextColor,
+                ),
+              ),
+            ],
+          ),
+        ),
+        ElevatedButton.icon(
+          onPressed: _acknowledgeAndSilenceAlert,
+          icon: const Icon(Icons.volume_off, size: 24),
+          label: const Text('Acknowledge & Silence'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF1F6F3D),
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            textStyle: const TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -360,6 +807,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
     return Column(
       children: [
+        if (!_isFakeIdleStealth) _buildRoleToggle(),
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(

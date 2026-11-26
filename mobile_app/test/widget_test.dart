@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mobile_app/main.dart';
 import 'package:mobile_app/services/api_service.dart';
 import 'package:mobile_app/services/audio_evidence_service.dart';
+import 'package:mobile_app/services/emergency_platform_service.dart';
 
 void main() {
   testWidgets('ASAP home screen enters 5s countdown and can slide to cancel', (
@@ -125,5 +126,34 @@ void main() {
     expect(find.text('HOLD UP TO GUARD AT 10 METERS'), findsOneWidget);
     expect(find.text('AMBER FALCON'), findsOneWidget);
     expect(find.text('Close Full-Screen Beacon'), findsOneWidget);
+  });
+
+  testWidgets('Switching to Guard / Haven Mode shows lock-screen test controls', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(const AsapApp());
+
+    expect(find.text('Guard / Haven Mode'), findsOneWidget);
+    await tester.tap(find.text('Guard / Haven Mode'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('GUARD_01 — Responder'), findsOneWidget);
+    expect(find.text('RESPONDER STANDBY ACTIVE'), findsOneWidget);
+    expect(find.text('Test Lock-Screen Alarm (5s Delay)'), findsOneWidget);
+  });
+
+  test('IncomingGuardAlert maps payload cleanly', () {
+    final alert = IncomingGuardAlert.fromMap({
+      'incident_id': 'INC_77',
+      'student_id': 'STU_101',
+      'haven_name': '24/7 Library Desk',
+      'distance_m': '116.4',
+      'visual_otp_color': '#FFBF00',
+      'visual_otp_code': 'AMBER FALCON',
+    });
+
+    expect(alert.incidentId, 'INC_77');
+    expect(alert.visualOtpCode, 'AMBER FALCON');
+    expect(alert.toMap()['haven_name'], '24/7 Library Desk');
   });
 }
