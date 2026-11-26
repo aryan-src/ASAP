@@ -67,3 +67,13 @@ class IncidentActiveResponse(BaseModel):
     nearest_haven: Optional[NearestHavenResponse] = None
     created_at: str
     audio_evidence: List[AudioEvidenceItem] = []
+
+
+class SanctuaryResponse(BaseModel):
+    id: str
+    name: str
+    type: str
+    latitude: float
+    longitude: float
+    contact_phone: Optional[str] = None
+    is_active: bool = True

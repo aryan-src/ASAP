@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import hashlib
 import logging
+from pathlib import Path
 import random
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -8,6 +9,7 @@ import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from backend import db, redis_geo
 from backend.schemas import (
@@ -18,7 +20,10 @@ from backend.schemas import (
     SOSCancelResponse,
     SOSTriggerRequest,
     SOSTriggerResponse,
+    SanctuaryResponse,
 )
+
+DASHBOARD_HTML_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
 
 logger = logging.getLogger(__name__)
 
@@ -228,3 +233,23 @@ def cancel_sos(incident_id: str, payload: SOSCancelRequest):
 def get_active_incidents():
     active_list = db.list_active_incidents()
     return [IncidentActiveResponse(**inc) for inc in active_list]
+
+
+@app.get(
+    "/api/v1/sanctuaries",
+    response_model=List[SanctuaryResponse],
+    tags=["Security Portal"],
+)
+def get_sanctuaries():
+    sanctuaries_map = db.get_sanctuaries_map()
+    return [SanctuaryResponse(**item) for item in sanctuaries_map.values()]
+
+
+@app.get("/dashboard", include_in_schema=False)
+def serve_dashboard():
+    if not DASHBOARD_HTML_PATH.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Dashboard index.html not found",
+        )
+    return FileResponse(DASHBOARD_HTML_PATH, media_type="text/html")

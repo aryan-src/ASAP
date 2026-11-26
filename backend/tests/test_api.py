@@ -177,3 +177,19 @@ def test_real_pin_cancels_incident():
     # Must NOT appear in GET /api/v1/sos/active
     active_resp = client.get("/api/v1/sos/active")
     assert len(active_resp.json()) == 0
+
+
+def test_get_sanctuaries_returns_six_havens():
+    response = client.get("/api/v1/sanctuaries")
+    assert response.status_code == 200
+    items = response.json()
+    assert len(items) == 6
+    assert items[0]["id"] == "SANC_01"
+    assert "latitude" in items[0] and "longitude" in items[0]
+
+
+def test_serve_dashboard_html():
+    response = client.get("/dashboard")
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Project ASAP" in response.text
