@@ -82,6 +82,26 @@ class AudioUploadResult {
   }
 }
 
+class SosCancelResult {
+  final String action;
+  final String status;
+
+  const SosCancelResult({
+    required this.action,
+    required this.status,
+  });
+
+  bool get isStopAll => action == 'STOP_ALL';
+  bool get isDuressStealth => action == 'FAKE_CANCEL_CONTINUE_SILENTLY';
+
+  factory SosCancelResult.fromJson(Map<String, dynamic> json) {
+    return SosCancelResult(
+      action: json['action'] as String,
+      status: json['status'] as String,
+    );
+  }
+}
+
 class ApiService {
   static String normalizeBaseUrl(String rawUrl) {
     return rawUrl.trim().replaceAll(RegExp(r'/+$'), '');
@@ -191,6 +211,44 @@ class ApiService {
         return AudioUploadResult.fromJson(data);
       }
       throw Exception('Audio upload failed (${response.statusCode}): ${response.body}');
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Calls `POST <baseUrl>/api/v1/sos/<incidentId>/cancel` with the user's PIN.
+  static Future<SosCancelResult> cancelSos({
+    required String baseUrl,
+    required String incidentId,
+    required String pin,
+    String userId = 'STU_101',
+    http.Client? client,
+  }) async {
+    final normalizedBase = normalizeBaseUrl(baseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final response = await httpClient
+          .post(
+            Uri.parse('$normalizedBase/api/v1/sos/$incidentId/cancel'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'user_id': userId,
+              'pin': pin,
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return SosCancelResult.fromJson(data);
+      }
+      if (response.statusCode == 403 || response.statusCode == 400) {
+        throw Exception('Invalid PIN');
+      }
+      throw Exception('Cancel failed (${response.statusCode}): ${response.body}');
     } finally {
       if (client == null) {
         httpClient.close();

@@ -73,11 +73,13 @@ Called when a PIN is entered on the SOS abort/cancel screen.
 
 ### Response Scenarios
 * **Real PIN (`1234`):**
-  * Incident status set to `CANCELLED`.
-  * Response: `{"action": "STOP_ALL", "status": "CANCELLED"}`
+  * Incident status set to `RESOLVED`.
+  * Response (`200 OK`): `{"action": "STOP_ALL", "status": "RESOLVED"}`
 * **Duress PIN (`9999`):**
-  * Incident status set to `DURESS_ACTIVE`, `is_duress = true`.
-  * Response: `{"action": "FAKE_CANCEL_CONTINUE_SILENTLY", "status": "DURESS_ACTIVE"}`
+  * Incident remains `ACTIVE` with `is_duress = true`.
+  * Response (`200 OK`): `{"action": "FAKE_CANCEL_CONTINUE_SILENTLY", "status": "ACTIVE"}`
+* **Wrong PIN:**
+  * Response (`403 Forbidden`): `{"detail": "Invalid PIN"}`
 
 ---
 

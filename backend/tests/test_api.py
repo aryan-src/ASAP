@@ -127,7 +127,7 @@ def test_cancel_invalid_pin():
         f"/api/v1/sos/{incident_id}/cancel",
         json={"user_id": "STU_101", "pin": "0000"},
     )
-    assert response.status_code == 400
+    assert response.status_code == 403
     assert response.json()["detail"] == "Invalid PIN"
 
 
@@ -146,15 +146,15 @@ def test_duress_pin_protocol():
     assert response.status_code == 200
     data = response.json()
     assert data["action"] == "FAKE_CANCEL_CONTINUE_SILENTLY"
-    assert data["status"] == "DURESS_ACTIVE"
+    assert data["status"] == "ACTIVE"
 
-    # Must still appear in GET /api/v1/sos/active
+    # Must still appear in GET /api/v1/sos/active with is_duress = True
     active_resp = client.get("/api/v1/sos/active")
     active_incidents = active_resp.json()
     assert len(active_incidents) == 1
     assert active_incidents[0]["incident_id"] == incident_id
     assert active_incidents[0]["is_duress"] is True
-    assert active_incidents[0]["status"] == "DURESS_ACTIVE"
+    assert active_incidents[0]["status"] == "ACTIVE"
 
 
 def test_real_pin_cancels_incident():
@@ -172,7 +172,7 @@ def test_real_pin_cancels_incident():
     assert response.status_code == 200
     data = response.json()
     assert data["action"] == "STOP_ALL"
-    assert data["status"] == "CANCELLED"
+    assert data["status"] == "RESOLVED"
 
     # Must NOT appear in GET /api/v1/sos/active
     active_resp = client.get("/api/v1/sos/active")

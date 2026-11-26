@@ -151,7 +151,12 @@ def update_incident_status(
     if is_duress is not None:
         updates["is_duress"] = is_duress
 
-    client.table("incidents").update(updates).eq("id", incident_id).execute()
+    try:
+        client.table("incidents").update(updates).eq("id", incident_id).execute()
+        logger.info("Updated incident %s -> status=%s is_duress=%s", incident_id, new_status, is_duress)
+    except Exception as exc:
+        logger.error("Supabase update failed for %s: %s", incident_id, exc, exc_info=True)
+        raise
 
 
 def save_audio_evidence(

@@ -211,16 +211,16 @@ def cancel_sos(incident_id: str, payload: SOSCancelRequest):
     duress_pin = user_info.get("duress_pin") or "9999"
 
     if payload.pin == real_pin:
-        db.update_incident_status(incident_id, "CANCELLED")
-        return SOSCancelResponse(action="STOP_ALL", status="CANCELLED")
+        db.update_incident_status(incident_id, "RESOLVED")
+        return SOSCancelResponse(action="STOP_ALL", status="RESOLVED")
     elif payload.pin == duress_pin:
-        db.update_incident_status(incident_id, "DURESS_ACTIVE", is_duress=True)
+        db.update_incident_status(incident_id, "ACTIVE", is_duress=True)
         return SOSCancelResponse(
-            action="FAKE_CANCEL_CONTINUE_SILENTLY", status="DURESS_ACTIVE"
+            action="FAKE_CANCEL_CONTINUE_SILENTLY", status="ACTIVE"
         )
     else:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid PIN",
         )
 

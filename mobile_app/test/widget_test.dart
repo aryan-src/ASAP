@@ -91,4 +91,39 @@ void main() {
     final digest = sha256.convert(utf8.encode('asap-audio-test')).toString();
     expect(digest.length, 64);
   });
+
+  test('SosCancelResult distinguishes real PIN vs duress PIN', () {
+    final realRes = SosCancelResult.fromJson({
+      'action': 'STOP_ALL',
+      'status': 'RESOLVED',
+    });
+    expect(realRes.isStopAll, isTrue);
+    expect(realRes.isDuressStealth, isFalse);
+
+    final duressRes = SosCancelResult.fromJson({
+      'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+      'status': 'ACTIVE',
+    });
+    expect(duressRes.isStopAll, isFalse);
+    expect(duressRes.isDuressStealth, isTrue);
+  });
+
+  testWidgets('FullScreenVisualOtpScreen displays high-contrast code and closes', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: FullScreenVisualOtpScreen(
+          incidentId: 'INC_99',
+          otpColor: Color(0xFFFFBF00),
+          otpCode: 'AMBER FALCON',
+        ),
+      ),
+    );
+
+    expect(find.text('INC_99'), findsOneWidget);
+    expect(find.text('HOLD UP TO GUARD AT 10 METERS'), findsOneWidget);
+    expect(find.text('AMBER FALCON'), findsOneWidget);
+    expect(find.text('Close Full-Screen Beacon'), findsOneWidget);
+  });
 }

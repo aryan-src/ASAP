@@ -63,10 +63,13 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   Position? _lastPosition;
   final AudioEvidenceService _audioService = AudioEvidenceService();
   AudioEvidenceState _audioState = const AudioEvidenceState();
+  bool _isFakeIdleStealth = false;
+  Timer? _devResetHoldTimer;
 
   @override
   void dispose() {
     _countdownTimer?.cancel();
+    _devResetHoldTimer?.cancel();
     unawaited(_audioService.dispose());
     _urlController.dispose();
     super.dispose();
@@ -103,6 +106,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     HapticFeedback.heavyImpact();
 
     setState(() {
+      _isFakeIdleStealth = false;
       _screenState = SosScreenState.countdown;
       _secondsRemaining = 5;
       _cancelSlideValue = 0.0;
@@ -194,17 +198,106 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     }
   }
 
-  Future<void> _resetScreen() async {
+  void _startDevHoldTimer() {
+    _devResetHoldTimer?.cancel();
+    _devResetHoldTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        unawaited(_forceDevStopStealth());
+      }
+    });
+  }
+
+  void _cancelDevHoldTimer() {
+    _devResetHoldTimer?.cancel();
+    _devResetHoldTimer = null;
+  }
+
+  Future<void> _forceDevStopStealth() async {
     _countdownTimer?.cancel();
     await _audioService.stop();
     if (!mounted) return;
+    HapticFeedback.mediumImpact();
     setState(() {
       _screenState = SosScreenState.idle;
+      _isFakeIdleStealth = false;
       _activeResult = null;
       _lastPosition = null;
       _audioState = const AudioEvidenceState();
       _cancelSlideValue = 0.0;
     });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Dev Escape Hatch: Background recording stopped.'),
+        backgroundColor: Color(0xFF21262D),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _showDeactivatePinDialog() async {
+    final result = _activeResult;
+    if (result == null) return;
+
+    final cancelRes = await showDialog<SosCancelResult>(
+      context: context,
+      barrierDismissible: true,
+      builder: (_) => _DeactivatePinDialog(
+        baseUrl: _urlController.text,
+        incidentId: result.incidentId,
+        userId: _userId,
+      ),
+    );
+
+    if (!mounted || cancelRes == null) return;
+
+    if (cancelRes.isStopAll) {
+      await _audioService.stop();
+      if (!mounted) return;
+      setState(() {
+        _screenState = SosScreenState.idle;
+        _isFakeIdleStealth = false;
+        _activeResult = null;
+        _lastPosition = null;
+        _audioState = const AudioEvidenceState();
+        _cancelSlideValue = 0.0;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('SOS resolved safely.'),
+          backgroundColor: Color(0xFF1F6F3D),
+          duration: Duration(seconds: 3),
+        ),
+      );
+    } else if (cancelRes.isDuressStealth) {
+      // Duress PIN: Fake calm idle screen while covert audio continues!
+      setState(() {
+        _screenState = SosScreenState.idle;
+        _isFakeIdleStealth = true;
+        _cancelSlideValue = 0.0;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Alert Cancelled — System Normal'),
+          backgroundColor: Color(0xFF1F6F3D),
+          duration: Duration(seconds: 3),
+        ),
+      );
+    }
+  }
+
+  void _openFullScreenVisualOtp() {
+    final result = _activeResult;
+    if (result == null) return;
+    final otpColor = _parseHexColor(result.visualOtpColor);
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => FullScreenVisualOtpScreen(
+          incidentId: result.incidentId,
+          otpColor: otpColor,
+          otpCode: result.visualOtpCode,
+        ),
+      ),
+    );
   }
 
   Color _parseHexColor(String hex) {
@@ -226,17 +319,22 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
           style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.5),
         ),
         actions: [
-          Container(
-            margin: const EdgeInsets.only(right: 12),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: const Color(0xFF21262D),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white24),
-            ),
-            child: const Text(
-              'STU_101 — Student',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+          GestureDetector(
+            onTapDown: (_) => _startDevHoldTimer(),
+            onTapUp: (_) => _cancelDevHoldTimer(),
+            onTapCancel: _cancelDevHoldTimer,
+            child: Container(
+              margin: const EdgeInsets.only(right: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xFF21262D),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: Colors.white24),
+              ),
+              child: const Text(
+                'STU_101 — Student',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
             ),
           ),
         ],
@@ -328,6 +426,32 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
             ],
           ),
         ),
+        if (_isFakeIdleStealth) ...[
+          const SizedBox(height: 12),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF123524),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFF2EA043)),
+            ),
+            child: const Row(
+              children: [
+                Icon(Icons.check_circle_outline, color: Color(0xFF3FB950), size: 18),
+                SizedBox(width: 8),
+                Text(
+                  'Alert Cancelled — System Normal',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         Expanded(
           child: Center(
             child: GestureDetector(
@@ -620,36 +744,59 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
           const SizedBox(height: 16),
 
-          // Visual OTP Handshake Card
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 18),
-            decoration: BoxDecoration(
-              color: otpColor,
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Column(
-              children: [
-                Text(
-                  'VISUAL OTP HANDSHAKE (10m VERIFICATION)',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1.1,
-                    color: otpTextColor.withValues(alpha: 0.8),
+          // Visual OTP Handshake Card (tap to expand full-screen for 10m verification)
+          GestureDetector(
+            onTap: _openFullScreenVisualOtp,
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 18),
+              decoration: BoxDecoration(
+                color: otpColor,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                children: [
+                  Text(
+                    'VISUAL OTP HANDSHAKE (10m VERIFICATION)',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.1,
+                      color: otpTextColor.withValues(alpha: 0.8),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  result.visualOtpCode,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 32,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: 2,
-                    color: otpTextColor,
+                  const SizedBox(height: 8),
+                  Text(
+                    result.visualOtpCode,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 32,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 2,
+                      color: otpTextColor,
+                    ),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        Icons.fullscreen,
+                        size: 16,
+                        color: otpTextColor.withValues(alpha: 0.85),
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Tap to expand full-screen',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: otpTextColor.withValues(alpha: 0.85),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
 
@@ -693,19 +840,226 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
           const SizedBox(height: 20),
 
-          // Temporary Reset Button (replaced by PIN Cancel dialog later)
-          OutlinedButton.icon(
-            onPressed: _resetScreen,
-            icon: const Icon(Icons.refresh),
-            label: const Text('Reset Screen (Dev Test)'),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: Colors.white70,
+          // Deactivate SOS via Real or Duress PIN
+          ElevatedButton.icon(
+            onPressed: _showDeactivatePinDialog,
+            icon: const Icon(Icons.lock_outline),
+            label: const Text('Deactivate SOS (Enter PIN)'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF21262D),
+              foregroundColor: Colors.white,
               side: const BorderSide(color: Colors.white24),
-              padding: const EdgeInsets.symmetric(vertical: 14),
+              padding: const EdgeInsets.symmetric(vertical: 15),
             ),
           ),
         ],
       ),
+    );
+  }
+}
+
+class FullScreenVisualOtpScreen extends StatelessWidget {
+  final String incidentId;
+  final Color otpColor;
+  final String otpCode;
+
+  const FullScreenVisualOtpScreen({
+    super.key,
+    required this.incidentId,
+    required this.otpColor,
+    required this.otpCode,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final Color textColor =
+        otpColor.computeLuminance() > 0.5 ? Colors.black : Colors.white;
+
+    return Scaffold(
+      backgroundColor: otpColor,
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    incidentId,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      color: textColor.withValues(alpha: 0.85),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(Icons.close, color: textColor, size: 30),
+                    tooltip: 'Close',
+                  ),
+                ],
+              ),
+              Column(
+                children: [
+                  Text(
+                    'HOLD UP TO GUARD AT 10 METERS',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.5,
+                      color: textColor.withValues(alpha: 0.8),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Text(
+                    otpCode,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 52,
+                      height: 1.1,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 3,
+                      color: textColor,
+                    ),
+                  ),
+                ],
+              ),
+              ElevatedButton.icon(
+                onPressed: () => Navigator.of(context).pop(),
+                icon: const Icon(Icons.close),
+                label: const Text('Close Full-Screen Beacon'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: textColor,
+                  foregroundColor: otpColor,
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  textStyle: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DeactivatePinDialog extends StatefulWidget {
+  final String baseUrl;
+  final String incidentId;
+  final String userId;
+
+  const _DeactivatePinDialog({
+    required this.baseUrl,
+    required this.incidentId,
+    required this.userId,
+  });
+
+  @override
+  State<_DeactivatePinDialog> createState() => _DeactivatePinDialogState();
+}
+
+class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
+  final TextEditingController _pinController = TextEditingController();
+  String? _inlineError;
+  bool _isSubmitting = false;
+
+  @override
+  void dispose() {
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submitPin() async {
+    final enteredPin = _pinController.text.trim();
+    if (enteredPin.length != 4) {
+      setState(() => _inlineError = 'Enter your 4-digit PIN.');
+      return;
+    }
+
+    setState(() {
+      _isSubmitting = true;
+      _inlineError = null;
+    });
+
+    try {
+      final result = await ApiService.cancelSos(
+        baseUrl: widget.baseUrl,
+        incidentId: widget.incidentId,
+        pin: enteredPin,
+        userId: widget.userId,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(result);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF161B22),
+      title: const Text('Deactivate SOS'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            'Enter your 4-digit security PIN to stand down this alert.',
+            style: TextStyle(fontSize: 13, color: Colors.white70),
+          ),
+          const SizedBox(height: 14),
+          TextField(
+            controller: _pinController,
+            keyboardType: TextInputType.number,
+            maxLength: 4,
+            obscureText: true,
+            autofocus: true,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            decoration: InputDecoration(
+              labelText: '4-Digit PIN',
+              errorText: _inlineError,
+              border: const OutlineInputBorder(),
+              counterText: '',
+            ),
+            onSubmitted: (_) => _isSubmitting ? null : _submitPin(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSubmitting ? null : () => Navigator.of(context).pop(),
+          child: const Text('Back'),
+        ),
+        ElevatedButton(
+          onPressed: _isSubmitting ? null : _submitPin,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFFD32F2F),
+            foregroundColor: Colors.white,
+          ),
+          child: _isSubmitting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Text('Confirm'),
+        ),
+      ],
     );
   }
 }
