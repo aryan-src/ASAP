@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
 import 'package:mobile_app/services/api_service.dart';
+import 'package:mobile_app/services/offline_queue_service.dart';
 
 class AudioEvidenceState {
   final bool isRecording;
@@ -14,6 +15,7 @@ class AudioEvidenceState {
   final int chunkDurationSeconds;
   final int uploadedCount;
   final int verifiedCount;
+  final int queuedOfflineCount;
   final String? errorMessage;
 
   const AudioEvidenceState({
@@ -23,6 +25,7 @@ class AudioEvidenceState {
     this.chunkDurationSeconds = 30,
     this.uploadedCount = 0,
     this.verifiedCount = 0,
+    this.queuedOfflineCount = 0,
     this.errorMessage,
   });
 
@@ -33,11 +36,15 @@ class AudioEvidenceState {
     if (isRecording) {
       final base =
           'Recording Clip #$currentChunkIndex (${elapsedSeconds}s / ${chunkDurationSeconds}s) '
-          '• Uploaded & Verified: $verifiedCount';
-      return errorMessage != null ? '$base ($errorMessage)' : base;
+          '• Verified: $verifiedCount';
+      final queuedSuffix =
+          queuedOfflineCount > 0 ? ' • Queued Offline: $queuedOfflineCount' : '';
+      return errorMessage != null
+          ? '$base$queuedSuffix ($errorMessage)'
+          : '$base$queuedSuffix';
     }
-    if (uploadedCount > 0) {
-      return 'Audio stopped • Uploaded & Verified: $verifiedCount';
+    if (uploadedCount > 0 || queuedOfflineCount > 0) {
+      return 'Audio stopped • Verified: $verifiedCount • Queued: $queuedOfflineCount';
     }
     return 'Audio standby';
   }
@@ -48,6 +55,7 @@ class AudioEvidenceService {
   static const int minStopUploadSeconds = 2;
 
   final AudioRecorder _recorder = AudioRecorder();
+  final OfflineQueueService _offlineQueue;
 
   Timer? _ticker;
   bool _active = false;
@@ -58,11 +66,16 @@ class AudioEvidenceService {
   int _elapsedSeconds = 0;
   int _uploadedCount = 0;
   int _verifiedCount = 0;
+  int _queuedOfflineCount = 0;
   String? _errorMessage;
 
   String? _baseUrl;
   String? _incidentId;
+  String? _localSosId;
   void Function(AudioEvidenceState)? _onStatusChanged;
+
+  AudioEvidenceService({OfflineQueueService? offlineQueue})
+      : _offlineQueue = offlineQueue ?? OfflineQueueService.instance;
 
   AudioEvidenceState _snapshot() {
     return AudioEvidenceState(
@@ -72,6 +85,7 @@ class AudioEvidenceService {
       chunkDurationSeconds: chunkSeconds,
       uploadedCount: _uploadedCount,
       verifiedCount: _verifiedCount,
+      queuedOfflineCount: _queuedOfflineCount,
       errorMessage: _errorMessage,
     );
   }
@@ -82,9 +96,16 @@ class AudioEvidenceService {
     }
   }
 
+  /// Updates the active incident ID once an offline SOS syncs with FastAPI.
+  void updateSyncedIncidentId(String newIncidentId) {
+    _incidentId = newIncidentId;
+    _emit();
+  }
+
   Future<void> start({
     required String baseUrl,
     required String incidentId,
+    String? localSosId,
     required void Function(AudioEvidenceState) onStatusChanged,
   }) async {
     await stop();
@@ -104,9 +125,11 @@ class AudioEvidenceService {
     _elapsedSeconds = 0;
     _uploadedCount = 0;
     _verifiedCount = 0;
+    _queuedOfflineCount = 0;
     _errorMessage = null;
     _baseUrl = baseUrl;
     _incidentId = incidentId;
+    _localSosId = localSosId;
 
     try {
       await _startChunk(_chunkIndex);
@@ -123,15 +146,23 @@ class AudioEvidenceService {
       });
     } catch (e) {
       _active = false;
-      _errorMessage = 'Audio start failed: ${e.toString().replaceFirst('Exception: ', '')}';
+      _errorMessage =
+          'Audio start failed: ${e.toString().replaceFirst('Exception: ', '')}';
       _emit();
     }
   }
 
   Future<void> _startChunk(int index) async {
-    final Directory tempDir = await getTemporaryDirectory();
+    final Directory docsDir = await getApplicationDocumentsDirectory();
+    final Directory audioDir = Directory('${docsDir.path}/asap_audio');
+    if (!await audioDir.exists()) {
+      await audioDir.create(recursive: true);
+    }
+
+    final String safePrefix =
+        (_incidentId ?? _localSosId ?? 'sos').replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final String path =
-        '${tempDir.path}/asap_${_incidentId}_chunk_$index.m4a';
+        '${audioDir.path}/asap_${safePrefix}_chunk_${index}_${DateTime.now().millisecondsSinceEpoch}.m4a';
 
     await _recorder.start(
       const RecordConfig(
@@ -155,7 +186,7 @@ class AudioEvidenceService {
 
       if (!_active || _disposed) {
         if (stoppedPath != null && _elapsedSeconds >= minStopUploadSeconds) {
-          await _hashUploadAndCleanup(
+          await _hashUploadOrQueue(
             path: stoppedPath,
             chunkIndex: finishedChunk,
             recordedAt: recordedAt,
@@ -172,10 +203,10 @@ class AudioEvidenceService {
       await _startChunk(_chunkIndex);
       _emit();
 
-      // Hash & upload completed clip in the background
+      // Hash & upload (or store offline) in the background
       if (stoppedPath != null) {
         unawaited(
-          _hashUploadAndCleanup(
+          _hashUploadOrQueue(
             path: stoppedPath,
             chunkIndex: finishedChunk,
             recordedAt: recordedAt,
@@ -215,7 +246,7 @@ class AudioEvidenceService {
 
     if (stoppedPath != null) {
       if (secondsRecorded >= minStopUploadSeconds) {
-        await _hashUploadAndCleanup(
+        await _hashUploadOrQueue(
           path: stoppedPath,
           chunkIndex: finalChunk,
           recordedAt: recordedAt,
@@ -226,7 +257,7 @@ class AudioEvidenceService {
     }
   }
 
-  Future<void> _hashUploadAndCleanup({
+  Future<void> _hashUploadOrQueue({
     required String path,
     required int chunkIndex,
     required String recordedAt,
@@ -235,6 +266,7 @@ class AudioEvidenceService {
     final String? incidentId = _incidentId;
     if (baseUrl == null || incidentId == null) return;
 
+    String? sha256Hash;
     try {
       final File file = File(path);
       if (!await file.exists()) return;
@@ -245,7 +277,22 @@ class AudioEvidenceService {
         return;
       }
 
-      final String sha256Hash = sha256.convert(bytes).toString();
+      sha256Hash = sha256.convert(bytes).toString();
+
+      if (incidentId.startsWith('OFFLINE_')) {
+        await _offlineQueue.enqueuePendingAudio(
+          localSosId: _localSosId ?? incidentId,
+          incidentId: null,
+          filePath: path,
+          chunkIndex: chunkIndex,
+          sha256Hash: sha256Hash,
+          recordedAt: recordedAt,
+        );
+        _queuedOfflineCount++;
+        _errorMessage = null;
+        return;
+      }
+
       final AudioUploadResult result = await ApiService.uploadAudioChunk(
         rawBaseUrl: baseUrl,
         incidentId: incidentId,
@@ -264,8 +311,22 @@ class AudioEvidenceService {
       if (result.status == 'saved') {
         await _deleteFileQuietly(path);
       }
-    } catch (e) {
-      _errorMessage = 'Upload failed (clip #$chunkIndex)';
+    } catch (_) {
+      // Keep local .m4a clip and enqueue for auto-upload when signal returns
+      if (sha256Hash != null) {
+        await _offlineQueue.enqueuePendingAudio(
+          localSosId: _localSosId,
+          incidentId: incidentId.startsWith('OFFLINE_') ? null : incidentId,
+          filePath: path,
+          chunkIndex: chunkIndex,
+          sha256Hash: sha256Hash,
+          recordedAt: recordedAt,
+        );
+        _queuedOfflineCount++;
+        _errorMessage = 'Queued offline';
+      } else {
+        _errorMessage = 'Upload failed (clip #$chunkIndex)';
+      }
     } finally {
       _emit();
     }
@@ -279,7 +340,7 @@ class AudioEvidenceService {
         await file.delete();
       }
     } catch (_) {
-      // Ignore cleanup errors on temp files
+      // Ignore cleanup errors on files
     }
   }
 

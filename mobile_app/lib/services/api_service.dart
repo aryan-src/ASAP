@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
+import 'package:mobile_app/services/local_geo_math.dart';
 
 class NearestHaven {
   final String id;
@@ -283,6 +284,33 @@ class ApiService {
       if (response.statusCode != 200 && response.statusCode != 201) {
         throw Exception('FCM register failed (${response.statusCode}): ${response.body}');
       }
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Fetches active Safe Havens from `GET <baseUrl>/api/v1/sanctuaries` for offline caching.
+  static Future<List<CachedSanctuary>> fetchSanctuaries(
+    String baseUrl, {
+    http.Client? client,
+  }) async {
+    final normalizedBase = normalizeBaseUrl(baseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final response = await httpClient
+          .get(Uri.parse('$normalizedBase/api/v1/sanctuaries'))
+          .timeout(const Duration(seconds: 6));
+
+      if (response.statusCode == 200) {
+        final rawList = jsonDecode(response.body) as List<dynamic>;
+        return rawList
+            .map((e) => CachedSanctuary.fromJson(e as Map<String, dynamic>))
+            .toList();
+      }
+      throw Exception('Sanctuaries fetch failed (${response.statusCode})');
     } finally {
       if (client == null) {
         httpClient.close();

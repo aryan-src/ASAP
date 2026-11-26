@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,7 +7,10 @@ import 'package:mobile_app/services/api_service.dart';
 import 'package:mobile_app/services/audio_evidence_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
 import 'package:mobile_app/services/fcm_client_service.dart';
+import 'package:mobile_app/services/local_geo_math.dart';
 import 'package:mobile_app/services/location_service.dart';
+import 'package:mobile_app/services/offline_queue_service.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -88,6 +92,73 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     EmergencyPlatformService.listenForIncomingAlerts(_handleIncomingGuardAlert);
     FcmClientService.listenForegroundMessages(_handleIncomingGuardAlert);
     unawaited(_initPlatformAlertState());
+    if (Platform.environment['FLUTTER_TEST'] != 'true') {
+      unawaited(_initOfflineQueue());
+    }
+  }
+
+  Future<void> _initOfflineQueue() async {
+    await OfflineQueueService.instance.startConnectivityMonitor(
+      getBaseUrl: () => _urlController.text,
+      onSosSynced: _handleOfflineSosSynced,
+    );
+    unawaited(_syncCachedSanctuaries());
+    unawaited(
+      OfflineQueueService.instance.flushPending(
+        baseUrl: _urlController.text,
+        onSosSynced: _handleOfflineSosSynced,
+      ),
+    );
+  }
+
+  Future<void> _syncCachedSanctuaries() async {
+    try {
+      final havens = await ApiService.fetchSanctuaries(_urlController.text);
+      await OfflineQueueService.instance.cacheSanctuaries(havens);
+    } catch (_) {
+      // Keep local cached/seed sanctuaries when offline
+    }
+  }
+
+  void _handleOfflineSosSynced(String localId, SosTriggerResult syncedResult) {
+    _audioService.updateSyncedIncidentId(syncedResult.incidentId);
+    if (!mounted) return;
+    if (_activeResult?.incidentId == localId) {
+      setState(() {
+        _activeResult = syncedResult;
+      });
+    }
+    if (!_isFakeIdleStealth) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Back online! Synced SOS (${syncedResult.incidentId}) & evidence.',
+          ),
+          backgroundColor: const Color(0xFF1F6F3D),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    }
+  }
+
+  Future<void> _manualRetrySync() async {
+    final synced = await OfflineQueueService.instance.flushPending(
+      baseUrl: _urlController.text,
+      onSosSynced: _handleOfflineSosSynced,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          synced > 0
+              ? 'Synced $synced queued item(s) to server.'
+              : 'Still unable to reach backend — items remain safely queued.',
+        ),
+        backgroundColor:
+            synced > 0 ? const Color(0xFF1F6F3D) : const Color(0xFF9A6700),
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<void> _refreshFullScreenPermission() async {
@@ -127,6 +198,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     _devResetHoldTimer?.cancel();
     _guardTestCountdownTimer?.cancel();
     unawaited(FcmClientService.dispose());
+    unawaited(OfflineQueueService.instance.close());
     unawaited(_audioService.dispose());
     _urlController.dispose();
     super.dispose();
@@ -176,6 +248,13 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         _isConnected = true;
         _statusText = status;
       });
+      unawaited(_syncCachedSanctuaries());
+      unawaited(
+        OfflineQueueService.instance.flushPending(
+          baseUrl: _urlController.text,
+          onSosSynced: _handleOfflineSosSynced,
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -242,8 +321,25 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       _screenState = SosScreenState.sending;
     });
 
+    final Position pos;
     try {
-      final Position pos = await LocationService.getCurrentLocation();
+      pos = await LocationService.getCurrentLocation();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _screenState = SosScreenState.idle;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          backgroundColor: const Color(0xFF8E2222),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+      return;
+    }
+
+    try {
       final SosTriggerResult result = await ApiService.triggerSos(
         rawBaseUrl: _urlController.text,
         userId: _userId,
@@ -261,25 +357,58 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       });
 
       unawaited(_startAudioAndForegroundService(result.incidentId));
-    } catch (e) {
+    } catch (_) {
+      // Network unreachable / Airplane Mode: queue in SQLite & route locally via Haversine
+      final sanctuaries =
+          await OfflineQueueService.instance.getCachedSanctuaries();
+      final NearestHaven? localHaven = LocalGeoMath.findNearestHaven(
+        pos.latitude,
+        pos.longitude,
+        sanctuaries,
+      );
+      final String localId = 'OFFLINE_${DateTime.now().millisecondsSinceEpoch}';
+
+      await OfflineQueueService.instance.enqueuePendingSos(
+        localId: localId,
+        userId: _userId,
+        latitude: pos.latitude,
+        longitude: pos.longitude,
+        batteryLevel: 85,
+        isDuress: false,
+        createdAt: DateTime.now().toUtc().toIso8601String(),
+      );
+
       if (!mounted) return;
+      HapticFeedback.vibrate();
+
+      final offlineResult = SosTriggerResult(
+        incidentId: localId,
+        status: 'QUEUED_OFFLINE',
+        visualOtpColor: '#D29922',
+        visualOtpCode: 'OFFLINE QUEUED',
+        nearestHaven: localHaven,
+      );
+
       setState(() {
-        _screenState = SosScreenState.idle;
+        _lastPosition = pos;
+        _activeResult = offlineResult;
+        _screenState = SosScreenState.active;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(e.toString().replaceFirst('Exception: ', '')),
-          backgroundColor: const Color(0xFF8E2222),
-          duration: const Duration(seconds: 4),
-        ),
+
+      unawaited(
+        _startAudioAndForegroundService(localId, localSosId: localId),
       );
     }
   }
 
-  Future<void> _startAudioAndForegroundService(String incidentId) async {
+  Future<void> _startAudioAndForegroundService(
+    String incidentId, {
+    String? localSosId,
+  }) async {
     await _audioService.start(
       baseUrl: _urlController.text,
       incidentId: incidentId,
+      localSosId: localSosId,
       onStatusChanged: (state) {
         if (mounted) {
           setState(() => _audioState = state);
@@ -287,6 +416,43 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       },
     );
     await EmergencyPlatformService.startForegroundService();
+  }
+
+  Future<void> _sendOfflineSmsFallback() async {
+    final pos = _lastPosition;
+    final haven = _activeResult?.nearestHaven;
+    final latStr = pos != null ? pos.latitude.toStringAsFixed(6) : '0.000000';
+    final lonStr = pos != null ? pos.longitude.toStringAsFixed(6) : '0.000000';
+    final moveTarget = haven?.id ?? 'DISPATCH';
+    final smsBody = 'ASAP_SOS|$_userId|$latStr,$lonStr|MoveTo:$moveTarget';
+
+    final smsUri = Uri(
+      scheme: 'sms',
+      queryParameters: {'body': smsBody},
+    );
+
+    try {
+      final launched = await launchUrl(
+        smsUri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No SMS app available on this device.'),
+            backgroundColor: Color(0xFF9A6700),
+          ),
+        );
+      }
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not open SMS composer.'),
+          backgroundColor: Color(0xFF9A6700),
+        ),
+      );
+    }
   }
 
   void _startDevHoldTimer() {
@@ -345,6 +511,10 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     if (cancelRes.isStopAll) {
       await _audioService.stop();
       await EmergencyPlatformService.stopForegroundService();
+      if (result.incidentId.startsWith('OFFLINE_')) {
+        await OfflineQueueService.instance
+            .discardPendingSosIfEmpty(result.incidentId);
+      }
       if (!mounted) return;
       setState(() {
         _screenState = SosScreenState.idle;
@@ -362,6 +532,11 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         ),
       );
     } else if (cancelRes.isDuressStealth) {
+      if (result.incidentId.startsWith('OFFLINE_')) {
+        await OfflineQueueService.instance
+            .markPendingSosDuress(result.incidentId);
+      }
+      if (!mounted) return;
       // Duress PIN: Fake calm idle screen while covert audio & Foreground Service continue!
       setState(() {
         _screenState = SosScreenState.idle;
@@ -898,6 +1073,58 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     );
   }
 
+  Widget _buildOfflineQueueBanner() {
+    if (_isFakeIdleStealth) return const SizedBox.shrink();
+    return ValueListenableBuilder<OfflineQueueStatus>(
+      valueListenable: OfflineQueueService.instance.statusNotifier,
+      builder: (context, status, _) {
+        if (!status.hasPending) return const SizedBox.shrink();
+        return Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(top: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF3A240B),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFD29922)),
+          ),
+          child: Row(
+            children: [
+              const Icon(Icons.cloud_off, color: Color(0xFFFFD33D), size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  status.badgeLabel,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFFFFD33D),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: status.isSyncing ? null : _manualRetrySync,
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.black,
+                  backgroundColor: const Color(0xFFD29922),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                ),
+                child: const Text(
+                  'Retry Sync Now',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildIdleBody() {
     final Color pillColor = _isConnected == null
         ? Colors.grey.shade700
@@ -972,6 +1199,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
             ],
           ),
         ),
+        _buildOfflineQueueBanner(),
         if (_isFakeIdleStealth) ...[
           const SizedBox(height: 12),
           Container(
@@ -1221,6 +1449,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
               ],
             ),
           ),
+          _buildOfflineQueueBanner(),
 
           const SizedBox(height: 16),
 
@@ -1384,7 +1613,28 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
             ),
           ),
 
-          const SizedBox(height: 20),
+          const SizedBox(height: 14),
+
+          // 1-Tap Offline SMS Fallback Button
+          if (result.incidentId.startsWith('OFFLINE_')) ...[
+            ElevatedButton.icon(
+              onPressed: _sendOfflineSmsFallback,
+              icon: const Icon(Icons.sms_outlined),
+              label: const Text('Send Offline SOS via SMS'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF9A6700),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                textStyle: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ] else ...[
+            const SizedBox(height: 6),
+          ],
 
           // Deactivate SOS via Real or Duress PIN
           ElevatedButton.icon(
@@ -1535,6 +1785,27 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
     });
 
     try {
+      if (widget.incidentId.startsWith('OFFLINE_')) {
+        if (enteredPin == '1234') {
+          if (!mounted) return;
+          Navigator.of(context).pop(
+            const SosCancelResult(action: 'STOP_ALL', status: 'RESOLVED'),
+          );
+          return;
+        }
+        if (enteredPin == '9999') {
+          if (!mounted) return;
+          Navigator.of(context).pop(
+            const SosCancelResult(
+              action: 'FAKE_CANCEL_CONTINUE_SILENTLY',
+              status: 'ACTIVE',
+            ),
+          );
+          return;
+        }
+        throw Exception('Invalid PIN');
+      }
+
       final result = await ApiService.cancelSos(
         baseUrl: widget.baseUrl,
         incidentId: widget.incidentId,
