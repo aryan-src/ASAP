@@ -55,6 +55,15 @@
             android:exported="false"
             android:foregroundServiceType="microphone|location" />
 
+        <!-- High-Priority FCM Wake Service (wakes locked/closed Guard devices directly in Kotlin) -->
+        <service
+            android:name=".AsapFirebaseMessagingService"
+            android:exported="false">
+            <intent-filter android:priority="100">
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

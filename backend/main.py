@@ -7,13 +7,15 @@ from datetime import datetime, timezone
 from typing import List, Optional
 import uuid
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from backend import db, redis_geo
+from backend import db, fcm_service, redis_geo
 from backend.schemas import (
     AudioUploadResponse,
+    FcmTokenRegisterRequest,
+    FcmTokenRegisterResponse,
     IncidentActiveResponse,
     NearestHavenResponse,
     SOSCancelRequest,
@@ -44,6 +46,9 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("Startup Redis GEO seed skipped (%s).", exc)
         print(f"[ASAP Startup] Upstash Redis GEO: FALLBACK ({exc})")
+
+    fcm_ready = fcm_service.is_fcm_ready()
+    print(f"[ASAP Startup] Firebase FCM Admin: {'CONNECTED' if fcm_ready else 'FALLBACK (push disabled)'}")
     yield
 
 
@@ -90,12 +95,31 @@ def health_check():
 
 
 @app.post(
+    "/api/v1/users/fcm-token",
+    response_model=FcmTokenRegisterResponse,
+    tags=["Users"],
+)
+def register_fcm_token(payload: FcmTokenRegisterRequest):
+    db.upsert_user_fcm_token(
+        campus_reg_id=payload.campus_reg_id,
+        fcm_token=payload.fcm_token,
+        role=payload.role,
+        full_name=payload.full_name,
+    )
+    return FcmTokenRegisterResponse(
+        status="registered",
+        campus_reg_id=payload.campus_reg_id,
+        role=payload.role,
+    )
+
+
+@app.post(
     "/api/v1/sos/trigger",
     response_model=SOSTriggerResponse,
     status_code=status.HTTP_201_CREATED,
     tags=["SOS"],
 )
-def trigger_sos(payload: SOSTriggerRequest):
+def trigger_sos(payload: SOSTriggerRequest, background_tasks: BackgroundTasks):
     incident_id = f"INC_{uuid.uuid4().hex[:8].upper()}"
 
     # Load sanctuary metadata and query Redis GEO (<10ms) with Haversine fallback
@@ -144,6 +168,18 @@ def trigger_sos(payload: SOSTriggerRequest):
     }
 
     db.create_incident(incident_record)
+
+    # Dispatch high-priority FCM wake push in background so response stays <200ms
+    try:
+        responder_tokens = db.get_responder_fcm_tokens()
+        if responder_tokens:
+            background_tasks.add_task(
+                fcm_service.send_emergency_push,
+                responder_tokens,
+                incident_record,
+            )
+    except Exception as exc:
+        logger.warning("Failed to queue FCM push for %s: %s", incident_id, exc)
 
     return SOSTriggerResponse(
         incident_id=incident_id,

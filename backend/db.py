@@ -16,6 +16,7 @@ STORAGE_BUCKET = "sos-audio"
 
 # Isolated in-memory fallback store (used in pytest and when cloud keys are absent)
 local_incidents_db: Dict[str, Dict[str, Any]] = {}
+local_fcm_tokens: Dict[str, Dict[str, str]] = {}
 
 MOCK_USERS: Dict[str, Dict[str, Any]] = {
     "STU_101": {"campus_reg_id": "STU_101", "full_name": "Student A", "real_pin": "1234", "duress_pin": "9999"},
@@ -88,6 +89,96 @@ def get_user_by_reg_id(campus_reg_id: str) -> Dict[str, Any]:
         campus_reg_id,
         {"campus_reg_id": campus_reg_id, "full_name": "Campus Student", "real_pin": "1234", "duress_pin": "9999"},
     )
+
+
+def upsert_user_fcm_token(
+    campus_reg_id: str,
+    fcm_token: str,
+    role: str = "guard",
+    full_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Save or update a device's FCM push token in Supabase users (or local mock)."""
+    resolved_name = full_name or (
+        "Campus Guard" if role == "guard" else ("Safe Haven Desk" if role == "sanctuary_hub" else "Campus Student")
+    )
+    client = get_supabase_client()
+    if client is None:
+        record = {
+            "campus_reg_id": campus_reg_id,
+            "full_name": resolved_name,
+            "role": role,
+            "fcm_token": fcm_token,
+        }
+        local_fcm_tokens[campus_reg_id] = record
+        return record
+
+    try:
+        existing = (
+            client.table("users")
+            .select("campus_reg_id, full_name, role")
+            .eq("campus_reg_id", campus_reg_id)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            client.table("users").update({"fcm_token": fcm_token, "role": role}).eq(
+                "campus_reg_id", campus_reg_id
+            ).execute()
+        else:
+            client.table("users").insert(
+                {
+                    "campus_reg_id": campus_reg_id,
+                    "full_name": resolved_name,
+                    "role": role,
+                    "fcm_token": fcm_token,
+                    "real_pin": "1234",
+                    "duress_pin": "9999",
+                }
+            ).execute()
+        logger.info("Registered FCM token for %s (%s)", campus_reg_id, role)
+        return {"campus_reg_id": campus_reg_id, "role": role, "fcm_token": fcm_token}
+    except Exception as exc:
+        logger.error("Failed to save FCM token for %s: %s", campus_reg_id, exc, exc_info=True)
+        raise
+
+
+def get_responder_fcm_tokens() -> List[str]:
+    """Fetch all active guard & safe-haven FCM tokens for emergency wake alerts."""
+    client = get_supabase_client()
+    if client is None:
+        return [
+            entry["fcm_token"]
+            for entry in local_fcm_tokens.values()
+            if entry.get("role") in ("guard", "sanctuary_hub") and entry.get("fcm_token")
+        ]
+
+    tokens: List[str] = []
+    try:
+        users_resp = (
+            client.table("users")
+            .select("fcm_token")
+            .in_("role", ["guard", "sanctuary_hub"])
+            .not_.is_("fcm_token", "null")
+            .execute()
+        )
+        for row in users_resp.data or []:
+            if row.get("fcm_token"):
+                tokens.append(row["fcm_token"])
+
+        sanc_resp = (
+            client.table("sanctuaries")
+            .select("fcm_token")
+            .eq("is_active", True)
+            .not_.is_("fcm_token", "null")
+            .execute()
+        )
+        for row in sanc_resp.data or []:
+            if row.get("fcm_token"):
+                tokens.append(row["fcm_token"])
+    except Exception as exc:
+        logger.error("Failed to fetch responder FCM tokens: %s", exc, exc_info=True)
+
+    return list(dict.fromkeys(tokens))
 
 
 def create_incident(incident_record: Dict[str, Any]) -> None:

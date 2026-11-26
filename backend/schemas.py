@@ -77,3 +77,16 @@ class SanctuaryResponse(BaseModel):
     longitude: float
     contact_phone: Optional[str] = None
     is_active: bool = True
+
+
+class FcmTokenRegisterRequest(BaseModel):
+    campus_reg_id: str
+    fcm_token: str
+    role: str = Field(default="guard", pattern="^(student|guard|sanctuary_hub)$")
+    full_name: Optional[str] = None
+
+
+class FcmTokenRegisterResponse(BaseModel):
+    status: str
+    campus_reg_id: str
+    role: str

@@ -5,9 +5,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mobile_app/services/api_service.dart';
 import 'package:mobile_app/services/audio_evidence_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
+import 'package:mobile_app/services/fcm_client_service.dart';
 import 'package:mobile_app/services/location_service.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await FcmClientService.initialize();
   runApp(const AsapApp());
 }
 
@@ -75,11 +78,15 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   bool _canUseFullScreenIntent = true;
   Timer? _guardTestCountdownTimer;
   int _guardTestSecondsLeft = 0;
+  bool _isRegisteringFcm = false;
+  bool _fcmRegistered = false;
+  String _fcmStatusText = 'FCM not registered yet';
 
   @override
   void initState() {
     super.initState();
     EmergencyPlatformService.listenForIncomingAlerts(_handleIncomingGuardAlert);
+    FcmClientService.listenForegroundMessages(_handleIncomingGuardAlert);
     unawaited(_initPlatformAlertState());
   }
 
@@ -119,9 +126,41 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     _countdownTimer?.cancel();
     _devResetHoldTimer?.cancel();
     _guardTestCountdownTimer?.cancel();
+    unawaited(FcmClientService.dispose());
     unawaited(_audioService.dispose());
     _urlController.dispose();
     super.dispose();
+  }
+
+  Future<void> _registerGuardFcmToken() async {
+    if (_isRegisteringFcm) return;
+    setState(() {
+      _isRegisteringFcm = true;
+      _fcmStatusText = 'Registering FCM token...';
+    });
+
+    try {
+      final tokenPreview = await FcmClientService.fetchAndRegisterToken(
+        baseUrl: _urlController.text,
+        campusRegId: 'GRD_01',
+        role: 'guard',
+      );
+      if (!mounted) return;
+      setState(() {
+        _fcmRegistered = true;
+        _fcmStatusText = 'FCM Ready • GRD_01 ($tokenPreview)';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _fcmRegistered = false;
+        _fcmStatusText = e.toString().replaceFirst('Exception: ', '');
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _isRegisteringFcm = false);
+      }
+    }
   }
 
   Future<void> _testBackendConnection() async {
@@ -425,7 +464,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   Widget build(BuildContext context) {
     final badgeText = _roleMode == AppRoleMode.student
         ? 'STU_101 — Student'
-        : 'GUARD_01 — Responder';
+        : 'GRD_01 — Responder';
 
     Widget bodyContent;
     if (_activeGuardAlert != null) {
@@ -507,6 +546,9 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
               onTap: () {
                 setState(() => _roleMode = AppRoleMode.guard);
                 unawaited(_refreshFullScreenPermission());
+                if (!_fcmRegistered && !_isRegisteringFcm) {
+                  unawaited(_registerGuardFcmToken());
+                }
               },
             ),
           ),
@@ -601,6 +643,62 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
               Text(
                 'Alerts route via Android STREAM_ALARM to ring over silent mode and wake the lock screen.',
                 style: TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFF161B22),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: _fcmRegistered
+                  ? const Color(0xFF2EA043)
+                  : Colors.white24,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                _fcmRegistered ? Icons.cloud_done : Icons.cloud_upload_outlined,
+                color: _fcmRegistered
+                    ? const Color(0xFF3FB950)
+                    : Colors.white60,
+                size: 20,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  _fcmStatusText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: _isRegisteringFcm ? null : _registerGuardFcmToken,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF21262D),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                ),
+                child: _isRegisteringFcm
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('Sync FCM', style: TextStyle(fontSize: 12)),
               ),
             ],
           ),

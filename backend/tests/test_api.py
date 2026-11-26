@@ -3,7 +3,7 @@ import io
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import db
+from backend import db, fcm_service
 from backend.main import app
 
 
@@ -12,8 +12,10 @@ def clean_db(monkeypatch):
     """Force isolated in-memory mode and clear local database before every test."""
     monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
     db.local_incidents_db.clear()
+    db.local_fcm_tokens.clear()
     yield
     db.local_incidents_db.clear()
+    db.local_fcm_tokens.clear()
 
 
 client = TestClient(app)
@@ -193,3 +195,47 @@ def test_serve_dashboard_html():
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert "Project ASAP" in response.text
+
+
+def test_register_fcm_token_and_dispatch_on_sos(monkeypatch):
+    dispatched = []
+
+    def fake_send_push(tokens, incident_data):
+        dispatched.append((list(tokens), incident_data["incident_id"]))
+        return len(tokens)
+
+    monkeypatch.setattr(fcm_service, "send_emergency_push", fake_send_push)
+
+    # Register a Guard device FCM token
+    reg_resp = client.post(
+        "/api/v1/users/fcm-token",
+        json={
+            "campus_reg_id": "GRD_01",
+            "fcm_token": "fake-guard-token-abc",
+            "role": "guard",
+        },
+    )
+    assert reg_resp.status_code == 200
+    assert reg_resp.json()["status"] == "registered"
+
+    # Register a Student token too (should NOT be paged as a guard responder)
+    client.post(
+        "/api/v1/users/fcm-token",
+        json={
+            "campus_reg_id": "STU_101",
+            "fcm_token": "fake-student-token-xyz",
+            "role": "student",
+        },
+    )
+
+    # Trigger SOS and confirm only GRD_01 token received the background push
+    sos_resp = client.post(
+        "/api/v1/sos/trigger",
+        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+    )
+    assert sos_resp.status_code == 201
+    incident_id = sos_resp.json()["incident_id"]
+
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == ["fake-guard-token-abc"]
+    assert dispatched[0][1] == incident_id

@@ -255,4 +255,38 @@ class ApiService {
       }
     }
   }
+
+  /// Registers this device's FCM token via `POST <baseUrl>/api/v1/users/fcm-token`.
+  static Future<void> registerFcmToken({
+    required String baseUrl,
+    required String campusRegId,
+    required String fcmToken,
+    String role = 'guard',
+    http.Client? client,
+  }) async {
+    final normalizedBase = normalizeBaseUrl(baseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final response = await httpClient
+          .post(
+            Uri.parse('$normalizedBase/api/v1/users/fcm-token'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'campus_reg_id': campusRegId,
+              'fcm_token': fcmToken,
+              'role': role,
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode != 200 && response.statusCode != 201) {
+        throw Exception('FCM register failed (${response.statusCode}): ${response.body}');
+      }
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
 }

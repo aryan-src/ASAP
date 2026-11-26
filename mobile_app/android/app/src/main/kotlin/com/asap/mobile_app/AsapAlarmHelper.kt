@@ -30,6 +30,8 @@ object AsapAlarmHelper {
     private var scheduledHandler: Handler? = null
     private var scheduledRunnable: Runnable? = null
     private var testWakeLock: PowerManager.WakeLock? = null
+    private var lastTriggeredIncidentId: String? = null
+    private var lastTriggeredAtMs: Long = 0L
 
     var onActiveAlertListener: ((Map<String, String>) -> Unit)? = null
 
@@ -83,6 +85,14 @@ object AsapAlarmHelper {
     }
 
     fun triggerEmergencyAlert(context: Context, payload: Map<String, String>) {
+        val incidentId = payload["incident_id"] ?: "INC_TEST"
+        val now = System.currentTimeMillis()
+        if (incidentId == lastTriggeredIncidentId && (now - lastTriggeredAtMs) < 5_000L) {
+            return
+        }
+        lastTriggeredIncidentId = incidentId
+        lastTriggeredAtMs = now
+
         val appContext = context.applicationContext
         ensureAlarmChannel(appContext)
         startAlarmSound(appContext)
@@ -134,6 +144,8 @@ object AsapAlarmHelper {
     fun stopAlarm(context: Context) {
         cancelScheduledAlert()
         stopAlarmSound()
+        lastTriggeredIncidentId = null
+        lastTriggeredAtMs = 0L
         val manager = context.applicationContext.getSystemService(NotificationManager::class.java)
         manager.cancel(ALARM_NOTIFICATION_ID)
     }

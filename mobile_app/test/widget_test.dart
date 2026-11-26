@@ -137,8 +137,9 @@ void main() {
     await tester.tap(find.text('Guard / Haven Mode'));
     await tester.pumpAndSettle();
 
-    expect(find.text('GUARD_01 — Responder'), findsOneWidget);
+    expect(find.text('GRD_01 — Responder'), findsOneWidget);
     expect(find.text('RESPONDER STANDBY ACTIVE'), findsOneWidget);
+    expect(find.text('Sync FCM'), findsOneWidget);
     expect(find.text('Test Lock-Screen Alarm (5s Delay)'), findsOneWidget);
   });
 
