@@ -7,8 +7,12 @@ backend/.env
 !backend/.env.example
 *.json.secret
 *firebase*.json
+*firebase-adminsdk*.json
+firebase-service-account.json
+backend/firebase-service-account.json
 *service_account*.json
 *serviceAccount*.json
+mobile_app/android/app/google-services.json
 
 # Python
 __pycache__/
