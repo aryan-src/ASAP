@@ -52,9 +52,9 @@ class SosHomeScreen extends StatefulWidget {
 class _SosHomeScreenState extends State<SosHomeScreen> {
   static const String _userId = 'STU_101';
 
-  // 10.0.2.2 routes from Android Emulator directly to your Mac's localhost
+  // Default to live Render backend; editable in UI for local dev (e.g. http://10.0.2.2:8000)
   final TextEditingController _urlController = TextEditingController(
-    text: 'http://10.0.2.2:8000',
+    text: 'https://asap-campus-sos.onrender.com',
   );
 
   // Health check state
@@ -1164,7 +1164,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
                 keyboardType: TextInputType.url,
                 decoration: const InputDecoration(
                   labelText: 'Backend URL',
-                  hintText: 'http://10.0.2.2:8000',
+                  hintText: 'https://asap-campus-sos.onrender.com',
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
