@@ -134,15 +134,19 @@ def test_audio_upload_verified_hash():
     data = response.json()
     assert data["status"] == "saved"
     assert data["chunk_index"] == 1
+    assert data["storage_path"] == f"{incident_id}_chunk_1.m4a"
+    assert "audio_url" not in data
     assert data["hash_verified"] is True
 
-    # 3. Verify active endpoint returns nested audio_evidence to guard
+    # 3. Verify active endpoint returns nested audio_evidence metadata (no URLs)
     active_resp = client.get("/api/v1/sos/active", headers=guard_headers)
     assert active_resp.status_code == 200
     active_list = active_resp.json()
     assert len(active_list) == 1
     assert len(active_list[0]["audio_evidence"]) == 1
     assert active_list[0]["audio_evidence"][0]["chunk_index"] == 1
+    assert active_list[0]["audio_evidence"][0]["storage_path"] == f"{incident_id}_chunk_1.m4a"
+    assert "audio_url" not in active_list[0]["audio_evidence"][0]
     assert active_list[0]["audio_evidence"][0]["hash_verified"] is True
 
 

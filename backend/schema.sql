@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS audio_evidence (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
     chunk_index INT NOT NULL,
-    audio_url TEXT NOT NULL,
+    storage_path TEXT NOT NULL,
     sha256_hash TEXT NOT NULL,
     hash_verified BOOLEAN DEFAULT FALSE,
     recorded_at TIMESTAMPTZ DEFAULT NOW()

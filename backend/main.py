@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import hashlib
 import logging
+import os
 from pathlib import Path
 import random
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ from fastapi.responses import FileResponse
 
 from backend import auth, db, fcm_service, redis_geo
 from backend.schemas import (
+    AudioSignedChunkResponse,
     AudioUploadResponse,
     FcmTokenRegisterRequest,
     FcmTokenRegisterResponse,
@@ -74,11 +76,30 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Enable CORS so local web dashboards and mobile clients can communicate
+def get_allowed_origins() -> List[str]:
+    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        return []
+    origins: List[str] = []
+    for entry in raw.split(","):
+        cleaned = entry.strip().rstrip("/")
+        if cleaned and cleaned != "*":
+            origins.append(cleaned)
+    return origins
+
+
+class DynamicEnvCORSMiddleware(CORSMiddleware):
+    """Enforce ALLOWED_ORIGINS dynamically (default: same-origin only, no credentials)."""
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        return origin.rstrip("/") in get_allowed_origins()
+
+
+# Restrict CORS to explicitly allowlisted origins (same-origin by default)
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    DynamicEnvCORSMiddleware,
+    allow_origins=[],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -336,7 +357,7 @@ async def upload_audio_evidence(
     server_hash = hashlib.sha256(audio_bytes).hexdigest()
     hash_verified = server_hash.lower() == sha256_hash.strip().lower()
 
-    audio_url = db.save_audio_evidence(
+    storage_path = db.save_audio_evidence(
         incident_id=incident_id,
         chunk_index=chunk_index,
         audio_bytes=audio_bytes,
@@ -349,9 +370,28 @@ async def upload_audio_evidence(
         status="saved",
         incident_id=incident_id,
         chunk_index=chunk_index,
-        audio_url=audio_url,
+        storage_path=storage_path,
         hash_verified=hash_verified,
     )
+
+
+@app.get(
+    "/api/v1/sos/{incident_id}/audio",
+    response_model=List[AudioSignedChunkResponse],
+    tags=["Security Portal"],
+)
+def list_incident_audio_chunks(
+    incident_id: str,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
+    if db.get_incident(incident_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Incident {incident_id} not found",
+        )
+
+    chunks = db.list_incident_audio_signed_urls(incident_id)
+    return [AudioSignedChunkResponse(**chunk) for chunk in chunks]
 
 
 @app.post(
@@ -432,4 +472,12 @@ def serve_dashboard():
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Dashboard index.html not found",
         )
-    return FileResponse(DASHBOARD_HTML_PATH, media_type="text/html")
+    return FileResponse(
+        DASHBOARD_HTML_PATH,
+        media_type="text/html",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+        },
+    )

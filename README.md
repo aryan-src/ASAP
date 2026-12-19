@@ -11,7 +11,7 @@
 | **Mobile App** | Flutter (Android), Kotlin (`AsapForegroundService`, `AsapAlarmHelper`, `AsapFirebaseMessagingService`), SQLite (`sqflite`) | 5s haptic countdown, slide-to-cancel, rolling 30s `.m4a` SHA-256 chunks, Duress stealth mode, offline Haversine routing, SQLite queue + `sms:` composer, Full-Screen Visual OTP, Guard lock-screen alarm |
 | **Backend API** | FastAPI + Uvicorn (`backend/main.py`) | Incident lifecycle, Redis GEO Safe Haven matching, SHA-256 audio verification, FCM push dispatch, and static serving of `/dashboard` |
 | **Geospatial Cache** | Upstash Redis GEO (`rediss://`) + in-process Haversine fallback | Sub-10ms nearest Safe Haven lookup within 500 m (`SANC_01`–`SANC_06`) |
-| **Database & Storage** | Supabase PostgreSQL + `sos-audio` Storage bucket | Persistent incidents, users, sanctuaries, verified `.m4a` evidence URLs, and responder FCM tokens |
+| **Database & Storage** | Supabase PostgreSQL + private `sos-audio` Storage bucket | Persistent incidents, users, sanctuaries, object paths + 10-minute signed audio URLs, and responder FCM tokens |
 | **Responder Alerts** | Firebase Admin SDK (data-only high-priority Android FCM) | Wakes locked, backgrounded, or silent guard phones via `SCREEN_BRIGHT_WAKE_LOCK \| ACQUIRE_CAUSES_WAKEUP` + `STREAM_ALARM` |
 | **Guard Portal** | Single-file dark-mode **Leaflet.js** web dashboard (`web/console/index.html`) | Auto-polls `/api/v1/sos/active` every 3s, displays live Safe Haven pins, flashing `CODE RED — DURESS` banners, Visual OTP badges, and uninterrupted inline `.m4a` audio playback |
 
@@ -63,6 +63,7 @@ All cloud integrations gracefully fall back to in-memory local mode if unset, or
 | `SUPABASE_URL` | Yes | Your Supabase project URL (`https://<project>.supabase.co`). |
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | Supabase `service_role` key used server-side for DB inserts & `sos-audio` bucket uploads. Never ship this in the Android app. |
 | `JWT_SECRET` | Yes | HS256 JWT signing key (**at least 32 characters**). App refuses to start without it outside mock test mode. |
+| `ALLOWED_ORIGINS` | Optional | Comma-separated CORS allowlist (defaults to same-origin only when unset). |
 | `UPSTASH_REDIS_URL` | Recommended | `rediss://default:<password>@<endpoint>.upstash.io:6379`. Falls back to pure-Python Haversine if unset. |
 | `FIREBASE_CREDENTIALS_JSON` | Recommended (Cloud) | Full Firebase Service Account JSON string **or base64-encoded JSON string** (ideal for Render/cloud env vars). |
 | `FIREBASE_CREDENTIALS_PATH` | Optional (Local) | Local path to `firebase-service-account.json` (git-ignored) if not using `FIREBASE_CREDENTIALS_JSON`. |
@@ -118,10 +119,10 @@ flutter build apk --debug
 
 ## Provisioning Users & Live Demo Flow
 
-Users (`ADM_01`, `GRD_01`–`GRD_03`, `STU_101`, `STU_102`) are provisioned via `python -m backend.scripts.seed_users` after running `backend/migrations/001_auth.sql` in Supabase. Credentials and student PINs come from `SEED_*` environment variables (or are randomly generated once when omitted) and are stored as Argon2id hashes.
+Users (`ADM_01`, `GRD_01`–`GRD_03`, `STU_101`, `STU_102`) are provisioned via `python -m backend.scripts.seed_users` after running `backend/migrations/001_auth.sql` and `backend/migrations/002_private_audio.sql` in Supabase (and switching the `sos-audio` bucket to private after deploying). Credentials and student PINs come from `SEED_*` environment variables (or are randomly generated once when omitted) and are stored as Argon2id hashes.
 
-1. **Setup (10s):** Open `https://<your-app>.onrender.com/dashboard` (or `http://localhost:8000/dashboard`) showing 6 green Safe Haven markers. Sign in via `POST /api/v1/auth/login` with your provisioned student/guard accounts. *(Mobile app JWT login wiring comes in Steps 6–7.)*
+1. **Setup (10s):** Open `https://<your-app>.onrender.com/dashboard` (or `http://localhost:8000/dashboard`) and sign in with a provisioned guard or admin account (console session token stays in memory only).
 2. **Trigger & Asymmetric Routing (20s):** Trigger SOS, show the 5-second haptic countdown + **Slide to Cancel**, let it reach `0`, and point out the instant Safe Haven route (**24/7 Library Desk — ~116 m**) and **Full-Screen Visual OTP** (e.g., `AMBER FALCON`).
 3. **Visual OTP & Guard Dashboard Live Sync (20s):** Expand the Visual OTP card full-screen for guard verification at 10 meters; match with the pulsing red pin and badge on the Guard Dashboard.
-4. **Silent Duress PIN + Audio Forensics (30s):** Enter the student's provisioned **Duress PIN** on Deactivate / PIN. Show the phone faking *"Alert Cancelled — System Normal"* while the Guard Dashboard flashes **`CODE RED — DURESS`** and rolling 30s `.m4a` clips continue uploading with `SHA-256 Verified ✓`. Enter the student's **Real PIN** on a normal SOS to resolve it cleanly.
+4. **Silent Duress PIN + Private Audio Forensics (30s):** Enter the student's provisioned **Duress PIN** on Deactivate / PIN. Show the phone faking *"Alert Cancelled — System Normal"* while the Guard Dashboard flashes **`CODE RED — DURESS`** and rolling 30s `.m4a` clips continue uploading with `SHA-256 Verified ✓` played via short-lived 10-minute signed URLs. Enter the student's **Real PIN** on a normal SOS to resolve it cleanly.
 5. **Offline Dead-Zone Resilience (30s):** Enable **Airplane Mode**, trigger SOS, let audio clips queue in SQLite, point out local Haversine Safe Haven routing + amber **`Offline Queue`** banner + **Send Offline SOS via SMS**, then turn Airplane Mode **OFF** and let queued items flush.

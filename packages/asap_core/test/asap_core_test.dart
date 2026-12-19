@@ -29,19 +29,28 @@ void main() {
     expect(result.nearestHaven?.distanceM, 120.4);
   });
 
-  test('AudioUploadResult parses JSON cleanly', () {
+  test('AudioUploadResult parses storage_path and tolerates missing path', () {
     final upload = AudioUploadResult.fromJson({
       'status': 'saved',
       'incident_id': 'INC_42',
       'chunk_index': 1,
-      'audio_url':
-          'https://example.supabase.co/storage/v1/object/public/sos-audio/INC_42_chunk_1.m4a',
+      'storage_path': 'INC_42_chunk_1.m4a',
       'hash_verified': true,
     });
     expect(upload.status, 'saved');
     expect(upload.incidentId, 'INC_42');
     expect(upload.chunkIndex, 1);
+    expect(upload.storagePath, 'INC_42_chunk_1.m4a');
     expect(upload.hashVerified, isTrue);
+
+    final missingPath = AudioUploadResult.fromJson({
+      'status': 'saved',
+      'incident_id': 'INC_42',
+      'chunk_index': 2,
+      'hash_verified': false,
+    });
+    expect(missingPath.storagePath, isNull);
+    expect(missingPath.hashVerified, isFalse);
   });
 
   test('SosCancelResult distinguishes real PIN vs duress PIN', () {

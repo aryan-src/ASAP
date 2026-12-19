@@ -42,7 +42,7 @@ class AudioUploadResponse(BaseModel):
     status: str
     incident_id: str
     chunk_index: int
-    audio_url: str
+    storage_path: str
     hash_verified: bool
 
 
@@ -58,7 +58,17 @@ class SOSCancelResponse(BaseModel):
 
 class AudioEvidenceItem(BaseModel):
     chunk_index: int
-    audio_url: str
+    storage_path: str
+    sha256_hash: str
+    hash_verified: bool
+    recorded_at: str
+
+
+class AudioSignedChunkResponse(BaseModel):
+    chunk_index: int
+    storage_path: str
+    signed_url: str
+    expires_in: int
     sha256_hash: str
     hash_verified: bool
     recorded_at: str

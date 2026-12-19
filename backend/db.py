@@ -13,6 +13,7 @@ load_backend_env()
 logger = logging.getLogger(__name__)
 
 STORAGE_BUCKET = "sos-audio"
+SIGNED_AUDIO_URL_TTL_SECONDS = 600  # 10 minutes
 
 # Isolated in-memory fallback store (used in pytest and when cloud keys are absent)
 local_incidents_db: Dict[str, Dict[str, Any]] = {}
@@ -294,6 +295,31 @@ def update_incident_status(
         raise
 
 
+def _extract_storage_path(raw_value: Optional[str]) -> str:
+    """
+    Normalize either a clean object path ('INC_42_chunk_1.m4a') or a legacy public
+    Supabase Storage URL ('https://.../sos-audio/INC_42_chunk_1.m4a?') into a
+    relative bucket object path without ever returning a public URL.
+    """
+    cleaned = (raw_value or "").strip().split("?", 1)[0]
+    marker = f"/{STORAGE_BUCKET}/"
+    if marker in cleaned:
+        cleaned = cleaned.split(marker, 1)[1]
+    return cleaned.lstrip("/")
+
+
+def _normalize_audio_item(clip: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "chunk_index": clip["chunk_index"],
+        "storage_path": _extract_storage_path(
+            clip.get("storage_path") or clip.get("audio_url")
+        ),
+        "sha256_hash": clip["sha256_hash"],
+        "hash_verified": clip["hash_verified"],
+        "recorded_at": clip["recorded_at"],
+    }
+
+
 def save_audio_evidence(
     incident_id: str,
     chunk_index: int,
@@ -303,46 +329,118 @@ def save_audio_evidence(
     recorded_at: str,
 ) -> str:
     """
-    Upload a .m4a audio chunk to Supabase Storage ('sos-audio' bucket) with
-    content-type 'audio/mp4' and log its metadata + SHA-256 hash in audio_evidence.
+    Upload a .m4a audio chunk to the private Supabase Storage ('sos-audio') bucket
+    with content-type 'audio/mp4' and store its object path + SHA-256 hash.
     """
     file_path = f"{incident_id}_chunk_{chunk_index}.m4a"
     client = get_supabase_client()
 
     if client is None:
-        audio_url = f"https://mock-storage.supabase.co/storage/v1/object/public/{STORAGE_BUCKET}/{file_path}"
         local_incidents_db[incident_id]["audio_evidence"].append(
             {
                 "chunk_index": chunk_index,
-                "audio_url": audio_url,
+                "storage_path": file_path,
                 "sha256_hash": sha256_hash,
                 "hash_verified": hash_verified,
                 "recorded_at": recorded_at,
             }
         )
-        return audio_url
+        return file_path
 
-    # Upload binary .m4a audio bytes to Supabase Storage
+    # Upload binary .m4a audio bytes to private Supabase Storage
     client.storage.from_(STORAGE_BUCKET).upload(
         path=file_path,
         file=audio_bytes,
         file_options={"content-type": "audio/mp4", "upsert": "true"},
     )
-    audio_url = client.storage.from_(STORAGE_BUCKET).get_public_url(file_path).rstrip("?")
 
-    # Record tamper-proof chain-of-custody entry in PostgreSQL
+    # Record tamper-proof chain-of-custody entry in PostgreSQL (object path only, never public URL)
     client.table("audio_evidence").insert(
         {
             "incident_id": incident_id,
             "chunk_index": chunk_index,
-            "audio_url": audio_url,
+            "storage_path": file_path,
             "sha256_hash": sha256_hash,
             "hash_verified": hash_verified,
             "recorded_at": recorded_at,
         }
     ).execute()
 
-    return audio_url
+    return file_path
+
+
+def list_incident_audio_signed_urls(
+    incident_id: str,
+    expires_in: int = SIGNED_AUDIO_URL_TTL_SECONDS,
+) -> List[Dict[str, Any]]:
+    """
+    Return an incident's audio chunks with short-lived signed URLs (default 10 minutes).
+    Handles legacy rows containing old public URLs by extracting their object path first.
+    """
+    client = get_supabase_client()
+    if client is None:
+        inc = local_incidents_db.get(incident_id)
+        if inc is None:
+            return []
+        clips = sorted(inc.get("audio_evidence", []), key=lambda c: c["chunk_index"])
+        results: List[Dict[str, Any]] = []
+        for clip in clips:
+            norm = _normalize_audio_item(clip)
+            storage_path = norm["storage_path"]
+            signed_url = (
+                f"https://mock-storage.supabase.co/storage/v1/object/sign/"
+                f"{STORAGE_BUCKET}/{storage_path}?token=mock-signed&expires_in={expires_in}"
+            )
+            results.append(
+                {
+                    "chunk_index": norm["chunk_index"],
+                    "storage_path": storage_path,
+                    "signed_url": signed_url,
+                    "expires_in": expires_in,
+                    "sha256_hash": norm["sha256_hash"],
+                    "hash_verified": norm["hash_verified"],
+                    "recorded_at": norm["recorded_at"],
+                }
+            )
+        return results
+
+    audio_resp = (
+        client.table("audio_evidence")
+        .select("chunk_index, storage_path, sha256_hash, hash_verified, recorded_at")
+        .eq("incident_id", incident_id)
+        .order("chunk_index", desc=False)
+        .execute()
+    )
+    rows = audio_resp.data or []
+    if not rows:
+        return []
+
+    paths = [_extract_storage_path(row.get("storage_path")) for row in rows]
+    signed_entries = client.storage.from_(STORAGE_BUCKET).create_signed_urls(
+        paths, expires_in
+    )
+
+    results = []
+    for idx, row in enumerate(rows):
+        storage_path = paths[idx]
+        signed_entry = signed_entries[idx] if idx < len(signed_entries) else {}
+        signed_url = signed_entry.get("signedURL") or signed_entry.get("signedUrl")
+        if not signed_url:
+            raise RuntimeError(
+                f"Failed to generate signed URL for {incident_id} chunk {row['chunk_index']}"
+            )
+        results.append(
+            {
+                "chunk_index": row["chunk_index"],
+                "storage_path": storage_path,
+                "signed_url": signed_url,
+                "expires_in": expires_in,
+                "sha256_hash": row["sha256_hash"],
+                "hash_verified": row["hash_verified"],
+                "recorded_at": row["recorded_at"],
+            }
+        )
+    return results
 
 
 def list_active_incidents(
@@ -350,15 +448,20 @@ def list_active_incidents(
 ) -> List[Dict[str, Any]]:
     """
     Return all ACTIVE and DURESS_ACTIVE incidents with matched sanctuary details
-    and nested audio_evidence items.
+    and nested audio_evidence metadata (object paths only, no URLs).
     """
     client = get_supabase_client()
     if client is None:
-        return [
-            inc
-            for inc in local_incidents_db.values()
-            if inc["status"] in ("ACTIVE", "DURESS_ACTIVE")
-        ]
+        items: List[Dict[str, Any]] = []
+        for inc in local_incidents_db.values():
+            if inc["status"] in ("ACTIVE", "DURESS_ACTIVE"):
+                copy_inc = dict(inc)
+                copy_inc["audio_evidence"] = [
+                    _normalize_audio_item(clip)
+                    for clip in inc.get("audio_evidence", [])
+                ]
+                items.append(copy_inc)
+        return items
 
     inc_resp = (
         client.table("incidents")
@@ -374,10 +477,10 @@ def list_active_incidents(
     sanc_map = sanctuary_lookup if sanctuary_lookup is not None else get_sanctuaries_map()
     inc_ids = [row["id"] for row in rows]
 
-    # Fetch audio evidence for active incidents
+    # Fetch audio evidence metadata for active incidents
     audio_resp = (
         client.table("audio_evidence")
-        .select("incident_id, chunk_index, audio_url, sha256_hash, hash_verified, recorded_at")
+        .select("incident_id, chunk_index, storage_path, sha256_hash, hash_verified, recorded_at")
         .in_("incident_id", inc_ids)
         .order("chunk_index", desc=False)
         .execute()
@@ -385,13 +488,7 @@ def list_active_incidents(
     audio_by_incident: Dict[str, List[Dict[str, Any]]] = {}
     for clip in audio_resp.data or []:
         audio_by_incident.setdefault(clip["incident_id"], []).append(
-            {
-                "chunk_index": clip["chunk_index"],
-                "audio_url": clip["audio_url"],
-                "sha256_hash": clip["sha256_hash"],
-                "hash_verified": clip["hash_verified"],
-                "recorded_at": clip["recorded_at"],
-            }
+            _normalize_audio_item(clip)
         )
 
     # Fetch user names for active incidents

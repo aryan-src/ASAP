@@ -91,9 +91,30 @@ Uploads rolling 30-second AAC `.m4a` audio chunks with SHA-256 integrity hash.
   "status": "saved",
   "incident_id": "INC_42",
   "chunk_index": 1,
-  "audio_url": "https://<project-id>.supabase.co/storage/v1/object/public/sos-audio/INC_42_chunk_1.m4a",
+  "storage_path": "INC_42_chunk_1.m4a",
   "hash_verified": true
 }
+```
+
+---
+
+## 2b. GET /api/v1/sos/{incident_id}/audio
+**Allowed roles:** `guard`, `admin` (`401` unauthenticated, `403` for `student`, `404` if incident not found).  
+Lists an incident's audio chunks with short-lived signed URLs (10-minute / 600s TTL) from the private `sos-audio` bucket.
+
+### Response Body (JSON) — Status 200 OK
+```json
+[
+  {
+    "chunk_index": 1,
+    "storage_path": "INC_42_chunk_1.m4a",
+    "signed_url": "https://<project-id>.supabase.co/storage/v1/object/sign/sos-audio/INC_42_chunk_1.m4a?token=...",
+    "expires_in": 600,
+    "sha256_hash": "a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e",
+    "hash_verified": true,
+    "recorded_at": "2026-11-25T22:15:30Z"
+  }
+]
 ```
 
 ---
@@ -150,7 +171,7 @@ Polled by Campus Security Web Console.
     "audio_evidence": [
       {
         "chunk_index": 1,
-        "audio_url": "https://<project-id>.supabase.co/storage/v1/object/public/sos-audio/INC_42_chunk_1.m4a",
+        "storage_path": "INC_42_chunk_1.m4a",
         "sha256_hash": "a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e",
         "hash_verified": true,
         "recorded_at": "2026-11-25T22:15:30Z"

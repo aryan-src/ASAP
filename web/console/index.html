@@ -77,6 +77,16 @@
     .duress-banner {
       animation: duress-flash 1s ease-in-out infinite;
     }
+
+    .console-input:focus-visible,
+    .console-btn:focus-visible {
+      outline: 2px solid #58a6ff;
+      outline-offset: 2px;
+    }
+
+    .console-input[aria-invalid="true"] {
+      border-color: #f87171;
+    }
   </style>
 </head>
 
@@ -92,12 +102,12 @@
           Project ASAP — Campus Security Command
         </h1>
         <p class="text-xs text-slate-400">
-          Dual-Tier Proximity Mesh • Live GPS &amp; SHA-256 Audio Evidence
+          Dual-Tier Proximity Mesh • Authenticated Console &amp; Private SHA-256 Audio
         </p>
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center gap-3">
+    <div id="headerControls" class="hidden flex-wrap items-center gap-3">
       <div id="pollStatusPill" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-800 border border-slate-700 text-xs font-medium">
         <span id="pollDot" class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
         <span id="pollText">Connecting...</span>
@@ -107,18 +117,106 @@
         0 Active Alerts
       </span>
 
+      <span id="sessionUserBadge" class="px-3 py-1.5 rounded-full bg-slate-800 border border-slate-700 text-xs font-mono text-slate-300"></span>
+
       <button
         id="refreshBtn"
         type="button"
-        class="px-3.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 active:bg-slate-500 text-xs font-semibold text-white transition cursor-pointer"
+        class="console-btn px-3.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 active:bg-slate-500 text-xs font-semibold text-white transition cursor-pointer"
       >
         ↻ Refresh Now
+      </button>
+
+      <button
+        id="logoutBtn"
+        type="button"
+        class="console-btn px-3.5 py-1.5 rounded-lg bg-red-700/80 hover:bg-red-600 active:bg-red-500 text-xs font-semibold text-white transition cursor-pointer"
+      >
+        Logout
       </button>
     </div>
   </header>
 
+  <!-- Authentication Gate (shown whenever token is absent in memory) -->
+  <section id="loginSection" class="flex-1 flex items-center justify-center p-6">
+    <div class="w-full max-w-md rounded-2xl border border-slate-800 bg-[#161b22] p-6 sm:p-8 shadow-2xl space-y-6">
+      <div class="space-y-1">
+        <h2 id="loginHeading" class="text-lg font-bold text-white">
+          Security Console Sign In
+        </h2>
+        <p class="text-xs text-slate-400">
+          Authorized guard or admin credentials required. Sessions stay in memory only.
+        </p>
+      </div>
+
+      <div
+        id="loginError"
+        role="status"
+        aria-live="polite"
+        class="hidden rounded-lg border border-red-500/60 bg-red-950/50 px-3.5 py-2.5 text-xs font-medium text-red-200"
+      ></div>
+
+      <form id="loginForm" method="post" aria-labelledby="loginHeading" class="space-y-4" novalidate>
+        <div class="space-y-1.5">
+          <label for="loginUserId" class="block text-xs font-semibold text-slate-300">
+            User ID <span aria-hidden="true" class="text-red-400">*</span>
+          </label>
+          <input
+            id="loginUserId"
+            name="user_id"
+            type="text"
+            autocomplete="username"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            enterkeyhint="next"
+            aria-invalid="false"
+            required
+            class="console-input w-full rounded-lg border border-slate-700 bg-[#0d1117] px-3.5 py-2.5 text-base text-white placeholder-slate-500"
+            placeholder="e.g. GRD_01 or ADM_01"
+          />
+        </div>
+
+        <div class="space-y-1.5">
+          <label for="loginPassword" class="block text-xs font-semibold text-slate-300">
+            Password <span aria-hidden="true" class="text-red-400">*</span>
+          </label>
+          <div class="flex items-stretch gap-2">
+            <input
+              id="loginPassword"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              enterkeyhint="done"
+              aria-invalid="false"
+              required
+              class="console-input flex-1 rounded-lg border border-slate-700 bg-[#0d1117] px-3.5 py-2.5 text-base text-white placeholder-slate-500"
+            />
+            <button
+              id="togglePasswordBtn"
+              type="button"
+              aria-pressed="false"
+              aria-label="Show password"
+              class="console-btn px-3 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+            >
+              Show
+            </button>
+          </div>
+        </div>
+
+        <button
+          id="loginSubmitBtn"
+          type="submit"
+          class="console-btn w-full rounded-lg bg-red-600 hover:bg-red-500 active:bg-red-700 disabled:opacity-60 px-4 py-3 text-sm font-bold text-white transition cursor-pointer"
+        >
+          Sign In
+        </button>
+      </form>
+    </div>
+  </section>
+
   <!-- Main Workspace: Map Left + Active Incidents Right -->
-  <main class="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
+  <main id="mainWorkspace" class="hidden flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
     <!-- Map Panel -->
     <section class="lg:col-span-7 xl:col-span-8 relative min-h-[420px] lg:min-h-0 border-b lg:border-b-0 lg:border-r border-slate-800">
       <div id="map" class="w-full h-full min-h-[420px] lg:min-h-[calc(100vh-64px)] z-0"></div>
@@ -163,6 +261,28 @@
           ? 'http://localhost:8000'
           : window.location.origin;
 
+      // In-memory auth session ONLY (never persisted to browser web storage or cookies)
+      let authSession = null;
+      let pollTimerId = null;
+
+      // DOM elements
+      const headerControls = document.getElementById('headerControls');
+      const loginSection = document.getElementById('loginSection');
+      const mainWorkspace = document.getElementById('mainWorkspace');
+      const loginForm = document.getElementById('loginForm');
+      const loginUserId = document.getElementById('loginUserId');
+      const loginPassword = document.getElementById('loginPassword');
+      const togglePasswordBtn = document.getElementById('togglePasswordBtn');
+      const loginError = document.getElementById('loginError');
+      const loginSubmitBtn = document.getElementById('loginSubmitBtn');
+      const sessionUserBadge = document.getElementById('sessionUserBadge');
+      const incidentsContainer = document.getElementById('incidentsContainer');
+      const pollDot = document.getElementById('pollDot');
+      const pollText = document.getElementById('pollText');
+      const activeCountBadge = document.getElementById('activeCountBadge');
+      const refreshBtn = document.getElementById('refreshBtn');
+      const logoutBtn = document.getElementById('logoutBtn');
+
       // Initialize Leaflet Map
       const map = L.map('map').setView(CAMPUS_CENTER, 16);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -173,22 +293,19 @@
       const sanctuaryLayer = L.layerGroup().addTo(map);
       const incidentLayer = L.layerGroup().addTo(map);
 
-      // DOM elements
-      const incidentsContainer = document.getElementById('incidentsContainer');
-      const pollDot = document.getElementById('pollDot');
-      const pollText = document.getElementById('pollText');
-      const activeCountBadge = document.getElementById('activeCountBadge');
-      const refreshBtn = document.getElementById('refreshBtn');
-
       // Keep track of rendered incident cards and audio clip keys so playback is never reset on 3s poll
       const renderedCards = new Map();
       const renderedAudioKeys = new Set();
+      const signedAudioInFlight = new Set();
+      const signedAudioCache = new Map();
 
-      function clearAudioKeysFor(incidentId) {
-        const prefix = `${incidentId}::`;
-        for (const key of [...renderedAudioKeys]) {
-          if (key.startsWith(prefix)) renderedAudioKeys.delete(key);
-        }
+      function escapeHtml(raw) {
+        return String(raw ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
       }
 
       function createEl(tag, className, textContent) {
@@ -202,7 +319,7 @@
 
       function safeHttpUrl(rawUrl) {
         try {
-          const parsed = new URL(rawUrl);
+          const parsed = new URL(String(rawUrl));
           if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
             return parsed.toString();
           }
@@ -228,17 +345,127 @@
         return Number.isNaN(d.getTime()) ? String(isoString) : d.toLocaleTimeString();
       }
 
+      function formatCoord(val) {
+        const num = Number(val);
+        return Number.isFinite(num) ? num.toFixed(4) : '--';
+      }
+
+      function clearAudioKeysFor(incidentId) {
+        const prefix = `${incidentId}::`;
+        for (const key of [...renderedAudioKeys]) {
+          if (key.startsWith(prefix)) renderedAudioKeys.delete(key);
+        }
+        signedAudioCache.delete(incidentId);
+        signedAudioInFlight.delete(incidentId);
+      }
+
+      function clearAllWorkspaceState() {
+        if (pollTimerId !== null) {
+          clearInterval(pollTimerId);
+          pollTimerId = null;
+        }
+        sanctuaryLayer.clearLayers();
+        incidentLayer.clearLayers();
+        renderedCards.clear();
+        renderedAudioKeys.clear();
+        signedAudioCache.clear();
+        signedAudioInFlight.clear();
+        activeCountBadge.textContent = '0 Active Alerts';
+        activeCountBadge.className = 'px-3 py-1.5 rounded-full bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200';
+        pollDot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400';
+        pollText.textContent = 'Connecting...';
+        sessionUserBadge.textContent = '';
+        incidentsContainer.replaceChildren(
+          createEl(
+            'div',
+            'rounded-xl border border-slate-800 bg-[#161b22] p-6 text-center text-sm text-slate-400',
+            'Sign in to view active campus alerts.',
+          ),
+        );
+      }
+
+      function setLoginError(message) {
+        if (!message) {
+          loginError.textContent = '';
+          loginError.classList.add('hidden');
+          loginUserId.removeAttribute('aria-describedby');
+          loginPassword.removeAttribute('aria-describedby');
+          return;
+        }
+        loginError.textContent = String(message);
+        loginError.classList.remove('hidden');
+      }
+
+      function showLoginView(message) {
+        authSession = null;
+        clearAllWorkspaceState();
+        headerControls.classList.add('hidden');
+        headerControls.classList.remove('flex');
+        mainWorkspace.classList.add('hidden');
+        loginSection.classList.remove('hidden');
+        setLoginError(message || '');
+        loginUserId.focus();
+      }
+
+      function showConsoleWorkspace() {
+        setLoginError('');
+        loginPassword.value = '';
+        loginSection.classList.add('hidden');
+        headerControls.classList.remove('hidden');
+        headerControls.classList.add('flex');
+        mainWorkspace.classList.remove('hidden');
+        sessionUserBadge.textContent = `${authSession.userId} • ${authSession.role}`;
+
+        // Resize Leaflet map after unhiding container
+        requestAnimationFrame(() => map.invalidateSize());
+
+        loadSanctuaries();
+        pollActiveIncidents();
+        if (pollTimerId !== null) clearInterval(pollTimerId);
+        pollTimerId = setInterval(pollActiveIncidents, POLL_INTERVAL_MS);
+      }
+
+      function handleUnauthorized(reason) {
+        showLoginView(reason || 'Session expired. Please sign in again.');
+      }
+
+      async function authedFetch(url, options = {}) {
+        if (!authSession || !authSession.token) {
+          handleUnauthorized('Please sign in to continue.');
+          return null;
+        }
+
+        const headers = new Headers(options.headers || {});
+        headers.set('Authorization', `Bearer ${authSession.token}`);
+
+        const res = await fetch(url, {
+          ...options,
+          headers,
+        });
+
+        if (res.status === 401) {
+          handleUnauthorized('Session expired or invalid. Please sign in again.');
+          return null;
+        }
+        return res;
+      }
+
       async function loadSanctuaries() {
         try {
-          const res = await fetch(`${API_BASE}/api/v1/sanctuaries`, {
+          const res = await authedFetch(`${API_BASE}/api/v1/sanctuaries`, {
             signal: AbortSignal.timeout(5000),
           });
+          if (!res) return;
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const sanctuaries = await res.json();
 
           sanctuaryLayer.clearLayers();
           for (const s of sanctuaries) {
-            const marker = L.circleMarker([s.latitude, s.longitude], {
+            const lat = Number(s.latitude);
+            const lon = Number(s.longitude);
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+
+            const marker = L.circleMarker([lat, lon], {
               radius: 9,
               fillColor: '#34d399',
               color: '#064e3b',
@@ -266,7 +493,7 @@
           'article',
           'rounded-xl border bg-[#161b22] overflow-hidden shadow-lg transition',
         );
-        card.dataset.incidentId = inc.incident_id;
+        card.dataset.incidentId = String(inc.incident_id);
         card.classList.add(inc.is_duress ? 'border-red-500' : 'border-slate-700');
 
         // Flashing Duress Banner
@@ -315,7 +542,7 @@
           createEl(
             'div',
             'font-semibold text-slate-100',
-            `${inc.battery_level ?? '--'}% • ${inc.latitude.toFixed(4)}, ${inc.longitude.toFixed(4)}`,
+            `${inc.battery_level ?? '--'}% • ${formatCoord(inc.latitude)}, ${formatCoord(inc.longitude)}`,
           ),
         );
         metaGrid.append(studentCol, batteryCol);
@@ -376,7 +603,27 @@
         return card;
       }
 
-      function syncAudioClips(card, inc) {
+      async function fetchSignedAudioForIncident(incidentId) {
+        const res = await authedFetch(
+          `${API_BASE}/api/v1/sos/${encodeURIComponent(incidentId)}/audio`,
+          { signal: AbortSignal.timeout(5000) },
+        );
+        if (!res) return null;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const signedChunks = await res.json();
+        const byIndex = new Map();
+        for (const chunk of signedChunks) {
+          byIndex.set(chunk.chunk_index, chunk);
+        }
+        signedAudioCache.set(incidentId, {
+          fetchedAt: Date.now(),
+          byIndex,
+        });
+        return byIndex;
+      }
+
+      async function syncAudioClips(card, inc) {
         const clips = Array.isArray(inc.audio_evidence) ? inc.audio_evidence : [];
         card._audioCount.textContent = `${clips.length} clip${clips.length === 1 ? '' : 's'}`;
 
@@ -393,51 +640,107 @@
           return;
         }
 
-        // Remove placeholder if clips arrived
-        const placeholder = card._audioList.querySelector('[data-role="empty-audio"]');
-        if (placeholder) placeholder.remove();
+        const missingAny = clips.some(
+          (clip) => !renderedAudioKeys.has(`${inc.incident_id}::${clip.chunk_index}`),
+        );
+        if (!missingAny) return;
 
-        for (const clip of clips) {
-          const clipKey = `${inc.incident_id}::${clip.chunk_index}`;
-          if (renderedAudioKeys.has(clipKey)) {
-            continue; // Already mounted — leave <audio> element intact so playback never interrupts!
-          }
-          renderedAudioKeys.add(clipKey);
+        if (signedAudioInFlight.has(inc.incident_id)) return;
+        signedAudioInFlight.add(inc.incident_id);
 
-          const clipRow = createEl('div', 'rounded-lg bg-[#0d1117] border border-slate-800 p-2.5 space-y-2');
-          const topRow = createEl('div', 'flex items-center justify-between gap-2 text-xs');
+        try {
+          const byIndex = await fetchSignedAudioForIncident(inc.incident_id);
+          if (!byIndex || !renderedCards.has(inc.incident_id)) return;
 
-          const clipTitle = createEl('span', 'font-semibold text-slate-200', `Clip #${clip.chunk_index} • ${formatTime(clip.recorded_at)}`);
-          const verifyBadge = createEl(
-            'span',
-            clip.hash_verified
-              ? 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-              : 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40',
-            clip.hash_verified ? 'SHA-256 Verified ✓' : 'Hash Mismatch ⚠️',
-          );
-          verifyBadge.title = `SHA-256: ${clip.sha256_hash}`;
-          topRow.append(clipTitle, verifyBadge);
-          clipRow.append(topRow);
+          const placeholder = card._audioList.querySelector('[data-role="empty-audio"]');
+          if (placeholder) placeholder.remove();
 
-          const validUrl = safeHttpUrl(clip.audio_url);
-          if (validUrl) {
+          for (const clip of clips) {
+            const clipKey = `${inc.incident_id}::${clip.chunk_index}`;
+            if (renderedAudioKeys.has(clipKey)) {
+              continue; // Already mounted — keep <audio> playing uninterrupted
+            }
+            renderedAudioKeys.add(clipKey);
+
+            const signedChunk = byIndex.get(clip.chunk_index);
+            const clipRow = createEl('div', 'rounded-lg bg-[#0d1117] border border-slate-800 p-2.5 space-y-2');
+            const topRow = createEl('div', 'flex items-center justify-between gap-2 text-xs');
+
+            const clipTitle = createEl('span', 'font-semibold text-slate-200', `Clip #${clip.chunk_index} • ${formatTime(clip.recorded_at)}`);
+            const verifyBadge = createEl(
+              'span',
+              clip.hash_verified
+                ? 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                : 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40',
+              clip.hash_verified ? 'SHA-256 Verified ✓' : 'Hash Mismatch ⚠️',
+            );
+            verifyBadge.title = `SHA-256: ${String(clip.sha256_hash || '')}`;
+            topRow.append(clipTitle, verifyBadge);
+            clipRow.append(topRow);
+
             const audioEl = document.createElement('audio');
             audioEl.controls = true;
             audioEl.preload = 'none';
-            audioEl.src = validUrl;
             audioEl.className = 'w-full h-9';
-            clipRow.append(audioEl);
-          } else {
-            clipRow.append(createEl('div', 'text-xs text-red-400', 'Invalid audio URL'));
-          }
 
-          card._audioList.append(clipRow);
+            const statusNote = createEl('div', 'flex items-center justify-between gap-2 text-[11px] text-slate-400');
+            const ttlText = createEl('span', '', 'Private signed link (10m TTL)');
+            const refreshLinkBtn = createEl(
+              'button',
+              'console-btn text-sky-400 hover:text-sky-300 font-semibold cursor-pointer',
+              '↻ Refresh Link',
+            );
+            refreshLinkBtn.type = 'button';
+
+            const validUrl = signedChunk ? safeHttpUrl(signedChunk.signed_url) : null;
+            if (validUrl) {
+              audioEl.src = validUrl;
+              clipRow.append(audioEl);
+            } else {
+              ttlText.textContent = 'Signed audio link unavailable';
+              ttlText.classList.add('text-red-400');
+            }
+
+            refreshLinkBtn.addEventListener('click', async () => {
+              refreshLinkBtn.disabled = true;
+              refreshLinkBtn.textContent = 'Refreshing...';
+              try {
+                const updatedMap = await fetchSignedAudioForIncident(inc.incident_id);
+                const refreshed = updatedMap ? updatedMap.get(clip.chunk_index) : null;
+                const refreshedUrl = refreshed ? safeHttpUrl(refreshed.signed_url) : null;
+                if (refreshedUrl) {
+                  audioEl.src = refreshedUrl;
+                  if (!audioEl.isConnected) clipRow.insertBefore(audioEl, statusNote);
+                  ttlText.textContent = `Refreshed • ${new Date().toLocaleTimeString()}`;
+                  ttlText.classList.remove('text-red-400');
+                }
+              } catch (_) {
+                ttlText.textContent = 'Link refresh failed';
+                ttlText.classList.add('text-red-400');
+              } finally {
+                refreshLinkBtn.disabled = false;
+                refreshLinkBtn.textContent = '↻ Refresh Link';
+              }
+            });
+
+            statusNote.append(ttlText, refreshLinkBtn);
+            clipRow.append(statusNote);
+            card._audioList.append(clipRow);
+          }
+        } catch (err) {
+          console.warn('Could not load signed audio chunks:', err);
+        } finally {
+          signedAudioInFlight.delete(inc.incident_id);
         }
       }
 
       function renderMapMarkers(incidents) {
         incidentLayer.clearLayers();
         for (const inc of incidents) {
+          const lat = Number(inc.latitude);
+          const lon = Number(inc.longitude);
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+
           const pulseIcon = L.divIcon({
             className: '',
             html: '<div class="sos-pulse-marker"><div class="sos-pulse-ring"></div><div class="sos-pulse-dot"></div></div>',
@@ -445,7 +748,7 @@
             iconAnchor: [14, 14],
           });
 
-          const marker = L.marker([inc.latitude, inc.longitude], { icon: pulseIcon });
+          const marker = L.marker([lat, lon], { icon: pulseIcon });
           const popupNode = createEl('div', 'text-xs text-slate-900 space-y-1');
           popupNode.append(
             createEl('div', 'font-bold text-sm text-red-600', `${inc.incident_id} (${inc.status})`),
@@ -462,10 +765,12 @@
       }
 
       async function pollActiveIncidents() {
+        if (!authSession || !authSession.token) return;
         try {
-          const res = await fetch(`${API_BASE}/api/v1/sos/active`, {
+          const res = await authedFetch(`${API_BASE}/api/v1/sos/active`, {
             signal: AbortSignal.timeout(4000),
           });
+          if (!res) return;
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const incidents = await res.json();
 
@@ -482,6 +787,7 @@
           if (incidents.length === 0) {
             renderedCards.clear();
             renderedAudioKeys.clear();
+            signedAudioCache.clear();
             const allClear = createEl(
               'div',
               'rounded-xl border border-slate-800 bg-[#161b22] p-8 text-center space-y-2',
@@ -510,7 +816,7 @@
 
           for (const inc of incidents) {
             let card = renderedCards.get(inc.incident_id);
-            // Rebuild card if Duress state flipped dynamically (e.g. 9999 entered mid-incident)
+            // Rebuild card if Duress state flipped dynamically
             if (card && card._isDuress !== Boolean(inc.is_duress)) {
               clearAudioKeysFor(inc.incident_id);
               card.remove();
@@ -523,23 +829,110 @@
               renderedCards.set(inc.incident_id, card);
               incidentsContainer.prepend(card);
             }
-            syncAudioClips(card, inc);
+            void syncAudioClips(card, inc);
           }
-        } catch (err) {
+        } catch (_) {
           pollDot.className = 'w-2.5 h-2.5 rounded-full bg-red-500';
           pollText.textContent = 'Backend unreachable';
         }
       }
+
+      // Login form accessibility & interaction
+      for (const field of [loginUserId, loginPassword]) {
+        field.addEventListener('input', () => {
+          field.setAttribute('aria-invalid', 'false');
+          field.removeAttribute('aria-describedby');
+          setLoginError('');
+        });
+      }
+
+      togglePasswordBtn.addEventListener('click', () => {
+        const revealed = loginPassword.type === 'text';
+        loginPassword.type = revealed ? 'password' : 'text';
+        togglePasswordBtn.setAttribute('aria-pressed', String(!revealed));
+        togglePasswordBtn.setAttribute('aria-label', revealed ? 'Show password' : 'Hide password');
+        togglePasswordBtn.textContent = revealed ? 'Show' : 'Hide';
+      });
+
+      loginForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const userId = loginUserId.value.trim();
+        const password = loginPassword.value;
+
+        if (!userId || !password) {
+          if (!userId) {
+            loginUserId.setAttribute('aria-invalid', 'true');
+            loginUserId.setAttribute('aria-describedby', 'loginError');
+          }
+          if (!password) {
+            loginPassword.setAttribute('aria-invalid', 'true');
+            loginPassword.setAttribute('aria-describedby', 'loginError');
+          }
+          setLoginError('Enter both your User ID and password.');
+          (!userId ? loginUserId : loginPassword).focus();
+          return;
+        }
+
+        loginSubmitBtn.disabled = true;
+        loginSubmitBtn.textContent = 'Signing In...';
+        setLoginError('');
+
+        try {
+          const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ user_id: userId, password }),
+            signal: AbortSignal.timeout(8000),
+          });
+
+          if (res.status === 429) {
+            setLoginError('Too many failed attempts. Please wait before trying again.');
+            return;
+          }
+          if (res.status === 401) {
+            setLoginError('Invalid user ID or password.');
+            return;
+          }
+          if (!res.ok) {
+            setLoginError(`Sign in failed (HTTP ${res.status}).`);
+            return;
+          }
+
+          const data = await res.json();
+          if (data.role !== 'guard' && data.role !== 'admin') {
+            setLoginError('Access restricted to guard and admin accounts.');
+            return;
+          }
+          if (!data.access_token) {
+            setLoginError('Server returned an incomplete login response.');
+            return;
+          }
+
+          authSession = {
+            token: String(data.access_token),
+            userId: String(data.user_id || userId),
+            role: String(data.role),
+          };
+          showConsoleWorkspace();
+        } catch (_) {
+          setLoginError('Unable to reach backend. Check server status and try again.');
+        } finally {
+          loginSubmitBtn.disabled = false;
+          loginSubmitBtn.textContent = 'Sign In';
+        }
+      });
 
       refreshBtn.addEventListener('click', () => {
         loadSanctuaries();
         pollActiveIncidents();
       });
 
-      // Initial load + 3-second polling loop
-      loadSanctuaries();
-      pollActiveIncidents();
-      setInterval(pollActiveIncidents, POLL_INTERVAL_MS);
+      logoutBtn.addEventListener('click', () => {
+        showLoginView('Signed out cleanly.');
+      });
+
+      // Keep console locked on initial load until user signs in
+      showLoginView('');
     })();
   </script>
 </body>

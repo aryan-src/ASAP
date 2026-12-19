@@ -122,23 +122,24 @@ class AudioUploadResult {
   final String status;
   final String incidentId;
   final int chunkIndex;
-  final String audioUrl;
+  final String? storagePath;
   final bool hashVerified;
 
   const AudioUploadResult({
     required this.status,
     required this.incidentId,
     required this.chunkIndex,
-    required this.audioUrl,
+    this.storagePath,
     required this.hashVerified,
   });
 
   factory AudioUploadResult.fromJson(Map<String, dynamic> json) {
+    final rawPath = json['storage_path'];
     return AudioUploadResult(
       status: json['status'] as String,
       incidentId: json['incident_id'] as String,
       chunkIndex: (json['chunk_index'] as num).toInt(),
-      audioUrl: json['audio_url'] as String,
+      storagePath: rawPath?.toString(),
       hashVerified: json['hash_verified'] as bool,
     );
   }
