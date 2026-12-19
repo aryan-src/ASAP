@@ -16,6 +16,7 @@ from backend.scripts import seed_campus, seed_users
 @pytest.fixture(autouse=True)
 def clean_campus_state(monkeypatch):
     monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
+    monkeypatch.delenv("ASAP_MOCK_SEED_USERS", raising=False)
     db.clear_local_mock_stores()
     auth.login_rate_limiter.reset()
     yield
@@ -506,3 +507,56 @@ def test_web_console_uses_dynamic_campus_config_with_no_hardcoded_coords():
     assert "80.2329" not in html
     assert "CAMPUS_CENTER" not in html
     assert "L.circle(" not in html
+
+
+def test_dev_mock_user_seeding_startup_and_real_mode_refusal(monkeypatch, capsys):
+    # Real mode MUST refuse ASAP_MOCK_SEED_USERS=1
+    monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "0")
+    monkeypatch.setenv("ASAP_MOCK_SEED_USERS", "1")
+    monkeypatch.setenv("JWT_SECRET", "real-mode-test-secret-32-chars-minimum")
+    with pytest.raises(RuntimeError, match="ASAP_USE_LOCAL_MOCK=1"):
+        db.seed_mock_users(auth.hash_secret)
+    with pytest.raises(RuntimeError, match="ASAP_USE_LOCAL_MOCK=1"):
+        with TestClient(app):
+            pass
+    assert db.local_users_db == {}
+
+    # Mock mode with BOTH flags seeds ADM_01, GRD_01, STU_101 with random creds printed once
+    monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
+    monkeypatch.setenv("ASAP_MOCK_SEED_USERS", "1")
+    db.clear_local_mock_stores()
+
+    with TestClient(app) as mock_client:
+        captured_first = capsys.readouterr().out
+        assert "user_id=ADM_01" in captured_first
+        assert "user_id=GRD_01" in captured_first
+        assert "user_id=STU_101" in captured_first
+        assert "real_pin=" in captured_first
+        assert "duress_pin=" in captured_first
+
+        assert set(db.local_users_db.keys()) == {"ADM_01", "GRD_01", "STU_101"}
+        assert db.local_users_db["ADM_01"]["campus_id"] is None
+        assert db.local_users_db["GRD_01"]["campus_id"] == db.MOCK_CAMPUS_ID
+        assert db.local_users_db["STU_101"]["campus_id"] == db.MOCK_CAMPUS_ID
+
+        # Extract printed GRD_01 password and verify live login + campus config works
+        grd_line = next(
+            line for line in captured_first.splitlines() if "user_id=GRD_01" in line
+        )
+        grd_password = grd_line.split("password=")[1].strip()
+        login_resp = mock_client.post(
+            "/api/v1/auth/login",
+            json={"user_id": "GRD_01", "password": grd_password},
+        )
+        assert login_resp.status_code == 200
+        tok = login_resp.json()["access_token"]
+
+        cfg_resp = mock_client.get(
+            "/api/v1/campus/config",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert cfg_resp.status_code == 200
+        assert cfg_resp.json()["name"] == "Test Campus (mock)"
+
+        # Calling seed_mock_users again does not overwrite existing users or re-generate
+        assert db.seed_mock_users(auth.hash_secret) == []

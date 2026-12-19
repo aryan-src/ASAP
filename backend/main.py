@@ -48,15 +48,36 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Verify JWT config, cloud connections, and seed per-campus sanctuaries into Upstash Redis GEO on boot."""
+    if auth.is_mock_user_seeding_enabled() and not auth.is_test_mock_mode():
+        raise RuntimeError(
+            "ASAP_MOCK_SEED_USERS=1 cannot be enabled unless ASAP_USE_LOCAL_MOCK=1."
+        )
+
     # Refuse startup if JWT_SECRET is missing or < 32 chars (unless ASAP_USE_LOCAL_MOCK=1)
     auth.get_jwt_secret()
 
     supa_ready = db.get_supabase_client() is not None
     print(f"[ASAP Startup] Supabase PostgreSQL & Storage: {'CONNECTED' if supa_ready else 'IN-MEMORY FALLBACK'}")
 
-    if auth.is_test_mock_mode() and not db.local_campuses_db:
-        db.seed_mock_defaults()
-        print("[ASAP Startup] Mock mode ON: loaded synthetic 'Test Campus (mock)' fixture.")
+    if auth.is_test_mock_mode():
+        if not db.local_campuses_db:
+            db.seed_mock_defaults()
+            print("[ASAP Startup] Mock mode ON: loaded synthetic 'Test Campus (mock)' fixture.")
+        if auth.is_mock_user_seeding_enabled():
+            seeded_users = db.seed_mock_users(auth.hash_secret)
+            if seeded_users:
+                print("[ASAP Startup] Mock dev users seeded (in-memory only, printed ONCE):")
+                for entry in seeded_users:
+                    parts = [
+                        f"user_id={entry['user_id']}",
+                        f"role={entry['role']}",
+                        f"campus={entry['campus_id']}",
+                        f"password={entry['password']}",
+                    ]
+                    if "real_pin" in entry:
+                        parts.append(f"real_pin={entry['real_pin']}")
+                        parts.append(f"duress_pin={entry['duress_pin']}")
+                    print("  - " + ", ".join(parts))
 
     try:
         campuses = db.list_campuses(active_only=True)

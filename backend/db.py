@@ -1,6 +1,7 @@
 import logging
 import os
-from typing import Any, Dict, List, Optional
+import secrets
+from typing import Any, Callable, Dict, List, Optional
 
 from supabase import Client, create_client
 
@@ -119,6 +120,63 @@ def seed_mock_defaults() -> None:
     local_campuses_db[MOCK_CAMPUS_ID] = dict(MOCK_DEFAULT_CAMPUS)
     for item in MOCK_DEFAULT_SANCTUARIES:
         local_sanctuaries_db[item["id"]] = dict(item)
+
+
+def seed_mock_users(hash_fn: Callable[[str], str]) -> List[Dict[str, str]]:
+    """
+    Dev-only helper: seed in-memory ADM_01, GRD_01, and STU_101 on Test Campus (mock)
+    with random one-time credentials. Refuses to run unless ASAP_USE_LOCAL_MOCK=1.
+    """
+    if not _is_test_mock_mode():
+        raise RuntimeError(
+            "ASAP_MOCK_SEED_USERS cannot be enabled unless ASAP_USE_LOCAL_MOCK=1."
+        )
+
+    seed_mock_defaults()
+    specs = [
+        {"user_id": "ADM_01", "full_name": "Mock Security Admin", "role": "admin", "campus_id": None},
+        {"user_id": "GRD_01", "full_name": "Mock Campus Guard 01", "role": "guard", "campus_id": MOCK_CAMPUS_ID},
+        {"user_id": "STU_101", "full_name": "Mock Student 101", "role": "student", "campus_id": MOCK_CAMPUS_ID},
+    ]
+
+    created: List[Dict[str, str]] = []
+    for spec in specs:
+        uid = spec["user_id"]
+        if uid in local_users_db:
+            continue
+
+        password = secrets.token_urlsafe(12)
+        real_pin_hash = None
+        duress_pin_hash = None
+        entry: Dict[str, str] = {
+            "user_id": uid,
+            "role": spec["role"],
+            "campus_id": str(spec["campus_id"] or "cross-campus"),
+            "password": password,
+        }
+
+        if spec["role"] == "student":
+            real_pin = f"{secrets.randbelow(10000):04d}"
+            duress_pin = f"{secrets.randbelow(10000):04d}"
+            while duress_pin == real_pin:
+                duress_pin = f"{secrets.randbelow(10000):04d}"
+            real_pin_hash = hash_fn(real_pin)
+            duress_pin_hash = hash_fn(duress_pin)
+            entry["real_pin"] = real_pin
+            entry["duress_pin"] = duress_pin
+
+        upsert_user(
+            campus_reg_id=uid,
+            full_name=spec["full_name"],
+            role=spec["role"],
+            campus_id=spec["campus_id"],
+            password_hash=hash_fn(password),
+            real_pin_hash=real_pin_hash,
+            duress_pin_hash=duress_pin_hash,
+        )
+        created.append(entry)
+
+    return created
 
 
 def get_supabase_client() -> Optional[Client]:

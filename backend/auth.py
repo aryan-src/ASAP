@@ -44,6 +44,10 @@ def is_test_mock_mode() -> bool:
     return os.getenv("ASAP_USE_LOCAL_MOCK", "").strip().lower() in ("1", "true", "yes")
 
 
+def is_mock_user_seeding_enabled() -> bool:
+    return os.getenv("ASAP_MOCK_SEED_USERS", "").strip().lower() in ("1", "true", "yes")
+
+
 def get_jwt_secret() -> str:
     """
     Return JWT_SECRET from environment and enforce >= 32 characters.

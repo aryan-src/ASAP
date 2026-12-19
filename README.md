@@ -90,6 +90,16 @@ ASAP_USE_LOCAL_MOCK=1 pytest backend/tests -v
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
+### Local development (console without Supabase)
+
+To test `/dashboard` locally without connecting Supabase, run with both mock flags enabled:
+
+```bash
+ASAP_USE_LOCAL_MOCK=1 ASAP_MOCK_SEED_USERS=1 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+This loads the synthetic `"Test Campus (mock)"` fixture and creates temporary in-memory `ADM_01`, `GRD_01`, and `STU_101` accounts at startup, printing their randomly generated one-time passwords and PINs to stdout once. The server refuses to start if `ASAP_MOCK_SEED_USERS=1` is set without `ASAP_USE_LOCAL_MOCK=1`.
+
 ### 2. Run / Build the Android App
 ```bash
 cd apps/student
