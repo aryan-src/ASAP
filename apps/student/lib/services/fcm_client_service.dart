@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
-import 'package:mobile_app/services/api_service.dart';
+import 'package:asap_core/asap_core.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
 
 class FcmClientService {

@@ -13,7 +13,7 @@
 | **Geospatial Cache** | Upstash Redis GEO (`rediss://`) + in-process Haversine fallback | Sub-10ms nearest Safe Haven lookup within 500 m (`SANC_01`–`SANC_06`) |
 | **Database & Storage** | Supabase PostgreSQL + `sos-audio` Storage bucket | Persistent incidents, users, sanctuaries, verified `.m4a` evidence URLs, and responder FCM tokens |
 | **Responder Alerts** | Firebase Admin SDK (data-only high-priority Android FCM) | Wakes locked, backgrounded, or silent guard phones via `SCREEN_BRIGHT_WAKE_LOCK \| ACQUIRE_CAUSES_WAKEUP` + `STREAM_ALARM` |
-| **Guard Portal** | Single-file dark-mode **Leaflet.js** web dashboard (`dashboard/index.html`) | Auto-polls `/api/v1/sos/active` every 3s, displays live Safe Haven pins, flashing `CODE RED — DURESS` banners, Visual OTP badges, and uninterrupted inline `.m4a` audio playback |
+| **Guard Portal** | Single-file dark-mode **Leaflet.js** web dashboard (`web/console/index.html`) | Auto-polls `/api/v1/sos/active` every 3s, displays live Safe Haven pins, flashing `CODE RED — DURESS` banners, Visual OTP badges, and uninterrupted inline `.m4a` audio playback |
 
 ---
 
@@ -33,14 +33,20 @@ safe/
 │   ├── schema.sql            # Supabase Postgres tables, storage policy & seed data
 │   ├── requirements.txt      # Python dependencies
 │   └── tests/                # Isolated pytest suite
-├── dashboard/
-│   └── index.html            # Live Leaflet.js Security Guard Dashboard
-└── mobile_app/
-    ├── lib/main.dart         # Student SOS & Guard / Haven Mode UI
-    ├── lib/services/         # api_service, location_service, audio_evidence_service,
-    │                         # fcm_client_service, offline_queue_service, local_geo_math
-    └── android/app/src/main/ # AndroidManifest, AsapAlarmHelper, AsapForegroundService,
-                              # AsapFirebaseMessagingService, MainActivity
+├── apps/
+│   ├── student/
+│   │   ├── lib/main.dart         # Student SOS UI (with temporary Guard / Haven toggle)
+│   │   ├── lib/services/         # audio_evidence_service, location_service,
+│   │   │                         # fcm_client_service, offline_queue_service,
+│   │   │                         # emergency_platform_service
+│   │   └── android/app/src/main/ # AndroidManifest, AsapAlarmHelper, AsapForegroundService,
+│   │                             # AsapFirebaseMessagingService, MainActivity
+│   └── guard/                    # Guard Flutter app scaffold (ASAP Guard)
+├── packages/
+│   └── asap_core/                # Shared Dart models, ApiService, and LocalGeoMath
+└── web/
+    └── console/
+        └── index.html            # Live Leaflet.js Security Guard Dashboard
 ```
 
 ---
@@ -58,7 +64,7 @@ All cloud integrations gracefully fall back to in-memory local mode if unset, or
 | `FIREBASE_CREDENTIALS_PATH` | Optional (Local) | Local path to `firebase-service-account.json` (git-ignored) if not using `FIREBASE_CREDENTIALS_JSON`. |
 | `ASAP_USE_LOCAL_MOCK` | Tests only | Set to `1` in automated tests to guarantee zero external network calls. |
 
-> **Firebase Android Note:** `mobile_app/android/app/google-services.json` is intentionally git-ignored. Place your Firebase Android config there before building the Android APK locally.
+> **Firebase Android Note:** `apps/student/android/app/google-services.json` is intentionally git-ignored. Place your Firebase Android config there before building the Android APK locally.
 
 ---
 
@@ -79,7 +85,7 @@ uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 
 ### 2. Run / Build the Android App
 ```bash
-cd mobile_app
+cd apps/student
 flutter pub get
 flutter analyze
 flutter test
@@ -89,7 +95,7 @@ flutter run
 
 # Build shareable APK
 flutter build apk --debug
-# Output: mobile_app/build/app/outputs/flutter-apk/app-debug.apk
+# Output: apps/student/build/app/outputs/flutter-apk/app-debug.apk
 ```
 
 * **Default Emulator Backend URL:** `http://10.0.2.2:8000`
@@ -99,7 +105,7 @@ flutter build apk --debug
 
 ## Cloud Deploy on Render.com (Free Tier)
 
-1. Push this repository to GitHub (confirm `backend/.env`, `backend/firebase-service-account.json`, and `mobile_app/android/app/google-services.json` do **not** appear in `git status`).
+1. Push this repository to GitHub (confirm `backend/.env`, `backend/firebase-service-account.json`, and `apps/student/android/app/google-services.json` do **not** appear in `git status`).
 2. In the [Render Dashboard](https://dashboard.render.com), click **New + -> Blueprint** and select your repo (`render.yaml` sets `pip install -r backend/requirements.txt` and `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`).
 3. Populate `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `UPSTASH_REDIS_URL`, and `FIREBASE_CREDENTIALS_JSON`.
 4. Open `https://<your-app>.onrender.com/health` and `https://<your-app>.onrender.com/dashboard`.

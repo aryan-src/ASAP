@@ -25,7 +25,7 @@ from backend.schemas import (
     SanctuaryResponse,
 )
 
-DASHBOARD_HTML_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
+DASHBOARD_HTML_PATH = Path(__file__).resolve().parent.parent / "web" / "console" / "index.html"
 
 logger = logging.getLogger(__name__)
 

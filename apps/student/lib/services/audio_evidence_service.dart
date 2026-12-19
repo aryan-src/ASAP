@@ -5,7 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
-import 'package:mobile_app/services/api_service.dart';
+import 'package:asap_core/asap_core.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
 
 class AudioEvidenceState {

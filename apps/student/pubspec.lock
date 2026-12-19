@@ -17,6 +17,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.7.0"
+  asap_core:
+    dependency: "direct main"
+    description:
+      path: "../../packages/asap_core"
+      relative: true
+    source: path
+    version: "1.0.0"
   async:
     dependency: transitive
     description:

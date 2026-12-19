@@ -1,0 +1,15 @@
+name: asap_core
+description: Shared models, API client, and geospatial helpers for Project ASAP.
+publish_to: none
+version: 1.0.0
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  http: ^1.2.2
+  http_parser: ^4.1.2
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0

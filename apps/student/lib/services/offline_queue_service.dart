@@ -7,8 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
-import 'package:mobile_app/services/api_service.dart';
-import 'package:mobile_app/services/local_geo_math.dart';
+import 'package:asap_core/asap_core.dart';
 
 class OfflineQueueStatus {
   final int pendingSosCount;

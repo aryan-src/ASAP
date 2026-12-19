@@ -1,67 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:mobile_app/services/api_service.dart';
-
-class CachedSanctuary {
-  static const String defaultSmsGatewayNumber = '+919999000112';
-
-  final String id;
-  final String name;
-  final String type;
-  final double latitude;
-  final double longitude;
-  final String contactPhone;
-  final bool isActive;
-
-  const CachedSanctuary({
-    required this.id,
-    required this.name,
-    required this.type,
-    required this.latitude,
-    required this.longitude,
-    this.contactPhone = defaultSmsGatewayNumber,
-    this.isActive = true,
-  });
-
-  static String _resolvePhone(dynamic raw) {
-    final candidate = raw?.toString().trim() ?? '';
-    return candidate.isNotEmpty ? candidate : defaultSmsGatewayNumber;
-  }
-
-  factory CachedSanctuary.fromJson(Map<String, dynamic> json) {
-    return CachedSanctuary(
-      id: json['id'] as String,
-      name: json['name'] as String,
-      type: (json['type'] as String?) ?? 'security_post',
-      latitude: (json['latitude'] as num).toDouble(),
-      longitude: (json['longitude'] as num).toDouble(),
-      contactPhone: _resolvePhone(json['contact_phone']),
-      isActive: (json['is_active'] as bool?) ?? true,
-    );
-  }
-
-  factory CachedSanctuary.fromDbMap(Map<String, dynamic> row) {
-    return CachedSanctuary(
-      id: row['id'] as String,
-      name: row['name'] as String,
-      type: (row['type'] as String?) ?? 'security_post',
-      latitude: (row['latitude'] as num).toDouble(),
-      longitude: (row['longitude'] as num).toDouble(),
-      contactPhone: _resolvePhone(row['contact_phone']),
-      isActive: ((row['is_active'] as num?) ?? 1) == 1,
-    );
-  }
-
-  Map<String, dynamic> toDbMap() => {
-        'id': id,
-        'name': name,
-        'type': type,
-        'latitude': latitude,
-        'longitude': longitude,
-        'contact_phone': contactPhone,
-        'is_active': isActive ? 1 : 0,
-      };
-}
+import 'package:asap_core/models.dart';
 
 class LocalGeoMath {
   static const double earthRadiusMeters = 6371000.0;

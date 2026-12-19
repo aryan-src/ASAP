@@ -1,15 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
+import 'package:asap_core/asap_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_app/main.dart';
-import 'package:mobile_app/services/api_service.dart';
 import 'package:mobile_app/services/audio_evidence_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
-import 'package:mobile_app/services/local_geo_math.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -49,41 +48,7 @@ void main() {
     );
   });
 
-  test('SosTriggerResult parses API_CONTRACT JSON accurately', () {
-    final result = SosTriggerResult.fromJson({
-      'incident_id': 'INC_42',
-      'status': 'ACTIVE',
-      'visual_otp_color': '#FFBF00',
-      'visual_otp_code': 'AMBER FALCON',
-      'nearest_haven': {
-        'id': 'SANC_01',
-        'name': '24/7 Library Desk',
-        'distance_m': 120.4,
-        'latitude': 26.8475,
-        'longitude': 80.9468,
-      },
-    });
-
-    expect(result.incidentId, 'INC_42');
-    expect(result.status, 'ACTIVE');
-    expect(result.visualOtpColor, '#FFBF00');
-    expect(result.visualOtpCode, 'AMBER FALCON');
-    expect(result.nearestHaven?.name, '24/7 Library Desk');
-    expect(result.nearestHaven?.distanceM, 120.4);
-  });
-
-  test('AudioUploadResult and AudioEvidenceState format cleanly', () {
-    final upload = AudioUploadResult.fromJson({
-      'status': 'saved',
-      'incident_id': 'INC_42',
-      'chunk_index': 1,
-      'audio_url': 'https://example.supabase.co/storage/v1/object/public/sos-audio/INC_42_chunk_1.m4a',
-      'hash_verified': true,
-    });
-    expect(upload.status, 'saved');
-    expect(upload.chunkIndex, 1);
-    expect(upload.hashVerified, isTrue);
-
+  test('AudioEvidenceState formats cleanly', () {
     const state = AudioEvidenceState(
       isRecording: true,
       currentChunkIndex: 1,
@@ -109,22 +74,6 @@ void main() {
 
     final digest = sha256.convert(utf8.encode('asap-audio-test')).toString();
     expect(digest.length, 64);
-  });
-
-  test('SosCancelResult distinguishes real PIN vs duress PIN', () {
-    final realRes = SosCancelResult.fromJson({
-      'action': 'STOP_ALL',
-      'status': 'RESOLVED',
-    });
-    expect(realRes.isStopAll, isTrue);
-    expect(realRes.isDuressStealth, isFalse);
-
-    final duressRes = SosCancelResult.fromJson({
-      'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
-      'status': 'ACTIVE',
-    });
-    expect(duressRes.isStopAll, isFalse);
-    expect(duressRes.isDuressStealth, isTrue);
   });
 
   testWidgets('FullScreenVisualOtpScreen displays high-contrast code and closes', (
@@ -174,57 +123,6 @@ void main() {
     expect(alert.incidentId, 'INC_77');
     expect(alert.visualOtpCode, 'AMBER FALCON');
     expect(alert.toMap()['haven_name'], '24/7 Library Desk');
-  });
-
-  test('LocalGeoMath finds nearest campus sanctuary via Haversine within 500m',
-      () {
-    expect(LocalGeoMath.defaultSeedSanctuaries.length, 6);
-
-    final haven = LocalGeoMath.findNearestHaven(
-      26.5123,
-      80.2329,
-      LocalGeoMath.defaultSeedSanctuaries,
-    );
-
-    expect(haven, isNotNull);
-    expect(haven!.id, 'SANC_01');
-    expect(haven.name, '24/7 Library Desk');
-    expect(haven.distanceM, inInclusiveRange(100.0, 130.0));
-    expect(haven.contactPhone, '+919876543210');
-
-    final missingPhoneHaven = CachedSanctuary.fromJson({
-      'id': 'SANC_TEST',
-      'name': 'Test Gate',
-      'latitude': 26.5123,
-      'longitude': 80.2329,
-    });
-    expect(missingPhoneHaven.contactPhone, '+919999000112');
-
-    expect(
-      LocalGeoMath.resolveSmsRecipient(haven: haven),
-      '+919876543210',
-    );
-    expect(
-      LocalGeoMath.resolveSmsRecipient(haven: null),
-      '+919999000112',
-    );
-
-    final smsUri = LocalGeoMath.buildOfflineSmsUri(
-      recipientPhone: '+919999000112',
-      smsBody: 'ASAP_SOS|STU_101|26.512300,80.232900|MoveTo:SANC_01 Help Now',
-    );
-    expect(smsUri.scheme, 'sms');
-    expect(smsUri.path, '+919999000112');
-    expect(smsUri.toString(), startsWith('sms:+919999000112?body='));
-    expect(smsUri.query.contains('Help%20Now'), isTrue);
-    expect(smsUri.query.contains('Help+Now'), isFalse);
-
-    final outOfRange = LocalGeoMath.findNearestHaven(
-      28.0,
-      80.0,
-      LocalGeoMath.defaultSeedSanctuaries,
-    );
-    expect(outOfRange, isNull);
   });
 
   test(

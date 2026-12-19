@@ -30,6 +30,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  asap_core:
+    path: ../../packages/asap_core
   material_ui: ^1.1.0
   http: ^1.2.2
 
