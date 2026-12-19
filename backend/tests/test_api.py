@@ -6,19 +6,51 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import db, fcm_service
+from backend import auth, db, fcm_service
 from backend.main import app
+
+
+def create_test_user(
+    user_id: str,
+    role: str,
+    password: str,
+    full_name: str = "Test User",
+    real_pin: str | None = None,
+    duress_pin: str | None = None,
+):
+    return db.upsert_user(
+        campus_reg_id=user_id,
+        full_name=full_name,
+        role=role,
+        password_hash=auth.hash_secret(password),
+        real_pin_hash=auth.hash_secret(real_pin) if real_pin else None,
+        duress_pin_hash=auth.hash_secret(duress_pin) if duress_pin else None,
+    )
+
+
+def login_headers(client_inst: TestClient, user_id: str, password: str) -> dict[str, str]:
+    resp = client_inst.post(
+        "/api/v1/auth/login",
+        json={"user_id": user_id, "password": password},
+    )
+    assert resp.status_code == 200, resp.text
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture(autouse=True)
 def clean_db(monkeypatch):
-    """Force isolated in-memory mode and clear local database before every test."""
+    """Force isolated in-memory mode and clear local database & limiter before every test."""
     monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
     db.local_incidents_db.clear()
     db.local_fcm_tokens.clear()
+    db.local_users_db.clear()
+    auth.login_rate_limiter.reset()
     yield
     db.local_incidents_db.clear()
     db.local_fcm_tokens.clear()
+    db.local_users_db.clear()
+    auth.login_rate_limiter.reset()
 
 
 client = TestClient(app)
@@ -31,15 +63,24 @@ def test_health_check():
 
 
 def test_sos_trigger_creates_incident():
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        full_name="Alpha Student",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+
     payload = {
-        "user_id": "STU_101",
         "latitude": 26.512300,
         "longitude": 80.232900,
         "timestamp": "2026-11-25T22:15:00Z",
         "battery_level": 85,
         "is_duress": False,
     }
-    response = client.post("/api/v1/sos/trigger", json=payload)
+    response = client.post("/api/v1/sos/trigger", json=payload, headers=headers)
     assert response.status_code == 201
 
     data = response.json()
@@ -52,15 +93,26 @@ def test_sos_trigger_creates_incident():
 
 
 def test_audio_upload_verified_hash():
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    create_test_user("GRD_TEST", "guard", "guard-test-pass!")
+    stu_headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+    guard_headers = login_headers(client, "GRD_TEST", "guard-test-pass!")
+
     # 1. Trigger SOS
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
         json={
-            "user_id": "STU_101",
             "latitude": 26.512300,
             "longitude": 80.232900,
             "battery_level": 80,
         },
+        headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
 
@@ -76,6 +128,7 @@ def test_audio_upload_verified_hash():
             "sha256_hash": correct_hash,
             "recorded_at": "2026-11-25T22:15:30Z",
         },
+        headers=stu_headers,
     )
     assert response.status_code == 200
     data = response.json()
@@ -83,8 +136,8 @@ def test_audio_upload_verified_hash():
     assert data["chunk_index"] == 1
     assert data["hash_verified"] is True
 
-    # 3. Verify active endpoint returns nested audio_evidence
-    active_resp = client.get("/api/v1/sos/active")
+    # 3. Verify active endpoint returns nested audio_evidence to guard
+    active_resp = client.get("/api/v1/sos/active", headers=guard_headers)
     assert active_resp.status_code == 200
     active_list = active_resp.json()
     assert len(active_list) == 1
@@ -94,14 +147,23 @@ def test_audio_upload_verified_hash():
 
 
 def test_audio_upload_tampered_hash_fails_verification():
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    stu_headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+
     # 1. Trigger SOS
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
         json={
-            "user_id": "STU_101",
             "latitude": 26.512300,
             "longitude": 80.232900,
         },
+        headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
 
@@ -116,37 +178,62 @@ def test_audio_upload_tampered_hash_fails_verification():
             "sha256_hash": tampered_hash,
             "recorded_at": "2026-11-25T22:15:30Z",
         },
+        headers=stu_headers,
     )
     assert response.status_code == 200
     assert response.json()["hash_verified"] is False
 
 
 def test_cancel_invalid_pin():
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    stu_headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 26.512300, "longitude": 80.232900},
+        headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
 
     response = client.post(
         f"/api/v1/sos/{incident_id}/cancel",
-        json={"user_id": "STU_101", "pin": "0000"},
+        json={"pin": "0000"},
+        headers=stu_headers,
     )
     assert response.status_code == 403
     assert response.json()["detail"] == "Invalid PIN"
 
 
 def test_duress_pin_protocol():
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    create_test_user("GRD_TEST", "guard", "guard-test-pass!")
+    stu_headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+    guard_headers = login_headers(client, "GRD_TEST", "guard-test-pass!")
+
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 26.512300, "longitude": 80.232900},
+        headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
 
-    # Enter Duress PIN 9999
+    # Enter student's Duress PIN
     response = client.post(
         f"/api/v1/sos/{incident_id}/cancel",
-        json={"user_id": "STU_101", "pin": "9999"},
+        json={"pin": "7395"},
+        headers=stu_headers,
     )
     assert response.status_code == 200
     data = response.json()
@@ -154,7 +241,7 @@ def test_duress_pin_protocol():
     assert data["status"] == "ACTIVE"
 
     # Must still appear in GET /api/v1/sos/active with is_duress = True
-    active_resp = client.get("/api/v1/sos/active")
+    active_resp = client.get("/api/v1/sos/active", headers=guard_headers)
     active_incidents = active_resp.json()
     assert len(active_incidents) == 1
     assert active_incidents[0]["incident_id"] == incident_id
@@ -163,16 +250,29 @@ def test_duress_pin_protocol():
 
 
 def test_real_pin_cancels_incident():
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    create_test_user("GRD_TEST", "guard", "guard-test-pass!")
+    stu_headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+    guard_headers = login_headers(client, "GRD_TEST", "guard-test-pass!")
+
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 26.512300, "longitude": 80.232900},
+        headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
 
-    # Enter Real PIN 1234
+    # Enter student's Real PIN
     response = client.post(
         f"/api/v1/sos/{incident_id}/cancel",
-        json={"user_id": "STU_101", "pin": "1234"},
+        json={"pin": "4821"},
+        headers=stu_headers,
     )
     assert response.status_code == 200
     data = response.json()
@@ -180,12 +280,21 @@ def test_real_pin_cancels_incident():
     assert data["status"] == "RESOLVED"
 
     # Must NOT appear in GET /api/v1/sos/active
-    active_resp = client.get("/api/v1/sos/active")
+    active_resp = client.get("/api/v1/sos/active", headers=guard_headers)
     assert len(active_resp.json()) == 0
 
 
 def test_get_sanctuaries_returns_six_havens():
-    response = client.get("/api/v1/sanctuaries")
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    stu_headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+
+    response = client.get("/api/v1/sanctuaries", headers=stu_headers)
     assert response.status_code == 200
     items = response.json()
     assert len(items) == 6
@@ -209,32 +318,47 @@ def test_register_fcm_token_and_dispatch_on_sos(monkeypatch):
 
     monkeypatch.setattr(fcm_service, "send_emergency_push", fake_send_push)
 
-    # Register a Guard device FCM token
+    create_test_user(
+        "STU_ALPHA",
+        "student",
+        "stu-alpha-pass!",
+        real_pin="4821",
+        duress_pin="7395",
+    )
+    create_test_user("GRD_TEST", "guard", "guard-test-pass!")
+    stu_headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
+    guard_headers = login_headers(client, "GRD_TEST", "guard-test-pass!")
+
+    # Register Guard device FCM token (as authenticated guard)
     reg_resp = client.post(
         "/api/v1/users/fcm-token",
         json={
-            "campus_reg_id": "GRD_01",
+            "campus_reg_id": "GRD_TEST",
             "fcm_token": "fake-guard-token-abc",
             "role": "guard",
         },
+        headers=guard_headers,
     )
     assert reg_resp.status_code == 200
     assert reg_resp.json()["status"] == "registered"
 
-    # Register a Student token too (should NOT be paged as a guard responder)
-    client.post(
+    # Student attempting to register an FCM token must be denied (403)
+    stu_reg_resp = client.post(
         "/api/v1/users/fcm-token",
         json={
-            "campus_reg_id": "STU_101",
+            "campus_reg_id": "STU_ALPHA",
             "fcm_token": "fake-student-token-xyz",
             "role": "student",
         },
+        headers=stu_headers,
     )
+    assert stu_reg_resp.status_code == 403
 
-    # Trigger SOS and confirm only GRD_01 token received the background push
+    # Trigger SOS and confirm only GRD_TEST token received the background push
     sos_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"user_id": "STU_101", "latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 26.512300, "longitude": 80.232900},
+        headers=stu_headers,
     )
     assert sos_resp.status_code == 201
     incident_id = sos_resp.json()["incident_id"]
@@ -295,7 +419,7 @@ def test_fcm_init_from_env_json_and_dispatch_logging(monkeypatch, capsys):
             ["tok_a:1", "tok_b:2"],
             {
                 "incident_id": "INC_LOG_1",
-                "user_id": "STU_101",
+                "user_id": "STU_ALPHA",
                 "visual_otp_code": "AMBER FALCON",
                 "visual_otp_color": "#FFBF00",
                 "nearest_haven": {"name": "24/7 Library Desk", "distance_m": 116.4},

@@ -17,3 +17,5 @@ services:
         sync: false
       - key: FIREBASE_CREDENTIALS_JSON
         sync: false
+      - key: JWT_SECRET
+        sync: false

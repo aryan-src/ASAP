@@ -2,6 +2,17 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 
+class LoginRequest(BaseModel):
+    user_id: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    role: str
+    user_id: str
+
+
 class NearestHavenResponse(BaseModel):
     id: str
     name: str
@@ -11,7 +22,7 @@ class NearestHavenResponse(BaseModel):
 
 
 class SOSTriggerRequest(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
     latitude: float
     longitude: float
     timestamp: Optional[str] = None
@@ -36,8 +47,8 @@ class AudioUploadResponse(BaseModel):
 
 
 class SOSCancelRequest(BaseModel):
-    user_id: str
-    pin: str
+    user_id: Optional[str] = None
+    pin: str = Field(..., min_length=1)
 
 
 class SOSCancelResponse(BaseModel):
@@ -80,9 +91,11 @@ class SanctuaryResponse(BaseModel):
 
 
 class FcmTokenRegisterRequest(BaseModel):
-    campus_reg_id: str
-    fcm_token: str
-    role: str = Field(default="guard", pattern="^(student|guard|sanctuary_hub)$")
+    campus_reg_id: Optional[str] = None
+    fcm_token: str = Field(..., min_length=1)
+    role: Optional[str] = Field(
+        default=None, pattern="^(student|guard|admin|sanctuary_hub)$"
+    )
     full_name: Optional[str] = None
 
 

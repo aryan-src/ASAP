@@ -4,19 +4,31 @@ import logging
 from pathlib import Path
 import random
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import uuid
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from backend import db, fcm_service, redis_geo
+from backend import auth, db, fcm_service, redis_geo
 from backend.schemas import (
     AudioUploadResponse,
     FcmTokenRegisterRequest,
     FcmTokenRegisterResponse,
     IncidentActiveResponse,
+    LoginRequest,
+    LoginResponse,
     NearestHavenResponse,
     SOSCancelRequest,
     SOSCancelResponse,
@@ -32,7 +44,10 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Verify cloud connections and seed active sanctuaries into Upstash Redis GEO on boot."""
+    """Verify JWT config, cloud connections, and seed active sanctuaries into Upstash Redis GEO on boot."""
+    # Refuse startup if JWT_SECRET is missing or < 32 chars (unless ASAP_USE_LOCAL_MOCK=1)
+    auth.get_jwt_secret()
+
     supa_ready = db.get_supabase_client() is not None
     print(f"[ASAP Startup] Supabase PostgreSQL & Storage: {'CONNECTED' if supa_ready else 'IN-MEMORY FALLBACK'}")
 
@@ -95,21 +110,97 @@ def health_check():
 
 
 @app.post(
+    "/api/v1/auth/login",
+    response_model=LoginResponse,
+    tags=["Auth"],
+)
+def login(payload: LoginRequest, request: Request):
+    user_id = payload.user_id.strip()
+    client_ip = auth.extract_client_ip(request)
+
+    allowed, retry_after = auth.login_rate_limiter.check_allowed(user_id, client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    user_record = db.get_user_by_reg_id(user_id) if user_id else None
+    stored_hash = user_record.get("password_hash") if user_record else None
+    password_ok = auth.verify_secret(stored_hash, payload.password)
+
+    if (
+        not user_id
+        or user_record is None
+        or not password_ok
+        or user_record.get("role") not in auth.VALID_AUTH_ROLES
+    ):
+        if user_id:
+            auth.login_rate_limiter.record_failure(user_id, client_ip)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+
+    auth.login_rate_limiter.record_success(user_id)
+    token = auth.create_access_token(user_record["campus_reg_id"], user_record["role"])
+    return LoginResponse(
+        access_token=token,
+        role=user_record["role"],
+        user_id=user_record["campus_reg_id"],
+    )
+
+
+@app.post(
     "/api/v1/users/fcm-token",
     response_model=FcmTokenRegisterResponse,
     tags=["Users"],
 )
-def register_fcm_token(payload: FcmTokenRegisterRequest):
-    db.upsert_user_fcm_token(
-        campus_reg_id=payload.campus_reg_id,
-        fcm_token=payload.fcm_token,
-        role=payload.role,
-        full_name=payload.full_name,
+def register_fcm_token(
+    payload: FcmTokenRegisterRequest,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
+    caller_id = current_user["sub"]
+    caller_role = current_user["role"]
+    target_id = (
+        payload.campus_reg_id.strip()
+        if payload.campus_reg_id is not None
+        else caller_id
     )
+
+    if not target_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid campus_reg_id",
+        )
+
+    if caller_role == "guard":
+        if target_id != caller_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guards can only register their own FCM token",
+            )
+        if payload.role is not None and payload.role != "guard":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guards cannot specify another role",
+            )
+
+    updated = db.upsert_user_fcm_token(
+        campus_reg_id=target_id,
+        fcm_token=payload.fcm_token,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {target_id} not found",
+        )
+
     return FcmTokenRegisterResponse(
         status="registered",
-        campus_reg_id=payload.campus_reg_id,
-        role=payload.role,
+        campus_reg_id=updated["campus_reg_id"],
+        role=updated["role"],
     )
 
 
@@ -119,7 +210,18 @@ def register_fcm_token(payload: FcmTokenRegisterRequest):
     status_code=status.HTTP_201_CREATED,
     tags=["SOS"],
 )
-def trigger_sos(payload: SOSTriggerRequest, background_tasks: BackgroundTasks):
+def trigger_sos(
+    payload: SOSTriggerRequest,
+    background_tasks: BackgroundTasks,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    student_id = current_user["sub"]
+    if payload.user_id is not None and payload.user_id.strip() != student_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot trigger SOS for another user",
+        )
+
     incident_id = f"INC_{uuid.uuid4().hex[:8].upper()}"
 
     # Load sanctuary metadata and query Redis GEO (<10ms) with Haversine fallback
@@ -149,11 +251,11 @@ def trigger_sos(payload: SOSTriggerRequest, background_tasks: BackgroundTasks):
     otp_color, otp_code = generate_visual_otp()
     created_at = payload.timestamp or datetime.now(timezone.utc).isoformat()
     initial_status = "DURESS_ACTIVE" if payload.is_duress else "ACTIVE"
-    user_info = db.get_user_by_reg_id(payload.user_id)
+    user_info = db.get_user_by_reg_id(student_id) or {}
 
     incident_record = {
         "incident_id": incident_id,
-        "user_id": payload.user_id,
+        "user_id": student_id,
         "user_name": user_info.get("full_name", "Campus Student"),
         "latitude": payload.latitude,
         "longitude": payload.longitude,
@@ -216,11 +318,18 @@ async def upload_audio_evidence(
     chunk_index: int = Form(...),
     sha256_hash: str = Form(...),
     recorded_at: str = Form(...),
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
 ):
-    if db.get_incident(incident_id) is None:
+    incident = db.get_incident(incident_id)
+    if incident is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Incident {incident_id} not found",
+        )
+    if incident["user_id"] != current_user["sub"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to upload audio for this incident",
         )
 
     audio_bytes = await file.read()
@@ -250,21 +359,37 @@ async def upload_audio_evidence(
     response_model=SOSCancelResponse,
     tags=["SOS"],
 )
-def cancel_sos(incident_id: str, payload: SOSCancelRequest):
-    if db.get_incident(incident_id) is None:
+def cancel_sos(
+    incident_id: str,
+    payload: SOSCancelRequest,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    student_id = current_user["sub"]
+    if payload.user_id is not None and payload.user_id.strip() != student_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot cancel SOS for another user",
+        )
+
+    incident = db.get_incident(incident_id)
+    if incident is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Incident {incident_id} not found",
         )
+    if incident["user_id"] != student_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to cancel this incident",
+        )
 
-    user_info = db.get_user_by_reg_id(payload.user_id)
-    real_pin = user_info.get("real_pin") or "1234"
-    duress_pin = user_info.get("duress_pin") or "9999"
+    user_info = db.get_user_by_reg_id(student_id)
+    pin_match = auth.verify_student_pin(user_info, payload.pin)
 
-    if payload.pin == real_pin:
+    if pin_match == "real":
         db.update_incident_status(incident_id, "RESOLVED")
         return SOSCancelResponse(action="STOP_ALL", status="RESOLVED")
-    elif payload.pin == duress_pin:
+    elif pin_match == "duress":
         db.update_incident_status(incident_id, "ACTIVE", is_duress=True)
         return SOSCancelResponse(
             action="FAKE_CANCEL_CONTINUE_SILENTLY", status="ACTIVE"
@@ -281,7 +406,9 @@ def cancel_sos(incident_id: str, payload: SOSCancelRequest):
     response_model=List[IncidentActiveResponse],
     tags=["Security Portal"],
 )
-def get_active_incidents():
+def get_active_incidents(
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
     active_list = db.list_active_incidents()
     return [IncidentActiveResponse(**inc) for inc in active_list]
 
@@ -291,7 +418,9 @@ def get_active_incidents():
     response_model=List[SanctuaryResponse],
     tags=["Security Portal"],
 )
-def get_sanctuaries():
+def get_sanctuaries(
+    current_user: Dict[str, Any] = Depends(auth.require_role("student", "guard", "admin")),
+):
     sanctuaries_map = db.get_sanctuaries_map()
     return [SanctuaryResponse(**item) for item in sanctuaries_map.values()]
 

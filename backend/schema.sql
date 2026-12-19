@@ -8,10 +8,11 @@ CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     campus_reg_id TEXT UNIQUE NOT NULL,
     full_name TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'guard', 'sanctuary_hub')),
+    role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'guard', 'admin', 'sanctuary_hub')),
     fcm_token TEXT,
-    real_pin TEXT DEFAULT '1234',
-    duress_pin TEXT DEFAULT '9999',
+    password_hash TEXT,
+    real_pin_hash TEXT,
+    duress_pin_hash TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -59,7 +60,8 @@ CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
 CREATE INDEX IF NOT EXISTS idx_audio_evidence_incident_id ON audio_evidence(incident_id);
 
 -- ====================================================================
--- SEED DATA: 6 Standard Campus Benchmark Sanctuaries & 1 Demo Student
+-- SEED DATA: 6 Standard Campus Benchmark Sanctuaries
+-- Users are provisioned via: python -m backend.scripts.seed_users
 -- ====================================================================
 
 INSERT INTO sanctuaries (id, name, type, latitude, longitude, contact_phone, is_active)
@@ -78,12 +80,3 @@ SET
     longitude = EXCLUDED.longitude,
     contact_phone = EXCLUDED.contact_phone,
     is_active = EXCLUDED.is_active;
-
-INSERT INTO users (campus_reg_id, full_name, role, real_pin, duress_pin)
-VALUES ('STU_101', 'Student A', 'student', '1234', '9999')
-ON CONFLICT (campus_reg_id) DO UPDATE
-SET 
-    full_name = EXCLUDED.full_name,
-    role = EXCLUDED.role,
-    real_pin = EXCLUDED.real_pin,
-    duress_pin = EXCLUDED.duress_pin;

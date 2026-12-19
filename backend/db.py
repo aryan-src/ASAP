@@ -17,11 +17,7 @@ STORAGE_BUCKET = "sos-audio"
 # Isolated in-memory fallback store (used in pytest and when cloud keys are absent)
 local_incidents_db: Dict[str, Dict[str, Any]] = {}
 local_fcm_tokens: Dict[str, Dict[str, str]] = {}
-
-MOCK_USERS: Dict[str, Dict[str, Any]] = {
-    "STU_101": {"campus_reg_id": "STU_101", "full_name": "Student A", "real_pin": "1234", "duress_pin": "9999"},
-    "STU_102": {"campus_reg_id": "STU_102", "full_name": "Student B", "real_pin": "1234", "duress_pin": "9999"},
-}
+local_users_db: Dict[str, Dict[str, Any]] = {}
 
 _supabase_client: Optional[Client] = None
 
@@ -68,45 +64,97 @@ def get_sanctuaries_map() -> Dict[str, Dict[str, Any]]:
     return {s["id"]: s for s in STANDARD_SANCTUARIES}
 
 
-def get_user_by_reg_id(campus_reg_id: str) -> Dict[str, Any]:
-    """Look up user profile and PINs by campus_reg_id."""
+def get_user_by_reg_id(campus_reg_id: str) -> Optional[Dict[str, Any]]:
+    """Look up user profile, role, and credential hashes by campus_reg_id."""
     client = get_supabase_client()
     if client is not None:
         try:
             resp = (
                 client.table("users")
-                .select("campus_reg_id, full_name, role, real_pin, duress_pin")
+                .select("campus_reg_id, full_name, role, password_hash, real_pin_hash, duress_pin_hash")
                 .eq("campus_reg_id", campus_reg_id)
                 .limit(1)
                 .execute()
             )
             if resp.data:
                 return resp.data[0]
+            return None
         except Exception as exc:
             logger.error("Supabase user lookup failed: %s", exc, exc_info=True)
+            return None
 
-    return MOCK_USERS.get(
-        campus_reg_id,
-        {"campus_reg_id": campus_reg_id, "full_name": "Campus Student", "real_pin": "1234", "duress_pin": "9999"},
-    )
+    user = local_users_db.get(campus_reg_id)
+    return dict(user) if user is not None else None
+
+
+def upsert_user(
+    campus_reg_id: str,
+    full_name: str,
+    role: str,
+    password_hash: str,
+    real_pin_hash: Optional[str] = None,
+    duress_pin_hash: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create or update a user with hashed credentials (never plaintext PINs)."""
+    client = get_supabase_client()
+    if client is None:
+        existing = local_users_db.get(campus_reg_id, {})
+        record = {
+            "campus_reg_id": campus_reg_id,
+            "full_name": full_name,
+            "role": role,
+            "password_hash": password_hash,
+            "real_pin_hash": real_pin_hash,
+            "duress_pin_hash": duress_pin_hash,
+            "fcm_token": existing.get("fcm_token"),
+        }
+        local_users_db[campus_reg_id] = record
+        return dict(record)
+
+    payload: Dict[str, Any] = {
+        "campus_reg_id": campus_reg_id,
+        "full_name": full_name,
+        "role": role,
+        "password_hash": password_hash,
+        "real_pin_hash": real_pin_hash,
+        "duress_pin_hash": duress_pin_hash,
+    }
+    try:
+        existing = (
+            client.table("users")
+            .select("campus_reg_id")
+            .eq("campus_reg_id", campus_reg_id)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            client.table("users").update(payload).eq("campus_reg_id", campus_reg_id).execute()
+        else:
+            client.table("users").insert(payload).execute()
+        return payload
+    except Exception as exc:
+        logger.error("Failed to upsert user %s: %s", campus_reg_id, exc, exc_info=True)
+        raise
 
 
 def upsert_user_fcm_token(
     campus_reg_id: str,
     fcm_token: str,
-    role: str = "guard",
-    full_name: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Save or update a device's FCM push token in Supabase users (or local mock)."""
-    resolved_name = full_name or (
-        "Campus Guard" if role == "guard" else ("Safe Haven Desk" if role == "sanctuary_hub" else "Campus Student")
-    )
+) -> Optional[Dict[str, Any]]:
+    """
+    Update an existing user's FCM push token in Supabase users (or local mock).
+    Returns None if the user does not exist; never creates passwordless users or changes role.
+    """
     client = get_supabase_client()
     if client is None:
+        user = local_users_db.get(campus_reg_id)
+        if user is None:
+            return None
+        user["fcm_token"] = fcm_token
         record = {
             "campus_reg_id": campus_reg_id,
-            "full_name": resolved_name,
-            "role": role,
+            "full_name": user.get("full_name", ""),
+            "role": user["role"],
             "fcm_token": fcm_token,
         }
         local_fcm_tokens[campus_reg_id] = record
@@ -120,23 +168,19 @@ def upsert_user_fcm_token(
             .limit(1)
             .execute()
         )
-        if existing.data:
-            client.table("users").update({"fcm_token": fcm_token, "role": role}).eq(
-                "campus_reg_id", campus_reg_id
-            ).execute()
-        else:
-            client.table("users").insert(
-                {
-                    "campus_reg_id": campus_reg_id,
-                    "full_name": resolved_name,
-                    "role": role,
-                    "fcm_token": fcm_token,
-                    "real_pin": "1234",
-                    "duress_pin": "9999",
-                }
-            ).execute()
-        logger.info("Registered FCM token for %s (%s)", campus_reg_id, role)
-        return {"campus_reg_id": campus_reg_id, "role": role, "fcm_token": fcm_token}
+        if not existing.data:
+            return None
+
+        user_row = existing.data[0]
+        client.table("users").update({"fcm_token": fcm_token}).eq(
+            "campus_reg_id", campus_reg_id
+        ).execute()
+        logger.info("Registered FCM token for %s (%s)", campus_reg_id, user_row["role"])
+        return {
+            "campus_reg_id": campus_reg_id,
+            "role": user_row["role"],
+            "fcm_token": fcm_token,
+        }
     except Exception as exc:
         logger.error("Failed to save FCM token for %s: %s", campus_reg_id, exc, exc_info=True)
         raise

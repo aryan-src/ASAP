@@ -1,6 +1,6 @@
 # Project ASAP — Campus SOS Network
 
-**Project ASAP** is an Android-first campus personal safety MVP engineered around sub-second **Asymmetric Routing** to verified 24/7 Safe Havens, tamper-evident `.m4a` SHA-256 audio forensics, silent **Duress PIN (`9999`)** protection, high-priority Firebase Cloud Messaging (**FCM**) lock-screen responder wakeups, and dead-zone **SQLite Store-and-Forward + SMS fallback**.
+**Project ASAP** is an Android-first campus personal safety MVP engineered around sub-second **Asymmetric Routing** to verified 24/7 Safe Havens, tamper-evident `.m4a` SHA-256 audio forensics, silent **Duress PIN** protection, high-priority Firebase Cloud Messaging (**FCM**) lock-screen responder wakeups, and dead-zone **SQLite Store-and-Forward + SMS fallback**.
 
 ---
 
@@ -21,16 +21,19 @@
 
 ```text
 safe/
-├── API_CONTRACT.md           # Authoritative REST schemas & test credentials
+├── API_CONTRACT.md           # Authoritative REST schemas & auth contract
 ├── render.yaml               # Render.com Blueprint config for FastAPI + /dashboard
 ├── Procfile                  # Process command for PaaS web hosting
 ├── backend/
 │   ├── main.py               # FastAPI routes & Guard Dashboard mount (/dashboard)
+│   ├── auth.py               # Argon2id hashing, HS256 JWT auth, login rate limiter
 │   ├── db.py                 # Supabase client + isolated in-memory test fallback
 │   ├── redis_geo.py          # Upstash Redis GEO + Haversine fallback
 │   ├── fcm_service.py        # Firebase Admin SDK push wake (JSON/Base64 or file)
 │   ├── env_loader.py         # Loads backend/.env locally or host env vars in cloud
-│   ├── schema.sql            # Supabase Postgres tables, storage policy & seed data
+│   ├── schema.sql            # Supabase Postgres tables & sanctuary seed data
+│   ├── migrations/           # Idempotent SQL migrations for live Supabase DB
+│   ├── scripts/              # Operator provisioning scripts (seed_users.py)
 │   ├── requirements.txt      # Python dependencies
 │   └── tests/                # Isolated pytest suite
 ├── apps/
@@ -59,6 +62,7 @@ All cloud integrations gracefully fall back to in-memory local mode if unset, or
 | :--- | :---: | :--- |
 | `SUPABASE_URL` | Yes | Your Supabase project URL (`https://<project>.supabase.co`). |
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | Supabase `service_role` key used server-side for DB inserts & `sos-audio` bucket uploads. Never ship this in the Android app. |
+| `JWT_SECRET` | Yes | HS256 JWT signing key (**at least 32 characters**). App refuses to start without it outside mock test mode. |
 | `UPSTASH_REDIS_URL` | Recommended | `rediss://default:<password>@<endpoint>.upstash.io:6379`. Falls back to pure-Python Haversine if unset. |
 | `FIREBASE_CREDENTIALS_JSON` | Recommended (Cloud) | Full Firebase Service Account JSON string **or base64-encoded JSON string** (ideal for Render/cloud env vars). |
 | `FIREBASE_CREDENTIALS_PATH` | Optional (Local) | Local path to `firebase-service-account.json` (git-ignored) if not using `FIREBASE_CREDENTIALS_JSON`. |
@@ -107,17 +111,17 @@ flutter build apk --debug
 
 1. Push this repository to GitHub (confirm `backend/.env`, `backend/firebase-service-account.json`, and `apps/student/android/app/google-services.json` do **not** appear in `git status`).
 2. In the [Render Dashboard](https://dashboard.render.com), click **New + -> Blueprint** and select your repo (`render.yaml` sets `pip install -r backend/requirements.txt` and `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`).
-3. Populate `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `UPSTASH_REDIS_URL`, and `FIREBASE_CREDENTIALS_JSON`.
+3. Populate `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET` (≥ 32 chars), `UPSTASH_REDIS_URL`, and `FIREBASE_CREDENTIALS_JSON`.
 4. Open `https://<your-app>.onrender.com/health` and `https://<your-app>.onrender.com/dashboard`.
 
 ---
 
-## 2-Minute Live Demo Script
+## Provisioning Users & Live Demo Flow
 
-**Demo Credentials (`API_CONTRACT.md`):** Student ID `STU_101` | Safe Cancel PIN `1234` | Silent Duress PIN `9999` | Guard Device ID `GRD_01`
+Users (`ADM_01`, `GRD_01`–`GRD_03`, `STU_101`, `STU_102`) are provisioned via `python -m backend.scripts.seed_users` after running `backend/migrations/001_auth.sql` in Supabase. Credentials and student PINs come from `SEED_*` environment variables (or are randomly generated once when omitted) and are stored as Argon2id hashes.
 
-1. **Setup (10s):** Open `https://<your-app>.onrender.com/dashboard` (or `http://localhost:8000/dashboard`) showing 6 green Safe Haven markers. On your Android device (or `emulator-5554`), enter the backend URL, tap **Test Connection** (`ASAP backend alive`), switch briefly to **Guard / Haven Mode** -> tap **Sync FCM** (registers `GRD_01`), then switch back to **Student Mode**. *(Optional: test locked screen wake from a second device or second curl SOS).*
-2. **Trigger & Asymmetric Routing (20s):** Tap **TRIGGER SOS**, show the 5-second haptic countdown + **Slide to Cancel**, let it reach `0`, and point out the instant Safe Haven route (**24/7 Library Desk — ~116 m**) and **Full-Screen Visual OTP** (e.g., `AMBER FALCON`).
-3. **Visual OTP & Guard Dashboard Live Sync (20s):** Tap the Visual OTP card to launch the bright strobe full-screen beacon for guard verification at 10 meters. On the Guard Dashboard, show the pulsing red pin and matching Visual OTP updating automatically within 3 seconds.
-4. **Silent Duress PIN (`9999`) + Audio Forensics (30s):** Return from full-screen OTP, tap **Deactivate / PIN**, enter **`9999`**. Show the phone faking *"Alert Cancelled — System Normal"* while the Guard Dashboard flashes **`CODE RED — DURESS`**, rolling 30s `.m4a` clips keep uploading, and clicking play on the dashboard plays your voice with `SHA-256 Verified ✓`. Hold the neutral status badge for **2 seconds** to exit covert stealth cleanly (or enter **`1234`** on a normal SOS to resolve it off the map).
-5. **Offline Dead-Zone Resilience (30s):** Enable **Airplane Mode**, trigger SOS, speak briefly so audio clips queue in SQLite, point out local Haversine Safe Haven routing + amber **`Offline Queue`** banner + **Send Offline SOS via SMS** (`ASAP_SOS|STU_101|...|MoveTo:SANC_01`), then turn Airplane Mode **OFF** and watch everything auto-flush to the Guard Dashboard and resolve with **`1234`**.
+1. **Setup (10s):** Open `https://<your-app>.onrender.com/dashboard` (or `http://localhost:8000/dashboard`) showing 6 green Safe Haven markers. Sign in via `POST /api/v1/auth/login` with your provisioned student/guard accounts. *(Mobile app JWT login wiring comes in Steps 6–7.)*
+2. **Trigger & Asymmetric Routing (20s):** Trigger SOS, show the 5-second haptic countdown + **Slide to Cancel**, let it reach `0`, and point out the instant Safe Haven route (**24/7 Library Desk — ~116 m**) and **Full-Screen Visual OTP** (e.g., `AMBER FALCON`).
+3. **Visual OTP & Guard Dashboard Live Sync (20s):** Expand the Visual OTP card full-screen for guard verification at 10 meters; match with the pulsing red pin and badge on the Guard Dashboard.
+4. **Silent Duress PIN + Audio Forensics (30s):** Enter the student's provisioned **Duress PIN** on Deactivate / PIN. Show the phone faking *"Alert Cancelled — System Normal"* while the Guard Dashboard flashes **`CODE RED — DURESS`** and rolling 30s `.m4a` clips continue uploading with `SHA-256 Verified ✓`. Enter the student's **Real PIN** on a normal SOS to resolve it cleanly.
+5. **Offline Dead-Zone Resilience (30s):** Enable **Airplane Mode**, trigger SOS, let audio clips queue in SQLite, point out local Haversine Safe Haven routing + amber **`Offline Queue`** banner + **Send Offline SOS via SMS**, then turn Airplane Mode **OFF** and let queued items flush.
