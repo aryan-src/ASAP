@@ -342,13 +342,99 @@ def test_checked_in_campus_templates_require_allow_placeholders_flag(monkeypatch
     monkeypatch.setattr(db, "get_supabase_client", lambda: object())
     monkeypatch.setattr(redis_geo, "get_redis_client", lambda: None)
 
-    for template_name in ("demo.json", "lpu.json"):
+    for template_name in ("demo.json", "lpu.json", "pw_lko_demo.example.json"):
         path = seed_campus.DEFAULT_CAMPUS_DATA_DIR / template_name
         assert path.exists()
         with pytest.raises(seed_campus.PlaceholderDataError) as exc_info:
             seed_campus.seed_campuses(files=[path], allow_placeholders=False)
         msg = str(exc_info.value)
-        assert "0.0" in msg and "TODO" in msg
+        assert "0.0" in msg or "TODO" in msg
+
+
+def test_seed_campus_without_file_skips_examples_and_placeholders_cleanly(
+    tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "0")
+    monkeypatch.setattr(seed_campus, "load_backend_env", lambda: None)
+    monkeypatch.setattr(db, "get_supabase_client", lambda: object())
+    monkeypatch.setattr(redis_geo, "get_redis_client", lambda: None)
+    monkeypatch.setattr(db, "upsert_campus", lambda c: c)
+    monkeypatch.setattr(db, "sync_campus_sanctuaries", lambda _cid, s: {"upserted": len(s), "deactivated": 0})
+
+    # Write an example file, a placeholder file, and a filled campus file
+    (tmp_path / "alpha.example.json").write_text(
+        json.dumps(
+            {
+                "campus_id": "alpha_ex",
+                "name": "Example Campus",
+                "center_lat": 14.5,
+                "center_lon": 24.5,
+                "radius_m": 500.0,
+                "min_radius_m": 0.0,
+                "sanctuaries": [
+                    {
+                        "id": "EX_01",
+                        "name": "Gate",
+                        "type": "security_post",
+                        "latitude": 14.501,
+                        "longitude": 24.501,
+                        "contact_phone": "+000000000401",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "unfilled.json").write_text(
+        json.dumps(
+            {
+                "campus_id": "unfilled",
+                "name": "TODO: Fill Name",
+                "center_lat": 0.0,
+                "center_lon": 0.0,
+                "radius_m": 500.0,
+                "min_radius_m": 0.0,
+                "sanctuaries": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "ready.json").write_text(
+        json.dumps(
+            {
+                "campus_id": "ready_u",
+                "name": "Ready Campus",
+                "center_lat": 15.5,
+                "center_lon": 25.5,
+                "radius_m": 500.0,
+                "min_radius_m": 0.0,
+                "sanctuaries": [
+                    {
+                        "id": "RDY_01",
+                        "name": "Ready Haven",
+                        "type": "study_hub",
+                        "latitude": 15.501,
+                        "longitude": 25.501,
+                        "contact_phone": "+000000000402",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    outcomes = seed_campus.seed_campuses(files=None, data_dir=tmp_path)
+    out = capsys.readouterr().out
+    assert [entry["campus_id"] for entry in outcomes] == ["ready_u"]
+    assert "Skipping example template: alpha.example.json" in out
+    assert "Skipping unfilled.json: contains 0.0/TODO placeholders" in out
+
+    # If NO ready files exist, running without --file returns [] cleanly instead of raising
+    (tmp_path / "ready.json").unlink()
+    empty_outcomes = seed_campus.seed_campuses(files=None, data_dir=tmp_path)
+    out_empty = capsys.readouterr().out
+    assert empty_outcomes == []
+    assert "No ready campus files to seed" in out_empty
 
 
 def test_seed_campus_seeds_idempotently_clears_redis_and_deactivates_stale(

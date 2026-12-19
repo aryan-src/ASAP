@@ -194,20 +194,35 @@ def seed_campuses(
             "Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY first."
         )
 
+    explicit_files = bool(files)
     target_files = list(files) if files else sorted(data_dir.glob("*.json"))
     if not target_files:
-        raise RuntimeError(f"No campus JSON files found in {data_dir}")
+        if explicit_files:
+            raise RuntimeError(f"No campus JSON files found in {data_dir}")
+        print(f"[ASAP Seed] No campus JSON files found in {data_dir}; nothing to seed.")
+        return []
 
     parsed_entries: List[Tuple[Path, Dict[str, Any], List[Dict[str, Any]]]] = []
     all_placeholder_issues: List[str] = []
 
     for path in target_files:
+        if not explicit_files and path.name.endswith(".example.json"):
+            print(f"[ASAP Seed] Skipping example template: {path.name}")
+            continue
+
         campus_record, sanctuaries = parse_and_validate_campus_file(path)
         issues = find_campus_placeholders(
             {**campus_record, "campus_id": campus_record["id"]},
             sanctuaries,
         )
         if issues:
+            if not explicit_files and not allow_placeholders:
+                print(
+                    f"[ASAP Seed] Skipping {path.name}: contains 0.0/TODO placeholders "
+                    f"({len(issues)} field(s), e.g. {issues[0]}). "
+                    "Fill real values or pass --file / --allow-placeholders."
+                )
+                continue
             all_placeholder_issues.extend(f"[{path.name}] {item}" for item in issues)
         parsed_entries.append((path, campus_record, sanctuaries))
 
@@ -223,6 +238,10 @@ def seed_campuses(
         print("[ASAP Seed] WARNING: --allow-placeholders passed; seeding placeholder values:", file=sys.stderr)
         for issue in all_placeholder_issues:
             print(f"  - {issue}", file=sys.stderr)
+
+    if not parsed_entries:
+        print("[ASAP Seed] No ready campus files to seed (all discovered files were skipped).")
+        return []
 
     results: List[Dict[str, Any]] = []
     redis_client = redis_geo.get_redis_client()
@@ -285,6 +304,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:
         print(f"[ASAP Seed] Error: {exc}", file=sys.stderr)
         return 1
+
+    if not outcomes:
+        print("[ASAP Seed] No campus files seeded.")
+        return 0
 
     for entry in outcomes:
         print(

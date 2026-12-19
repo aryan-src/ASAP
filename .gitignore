@@ -14,6 +14,7 @@ firebase-service-account.json
 *service_account*.json
 *serviceAccount*.json
 **/google-services.json
+backend/data/campuses/pw_lko_demo.json
 
 # Python
 __pycache__/

@@ -1,0 +1,65 @@
+{
+  "campus_id": "pw_lko_demo",
+  "name": "ASAP Demo Zone, PW IOI Lucknow (simulated)",
+  "center_lat": 26.784113754495525,
+  "center_lon": 80.99202915099391,
+  "radius_m": 1000.0,
+  "min_radius_m": 0.0,
+  "is_active": true,
+  "sanctuaries": [
+    {
+      "id": "PWLKO_SANC_01",
+      "name": "Lulu Mall",
+      "type": "commercial",
+      "latitude": 26.784315483207884,
+      "longitude": 80.99157229172181,
+      "contact_phone": "TODO: +91XXXXXXXXXX",
+      "is_active": true
+    },
+    {
+      "id": "PWLKO_SANC_02",
+      "name": "Skyline Plaza",
+      "type": "commercial",
+      "latitude": 26.782937551098883,
+      "longitude": 80.9917779433249,
+      "contact_phone": "TODO: +91XXXXXXXXXX",
+      "is_active": true
+    },
+    {
+      "id": "PWLKO_SANC_03",
+      "name": "Demo Security Post 1",
+      "type": "security_post",
+      "latitude": 26.783062605051533,
+      "longitude": 80.99245241213015,
+      "contact_phone": "TODO: +91XXXXXXXXXX",
+      "is_active": true
+    },
+    {
+      "id": "PWLKO_SANC_04",
+      "name": "Demo Security Post 2",
+      "type": "security_post",
+      "latitude": 26.78353092192179,
+      "longitude": 80.99040817019561,
+      "contact_phone": "TODO: +91XXXXXXXXXX",
+      "is_active": true
+    },
+    {
+      "id": "PWLKO_SANC_05",
+      "name": "Demo Security Post 3",
+      "type": "security_post",
+      "latitude": 26.7847409132958,
+      "longitude": 80.99214632396976,
+      "contact_phone": "TODO: +91XXXXXXXXXX",
+      "is_active": true
+    },
+    {
+      "id": "PWLKO_SANC_06",
+      "name": "KVG Millennium",
+      "type": "commercial",
+      "latitude": 26.782477457656668,
+      "longitude": 80.99003113199184,
+      "contact_phone": "TODO: +91XXXXXXXXXX",
+      "is_active": true
+    }
+  ]
+}
