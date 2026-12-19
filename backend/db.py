@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 from supabase import Client, create_client
 
 from backend.env_loader import load_backend_env
-from backend.geo_math import STANDARD_SANCTUARIES, haversine_meters
+from backend.geo_math import haversine_meters
 
 # Load secrets from backend/.env (regardless of current working directory)
 load_backend_env()
@@ -15,9 +15,85 @@ logger = logging.getLogger(__name__)
 STORAGE_BUCKET = "sos-audio"
 SIGNED_AUDIO_URL_TTL_SECONDS = 600  # 10 minutes
 
-# Isolated in-memory fallback store (used in pytest and when cloud keys are absent)
+# Obviously synthetic fixture campus used ONLY when ASAP_USE_LOCAL_MOCK=1
+MOCK_CAMPUS_ID = "mock_campus"
+MOCK_DEFAULT_CAMPUS: Dict[str, Any] = {
+    "id": MOCK_CAMPUS_ID,
+    "name": "Test Campus (mock)",
+    "center_lat": 10.0,
+    "center_lon": 10.0,
+    "radius_m": 500.0,
+    "min_radius_m": 0.0,
+    "is_active": True,
+}
+MOCK_DEFAULT_SANCTUARIES: List[Dict[str, Any]] = [
+    {
+        "id": "MOCK_SANC_01",
+        "campus_id": MOCK_CAMPUS_ID,
+        "name": "Mock Library Haven",
+        "type": "study_hub",
+        "latitude": 10.0009,
+        "longitude": 10.0006,
+        "contact_phone": "+000000000001",
+        "is_active": True,
+    },
+    {
+        "id": "MOCK_SANC_02",
+        "campus_id": MOCK_CAMPUS_ID,
+        "name": "Mock Health Center",
+        "type": "medical",
+        "latitude": 9.9987,
+        "longitude": 9.9986,
+        "contact_phone": "+000000000002",
+        "is_active": True,
+    },
+    {
+        "id": "MOCK_SANC_03",
+        "campus_id": MOCK_CAMPUS_ID,
+        "name": "Mock Night Canteen",
+        "type": "commercial",
+        "latitude": 10.0022,
+        "longitude": 10.0019,
+        "contact_phone": "+000000000003",
+        "is_active": True,
+    },
+    {
+        "id": "MOCK_SANC_04",
+        "campus_id": MOCK_CAMPUS_ID,
+        "name": "Mock North Booth",
+        "type": "security_post",
+        "latitude": 10.0032,
+        "longitude": 9.9981,
+        "contact_phone": "+000000000004",
+        "is_active": True,
+    },
+    {
+        "id": "MOCK_SANC_05",
+        "campus_id": MOCK_CAMPUS_ID,
+        "name": "Mock South Gate",
+        "type": "security_post",
+        "latitude": 9.9969,
+        "longitude": 10.0029,
+        "contact_phone": "+000000000005",
+        "is_active": True,
+    },
+    {
+        "id": "MOCK_SANC_06",
+        "campus_id": MOCK_CAMPUS_ID,
+        "name": "Mock Far Perimeter Gate",
+        "type": "security_post",
+        "latitude": 10.0062,
+        "longitude": 10.0051,
+        "contact_phone": "+000000000006",
+        "is_active": True,
+    },
+]
+
+# Isolated in-memory fallback stores (used ONLY when ASAP_USE_LOCAL_MOCK=1)
+local_campuses_db: Dict[str, Dict[str, Any]] = {}
+local_sanctuaries_db: Dict[str, Dict[str, Any]] = {}
 local_incidents_db: Dict[str, Dict[str, Any]] = {}
-local_fcm_tokens: Dict[str, Dict[str, str]] = {}
+local_fcm_tokens: Dict[str, Dict[str, Any]] = {}
 local_users_db: Dict[str, Dict[str, Any]] = {}
 
 _supabase_client: Optional[Client] = None
@@ -25,6 +101,24 @@ _supabase_client: Optional[Client] = None
 
 def _is_test_mock_mode() -> bool:
     return os.getenv("ASAP_USE_LOCAL_MOCK", "").strip().lower() in ("1", "true", "yes")
+
+
+def clear_local_mock_stores() -> None:
+    """Clear all in-memory stores for isolated tests."""
+    local_campuses_db.clear()
+    local_sanctuaries_db.clear()
+    local_incidents_db.clear()
+    local_fcm_tokens.clear()
+    local_users_db.clear()
+
+
+def seed_mock_defaults() -> None:
+    """Populate synthetic Test Campus (mock) data ONLY when ASAP_USE_LOCAL_MOCK is enabled."""
+    if not _is_test_mock_mode():
+        return
+    local_campuses_db[MOCK_CAMPUS_ID] = dict(MOCK_DEFAULT_CAMPUS)
+    for item in MOCK_DEFAULT_SANCTUARIES:
+        local_sanctuaries_db[item["id"]] = dict(item)
 
 
 def get_supabase_client() -> Optional[Client]:
@@ -48,31 +142,211 @@ def get_supabase_client() -> Optional[Client]:
     return _supabase_client
 
 
-def get_sanctuaries_map() -> Dict[str, Dict[str, Any]]:
-    """Fetch active sanctuaries from Supabase, falling back to STANDARD_SANCTUARIES."""
+def list_campuses(active_only: bool = True) -> List[Dict[str, Any]]:
+    """List campuses from Supabase (or local_campuses_db in mock mode). Never returns built-in prod coords."""
     client = get_supabase_client()
     if client is None:
-        return {s["id"]: s for s in STANDARD_SANCTUARIES}
+        if not _is_test_mock_mode():
+            return []
+        items = [
+            dict(c)
+            for c in local_campuses_db.values()
+            if not active_only or c.get("is_active", True)
+        ]
+        items.sort(key=lambda c: c["id"])
+        return items
 
     try:
-        resp = client.table("sanctuaries").select("*").eq("is_active", True).execute()
+        query = client.table("campuses").select("*")
+        if active_only:
+            query = query.eq("is_active", True)
+        resp = query.order("id", desc=False).execute()
+        return list(resp.data or [])
+    except Exception as exc:
+        logger.error("Failed to list campuses from Supabase: %s", exc, exc_info=True)
+        return []
+
+
+def get_campus(campus_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch a single campus config by id."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return None
+        row = local_campuses_db.get(campus_id)
+        return dict(row) if row is not None else None
+
+    try:
+        resp = client.table("campuses").select("*").eq("id", campus_id).limit(1).execute()
+        return resp.data[0] if resp.data else None
+    except Exception as exc:
+        logger.error("Failed to load campus %s from Supabase: %s", campus_id, exc, exc_info=True)
+        return None
+
+
+def upsert_campus(campus_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Create or update a campus row."""
+    campus_id = campus_data["id"]
+    payload = {
+        "id": campus_id,
+        "name": campus_data["name"],
+        "center_lat": float(campus_data["center_lat"]),
+        "center_lon": float(campus_data["center_lon"]),
+        "radius_m": float(campus_data.get("radius_m", 500.0)),
+        "min_radius_m": float(campus_data.get("min_radius_m", 0.0)),
+        "is_active": bool(campus_data.get("is_active", True)),
+    }
+
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        local_campuses_db[campus_id] = dict(payload)
+        return dict(payload)
+
+    existing = client.table("campuses").select("id").eq("id", campus_id).limit(1).execute()
+    if existing.data:
+        client.table("campuses").update(payload).eq("id", campus_id).execute()
+    else:
+        client.table("campuses").insert(payload).execute()
+    return payload
+
+
+def get_sanctuaries_map(
+    campus_id: Optional[str] = None,
+    active_only: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Fetch sanctuaries from Supabase (or local mock store when ASAP_USE_LOCAL_MOCK=1).
+    In real mode, returns {} on empty DB or errors (never falls back to hardcoded coords).
+    """
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return {}
+        return {
+            sid: dict(s)
+            for sid, s in local_sanctuaries_db.items()
+            if (not active_only or s.get("is_active", True))
+            and (campus_id is None or s.get("campus_id") == campus_id)
+        }
+
+    try:
+        query = client.table("sanctuaries").select("*")
+        if active_only:
+            query = query.eq("is_active", True)
+        if campus_id is not None:
+            query = query.eq("campus_id", campus_id)
+        resp = query.execute()
         rows = resp.data or []
-        if rows:
-            return {row["id"]: row for row in rows}
+        return {row["id"]: row for row in rows}
     except Exception as exc:
         logger.error("Failed to load sanctuaries from Supabase: %s", exc, exc_info=True)
+        return {}
 
-    return {s["id"]: s for s in STANDARD_SANCTUARIES}
+
+def sync_campus_sanctuaries(
+    campus_id: str,
+    sanctuaries: List[Dict[str, Any]],
+) -> Dict[str, int]:
+    """
+    Idempotently upsert sanctuaries for a campus and deactivate removed entries
+    that belong to the same campus without breaking incident FKs.
+    """
+    incoming_ids = {str(item["id"]) for item in sanctuaries}
+    client = get_supabase_client()
+
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        for sid in incoming_ids:
+            existing = local_sanctuaries_db.get(sid)
+            if existing and existing.get("campus_id") not in (None, campus_id):
+                raise ValueError(
+                    f"Sanctuary id '{sid}' already belongs to campus '{existing.get('campus_id')}'."
+                )
+
+        deactivated = 0
+        for sid, row in list(local_sanctuaries_db.items()):
+            if row.get("campus_id") == campus_id and sid not in incoming_ids and row.get("is_active", True):
+                row["is_active"] = False
+                deactivated += 1
+
+        for item in sanctuaries:
+            sid = str(item["id"])
+            existing = local_sanctuaries_db.get(sid, {})
+            local_sanctuaries_db[sid] = {
+                "id": sid,
+                "campus_id": campus_id,
+                "name": item["name"],
+                "type": item.get("type", "security_post"),
+                "latitude": float(item["latitude"]),
+                "longitude": float(item["longitude"]),
+                "contact_phone": item.get("contact_phone"),
+                "fcm_token": existing.get("fcm_token"),
+                "is_active": bool(item.get("is_active", True)),
+            }
+
+        return {"upserted": len(sanctuaries), "deactivated": deactivated}
+
+    # Check ID ownership collisions across campuses
+    if incoming_ids:
+        collision_resp = (
+            client.table("sanctuaries")
+            .select("id, campus_id")
+            .in_("id", list(incoming_ids))
+            .execute()
+        )
+        for row in collision_resp.data or []:
+            if row.get("campus_id") not in (None, campus_id):
+                raise ValueError(
+                    f"Sanctuary id '{row['id']}' already belongs to campus '{row.get('campus_id')}'."
+                )
+
+    existing_campus_resp = (
+        client.table("sanctuaries")
+        .select("id, is_active")
+        .eq("campus_id", campus_id)
+        .execute()
+    )
+    stale_ids = [
+        row["id"]
+        for row in (existing_campus_resp.data or [])
+        if row["id"] not in incoming_ids and row.get("is_active", True)
+    ]
+    if stale_ids:
+        client.table("sanctuaries").update({"is_active": False}).in_("id", stale_ids).execute()
+
+    if sanctuaries:
+        rows = [
+            {
+                "id": str(item["id"]),
+                "campus_id": campus_id,
+                "name": item["name"],
+                "type": item.get("type", "security_post"),
+                "latitude": float(item["latitude"]),
+                "longitude": float(item["longitude"]),
+                "contact_phone": item.get("contact_phone"),
+                "is_active": bool(item.get("is_active", True)),
+            }
+            for item in sanctuaries
+        ]
+        client.table("sanctuaries").upsert(rows, on_conflict="id").execute()
+
+    return {"upserted": len(sanctuaries), "deactivated": len(stale_ids)}
 
 
 def get_user_by_reg_id(campus_reg_id: str) -> Optional[Dict[str, Any]]:
-    """Look up user profile, role, and credential hashes by campus_reg_id."""
+    """Look up user profile, role, campus_id, and credential hashes by campus_reg_id."""
     client = get_supabase_client()
     if client is not None:
         try:
             resp = (
                 client.table("users")
-                .select("campus_reg_id, full_name, role, password_hash, real_pin_hash, duress_pin_hash")
+                .select(
+                    "campus_reg_id, full_name, role, campus_id, "
+                    "password_hash, real_pin_hash, duress_pin_hash"
+                )
                 .eq("campus_reg_id", campus_reg_id)
                 .limit(1)
                 .execute()
@@ -84,6 +358,8 @@ def get_user_by_reg_id(campus_reg_id: str) -> Optional[Dict[str, Any]]:
             logger.error("Supabase user lookup failed: %s", exc, exc_info=True)
             return None
 
+    if not _is_test_mock_mode():
+        return None
     user = local_users_db.get(campus_reg_id)
     return dict(user) if user is not None else None
 
@@ -93,17 +369,21 @@ def upsert_user(
     full_name: str,
     role: str,
     password_hash: str,
+    campus_id: Optional[str] = None,
     real_pin_hash: Optional[str] = None,
     duress_pin_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create or update a user with hashed credentials (never plaintext PINs)."""
     client = get_supabase_client()
     if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
         existing = local_users_db.get(campus_reg_id, {})
         record = {
             "campus_reg_id": campus_reg_id,
             "full_name": full_name,
             "role": role,
+            "campus_id": campus_id,
             "password_hash": password_hash,
             "real_pin_hash": real_pin_hash,
             "duress_pin_hash": duress_pin_hash,
@@ -116,6 +396,7 @@ def upsert_user(
         "campus_reg_id": campus_reg_id,
         "full_name": full_name,
         "role": role,
+        "campus_id": campus_id,
         "password_hash": password_hash,
         "real_pin_hash": real_pin_hash,
         "duress_pin_hash": duress_pin_hash,
@@ -148,6 +429,8 @@ def upsert_user_fcm_token(
     """
     client = get_supabase_client()
     if client is None:
+        if not _is_test_mock_mode():
+            return None
         user = local_users_db.get(campus_reg_id)
         if user is None:
             return None
@@ -156,6 +439,7 @@ def upsert_user_fcm_token(
             "campus_reg_id": campus_reg_id,
             "full_name": user.get("full_name", ""),
             "role": user["role"],
+            "campus_id": user.get("campus_id"),
             "fcm_token": fcm_token,
         }
         local_fcm_tokens[campus_reg_id] = record
@@ -164,7 +448,7 @@ def upsert_user_fcm_token(
     try:
         existing = (
             client.table("users")
-            .select("campus_reg_id, full_name, role")
+            .select("campus_reg_id, full_name, role, campus_id")
             .eq("campus_reg_id", campus_reg_id)
             .limit(1)
             .execute()
@@ -180,6 +464,7 @@ def upsert_user_fcm_token(
         return {
             "campus_reg_id": campus_reg_id,
             "role": user_row["role"],
+            "campus_id": user_row.get("campus_id"),
             "fcm_token": fcm_token,
         }
     except Exception as exc:
@@ -187,36 +472,55 @@ def upsert_user_fcm_token(
         raise
 
 
-def get_responder_fcm_tokens() -> List[str]:
-    """Fetch all active guard & safe-haven FCM tokens for emergency wake alerts."""
+def get_responder_fcm_tokens(campus_id: Optional[str] = None) -> List[str]:
+    """
+    Fetch active guard & safe-haven FCM tokens for emergency wake alerts,
+    strictly scoped to campus_id when provided.
+    """
     client = get_supabase_client()
     if client is None:
-        return [
+        if not _is_test_mock_mode():
+            return []
+        tokens = [
             entry["fcm_token"]
             for entry in local_fcm_tokens.values()
-            if entry.get("role") in ("guard", "sanctuary_hub") and entry.get("fcm_token")
+            if entry.get("role") in ("guard", "sanctuary_hub")
+            and entry.get("fcm_token")
+            and (campus_id is None or entry.get("campus_id") == campus_id)
         ]
+        for sanc in local_sanctuaries_db.values():
+            if (
+                sanc.get("is_active", True)
+                and sanc.get("fcm_token")
+                and (campus_id is None or sanc.get("campus_id") == campus_id)
+            ):
+                tokens.append(sanc["fcm_token"])
+        return list(dict.fromkeys(tokens))
 
-    tokens: List[str] = []
+    tokens = []
     try:
-        users_resp = (
+        users_query = (
             client.table("users")
             .select("fcm_token")
             .in_("role", ["guard", "sanctuary_hub"])
             .not_.is_("fcm_token", "null")
-            .execute()
         )
+        if campus_id is not None:
+            users_query = users_query.eq("campus_id", campus_id)
+        users_resp = users_query.execute()
         for row in users_resp.data or []:
             if row.get("fcm_token"):
                 tokens.append(row["fcm_token"])
 
-        sanc_resp = (
+        sanc_query = (
             client.table("sanctuaries")
             .select("fcm_token")
             .eq("is_active", True)
             .not_.is_("fcm_token", "null")
-            .execute()
         )
+        if campus_id is not None:
+            sanc_query = sanc_query.eq("campus_id", campus_id)
+        sanc_resp = sanc_query.execute()
         for row in sanc_resp.data or []:
             if row.get("fcm_token"):
                 tokens.append(row["fcm_token"])
@@ -230,6 +534,8 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
     """Persist a newly triggered SOS incident to Supabase PostgreSQL or local memory."""
     client = get_supabase_client()
     if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
         logger.warning(
             "Supabase client inactive; saving incident %s to local memory only.",
             incident_record["incident_id"],
@@ -241,6 +547,7 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
     row = {
         "id": incident_record["incident_id"],
         "user_id": incident_record["user_id"],
+        "campus_id": incident_record.get("campus_id"),
         "latitude": incident_record["latitude"],
         "longitude": incident_record["longitude"],
         "battery_level": incident_record.get("battery_level"),
@@ -263,6 +570,8 @@ def get_incident(incident_id: str) -> Optional[Dict[str, Any]]:
     """Check if an incident exists and return its minimal record."""
     client = get_supabase_client()
     if client is None:
+        if not _is_test_mock_mode():
+            return None
         return local_incidents_db.get(incident_id)
 
     resp = client.table("incidents").select("*").eq("id", incident_id).limit(1).execute()
@@ -277,6 +586,8 @@ def update_incident_status(
     """Update an incident's status (and optional is_duress flag) in PostgreSQL or memory."""
     client = get_supabase_client()
     if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
         if incident_id in local_incidents_db:
             local_incidents_db[incident_id]["status"] = new_status
             if is_duress is not None:
@@ -336,6 +647,8 @@ def save_audio_evidence(
     client = get_supabase_client()
 
     if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
         local_incidents_db[incident_id]["audio_evidence"].append(
             {
                 "chunk_index": chunk_index,
@@ -379,6 +692,8 @@ def list_incident_audio_signed_urls(
     """
     client = get_supabase_client()
     if client is None:
+        if not _is_test_mock_mode():
+            return []
         inc = local_incidents_db.get(incident_id)
         if inc is None:
             return []
@@ -444,37 +759,48 @@ def list_incident_audio_signed_urls(
 
 
 def list_active_incidents(
+    campus_id: Optional[str] = None,
     sanctuary_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Return all ACTIVE and DURESS_ACTIVE incidents with matched sanctuary details
-    and nested audio_evidence metadata (object paths only, no URLs).
+    Return ACTIVE and DURESS_ACTIVE incidents (filtered by campus_id when given)
+    with matched sanctuary details and nested audio_evidence metadata.
     """
     client = get_supabase_client()
     if client is None:
+        if not _is_test_mock_mode():
+            return []
         items: List[Dict[str, Any]] = []
         for inc in local_incidents_db.values():
-            if inc["status"] in ("ACTIVE", "DURESS_ACTIVE"):
-                copy_inc = dict(inc)
-                copy_inc["audio_evidence"] = [
-                    _normalize_audio_item(clip)
-                    for clip in inc.get("audio_evidence", [])
-                ]
-                items.append(copy_inc)
+            if inc["status"] not in ("ACTIVE", "DURESS_ACTIVE"):
+                continue
+            if campus_id is not None and inc.get("campus_id") != campus_id:
+                continue
+            copy_inc = dict(inc)
+            copy_inc["audio_evidence"] = [
+                _normalize_audio_item(clip)
+                for clip in inc.get("audio_evidence", [])
+            ]
+            items.append(copy_inc)
         return items
 
-    inc_resp = (
+    inc_query = (
         client.table("incidents")
         .select("*")
         .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
-        .order("created_at", desc=True)
-        .execute()
     )
+    if campus_id is not None:
+        inc_query = inc_query.eq("campus_id", campus_id)
+    inc_resp = inc_query.order("created_at", desc=True).execute()
     rows = inc_resp.data or []
     if not rows:
         return []
 
-    sanc_map = sanctuary_lookup if sanctuary_lookup is not None else get_sanctuaries_map()
+    sanc_map = (
+        sanctuary_lookup
+        if sanctuary_lookup is not None
+        else get_sanctuaries_map(campus_id=campus_id, active_only=False)
+    )
     inc_ids = [row["id"] for row in rows]
 
     # Fetch audio evidence metadata for active incidents
@@ -521,6 +847,7 @@ def list_active_incidents(
                 "incident_id": row["id"],
                 "user_id": row["user_id"],
                 "user_name": user_names.get(row["user_id"], "Campus Student"),
+                "campus_id": row.get("campus_id"),
                 "latitude": row["latitude"],
                 "longitude": row["longitude"],
                 "battery_level": row.get("battery_level"),

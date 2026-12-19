@@ -11,6 +11,7 @@ class LoginResponse(BaseModel):
     access_token: str
     role: str
     user_id: str
+    campus_id: Optional[str] = None
 
 
 class NearestHavenResponse(BaseModel):
@@ -78,6 +79,7 @@ class IncidentActiveResponse(BaseModel):
     incident_id: str
     user_id: str
     user_name: Optional[str] = None
+    campus_id: Optional[str] = None
     latitude: float
     longitude: float
     battery_level: Optional[int] = None
@@ -92,12 +94,23 @@ class IncidentActiveResponse(BaseModel):
 
 class SanctuaryResponse(BaseModel):
     id: str
+    campus_id: Optional[str] = None
     name: str
     type: str
     latitude: float
     longitude: float
     contact_phone: Optional[str] = None
     is_active: bool = True
+
+
+class CampusConfigResponse(BaseModel):
+    campus_id: str
+    name: str
+    center_lat: float
+    center_lon: float
+    radius_m: float
+    min_radius_m: float
+    sanctuaries: List[SanctuaryResponse] = []
 
 
 class FcmTokenRegisterRequest(BaseModel):

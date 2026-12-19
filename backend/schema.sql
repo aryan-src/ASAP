@@ -3,12 +3,25 @@
 -- Run this in the Supabase Dashboard -> SQL Editor -> Click 'Run'
 -- ====================================================================
 
--- 1. USERS TABLE
+-- 1. CAMPUSES TABLE
+CREATE TABLE IF NOT EXISTS campuses (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    center_lat FLOAT8 NOT NULL,
+    center_lon FLOAT8 NOT NULL,
+    radius_m FLOAT8 NOT NULL DEFAULT 500.0 CHECK (radius_m > 0),
+    min_radius_m FLOAT8 NOT NULL DEFAULT 0.0 CHECK (min_radius_m >= 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. USERS TABLE
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     campus_reg_id TEXT UNIQUE NOT NULL,
     full_name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'guard', 'admin', 'sanctuary_hub')),
+    campus_id TEXT REFERENCES campuses(id),
     fcm_token TEXT,
     password_hash TEXT,
     real_pin_hash TEXT,
@@ -16,9 +29,10 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 2. SANCTUARIES (SAFE HAVENS) TABLE
+-- 3. SANCTUARIES (SAFE HAVENS) TABLE
 CREATE TABLE IF NOT EXISTS sanctuaries (
     id TEXT PRIMARY KEY,
+    campus_id TEXT REFERENCES campuses(id),
     name TEXT NOT NULL,
     type TEXT NOT NULL DEFAULT 'security_post',
     latitude FLOAT8 NOT NULL,
@@ -29,10 +43,11 @@ CREATE TABLE IF NOT EXISTS sanctuaries (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 3. INCIDENTS TABLE
+-- 4. INCIDENTS TABLE
 CREATE TABLE IF NOT EXISTS incidents (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
+    campus_id TEXT REFERENCES campuses(id),
     latitude FLOAT8 NOT NULL,
     longitude FLOAT8 NOT NULL,
     battery_level INT,
@@ -44,7 +59,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 4. AUDIO EVIDENCE TABLE (Rolling 30s clips with SHA-256 chain of custody)
+-- 5. AUDIO EVIDENCE TABLE (Rolling 30s clips with SHA-256 chain of custody)
 CREATE TABLE IF NOT EXISTS audio_evidence (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
@@ -57,26 +72,15 @@ CREATE TABLE IF NOT EXISTS audio_evidence (
 
 -- Indexes for lightning-fast queries
 CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
+CREATE INDEX IF NOT EXISTS idx_incidents_campus_status ON incidents(campus_id, status);
+CREATE INDEX IF NOT EXISTS idx_sanctuaries_campus_active ON sanctuaries(campus_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_users_campus_role ON users(campus_id, role);
 CREATE INDEX IF NOT EXISTS idx_audio_evidence_incident_id ON audio_evidence(incident_id);
 
 -- ====================================================================
--- SEED DATA: 6 Standard Campus Benchmark Sanctuaries
--- Users are provisioned via: python -m backend.scripts.seed_users
+-- SEED DATA
+-- 1. Campuses & Safe Havens:
+--      python -m backend.scripts.seed_campus --file backend/data/campuses/<campus>.json
+-- 2. Users (admin, guards, students):
+--      SEED_CAMPUS_ID=<campus_id> python -m backend.scripts.seed_users
 -- ====================================================================
-
-INSERT INTO sanctuaries (id, name, type, latitude, longitude, contact_phone, is_active)
-VALUES
-    ('SANC_01', '24/7 Library Desk', 'study_hub', 26.513200, 80.233500, '+919876543210', true),
-    ('SANC_02', 'Campus Health Center', 'medical', 26.511000, 80.231500, '+919876543211', true),
-    ('SANC_03', 'Night Canteen', 'commercial', 26.514500, 80.234800, '+919876543212', true),
-    ('SANC_04', 'Girls Hostel Security Booth', 'security_post', 26.515500, 80.231000, '+919876543213', true),
-    ('SANC_05', 'Boys Hostel Security Gate', 'security_post', 26.509000, 80.236000, '+919876543214', true),
-    ('SANC_06', 'Campus Main Gate Guardhouse', 'security_post', 26.518500, 80.238000, '+919876543215', true)
-ON CONFLICT (id) DO UPDATE 
-SET 
-    name = EXCLUDED.name,
-    type = EXCLUDED.type,
-    latitude = EXCLUDED.latitude,
-    longitude = EXCLUDED.longitude,
-    contact_phone = EXCLUDED.contact_phone,
-    is_active = EXCLUDED.is_active;

@@ -15,13 +15,16 @@ def create_test_user(
     role: str,
     password: str,
     full_name: str = "Test User",
+    campus_id: str | None = db.MOCK_CAMPUS_ID,
     real_pin: str | None = None,
     duress_pin: str | None = None,
 ):
+    resolved_campus = None if role == "admin" else campus_id
     return db.upsert_user(
         campus_reg_id=user_id,
         full_name=full_name,
         role=role,
+        campus_id=resolved_campus,
         password_hash=auth.hash_secret(password),
         real_pin_hash=auth.hash_secret(real_pin) if real_pin else None,
         duress_pin_hash=auth.hash_secret(duress_pin) if duress_pin else None,
@@ -40,16 +43,13 @@ def login_headers(client_inst: TestClient, user_id: str, password: str) -> dict[
 
 @pytest.fixture(autouse=True)
 def clean_db(monkeypatch):
-    """Force isolated in-memory mode and clear local database & limiter before every test."""
+    """Force isolated in-memory mode and reset local database, mock campus & limiter before every test."""
     monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
-    db.local_incidents_db.clear()
-    db.local_fcm_tokens.clear()
-    db.local_users_db.clear()
+    db.clear_local_mock_stores()
+    db.seed_mock_defaults()
     auth.login_rate_limiter.reset()
     yield
-    db.local_incidents_db.clear()
-    db.local_fcm_tokens.clear()
-    db.local_users_db.clear()
+    db.clear_local_mock_stores()
     auth.login_rate_limiter.reset()
 
 
@@ -74,8 +74,8 @@ def test_sos_trigger_creates_incident():
     headers = login_headers(client, "STU_ALPHA", "stu-alpha-pass!")
 
     payload = {
-        "latitude": 26.512300,
-        "longitude": 80.232900,
+        "latitude": 10.0,
+        "longitude": 10.0,
         "timestamp": "2026-11-25T22:15:00Z",
         "battery_level": 85,
         "is_duress": False,
@@ -89,7 +89,7 @@ def test_sos_trigger_creates_incident():
     assert data["visual_otp_color"].startswith("#")
     assert len(data["visual_otp_code"].split()) == 2
     assert data["nearest_haven"] is not None
-    assert data["nearest_haven"]["id"] == "SANC_01"  # Library desk ~116m
+    assert data["nearest_haven"]["id"] == "MOCK_SANC_01"
 
 
 def test_audio_upload_verified_hash():
@@ -108,8 +108,8 @@ def test_audio_upload_verified_hash():
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
         json={
-            "latitude": 26.512300,
-            "longitude": 80.232900,
+            "latitude": 10.0,
+            "longitude": 10.0,
             "battery_level": 80,
         },
         headers=stu_headers,
@@ -164,8 +164,8 @@ def test_audio_upload_tampered_hash_fails_verification():
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
         json={
-            "latitude": 26.512300,
-            "longitude": 80.232900,
+            "latitude": 10.0,
+            "longitude": 10.0,
         },
         headers=stu_headers,
     )
@@ -200,7 +200,7 @@ def test_cancel_invalid_pin():
 
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
@@ -228,7 +228,7 @@ def test_duress_pin_protocol():
 
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
@@ -267,7 +267,7 @@ def test_real_pin_cancels_incident():
 
     trigger_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_headers,
     )
     incident_id = trigger_resp.json()["incident_id"]
@@ -302,7 +302,8 @@ def test_get_sanctuaries_returns_six_havens():
     assert response.status_code == 200
     items = response.json()
     assert len(items) == 6
-    assert items[0]["id"] == "SANC_01"
+    assert items[0]["id"] == "MOCK_SANC_01"
+    assert items[0]["campus_id"] == db.MOCK_CAMPUS_ID
     assert "latitude" in items[0] and "longitude" in items[0]
 
 
@@ -361,7 +362,7 @@ def test_register_fcm_token_and_dispatch_on_sos(monkeypatch):
     # Trigger SOS and confirm only GRD_TEST token received the background push
     sos_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.512300, "longitude": 80.232900},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_headers,
     )
     assert sos_resp.status_code == 201

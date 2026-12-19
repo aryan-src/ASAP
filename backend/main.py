@@ -26,6 +26,7 @@ from backend import auth, db, fcm_service, redis_geo
 from backend.schemas import (
     AudioSignedChunkResponse,
     AudioUploadResponse,
+    CampusConfigResponse,
     FcmTokenRegisterRequest,
     FcmTokenRegisterResponse,
     IncidentActiveResponse,
@@ -46,20 +47,43 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Verify JWT config, cloud connections, and seed active sanctuaries into Upstash Redis GEO on boot."""
+    """Verify JWT config, cloud connections, and seed per-campus sanctuaries into Upstash Redis GEO on boot."""
     # Refuse startup if JWT_SECRET is missing or < 32 chars (unless ASAP_USE_LOCAL_MOCK=1)
     auth.get_jwt_secret()
 
     supa_ready = db.get_supabase_client() is not None
     print(f"[ASAP Startup] Supabase PostgreSQL & Storage: {'CONNECTED' if supa_ready else 'IN-MEMORY FALLBACK'}")
 
+    if auth.is_test_mock_mode() and not db.local_campuses_db:
+        db.seed_mock_defaults()
+        print("[ASAP Startup] Mock mode ON: loaded synthetic 'Test Campus (mock)' fixture.")
+
     try:
-        sanctuaries_map = db.get_sanctuaries_map()
-        seeded = redis_geo.seed_sanctuaries_redis(list(sanctuaries_map.values()))
-        if seeded:
-            print(f"[ASAP Startup] Upstash Redis GEO: CONNECTED ({seeded} sanctuaries seeded)")
+        campuses = db.list_campuses(active_only=True)
+        if not campuses:
+            logger.warning(
+                "No active campuses found. Run `python -m backend.scripts.seed_campus` before serving traffic."
+            )
+            print(
+                "[ASAP Startup] WARNING: No active campuses seeded! "
+                "/api/v1/campus/config will return an error until a campus is seeded."
+            )
         else:
-            print("[ASAP Startup] Upstash Redis GEO: FALLBACK (using local Haversine)")
+            total_seeded = 0
+            for campus in campuses:
+                cid = campus["id"]
+                sanctuaries_map = db.get_sanctuaries_map(campus_id=cid)
+                total_seeded += redis_geo.seed_sanctuaries_redis(
+                    campus_id=cid,
+                    sanctuaries=list(sanctuaries_map.values()),
+                )
+            if total_seeded:
+                print(
+                    f"[ASAP Startup] Upstash Redis GEO: CONNECTED "
+                    f"({total_seeded} sanctuaries across {len(campuses)} campus(es))"
+                )
+            else:
+                print("[ASAP Startup] Upstash Redis GEO: FALLBACK (using local Haversine)")
     except Exception as exc:
         logger.warning("Startup Redis GEO seed skipped (%s).", exc)
         print(f"[ASAP Startup] Upstash Redis GEO: FALLBACK ({exc})")
@@ -165,11 +189,17 @@ def login(payload: LoginRequest, request: Request):
         )
 
     auth.login_rate_limiter.record_success(user_id)
-    token = auth.create_access_token(user_record["campus_reg_id"], user_record["role"])
+    campus_id = user_record.get("campus_id")
+    token = auth.create_access_token(
+        user_record["campus_reg_id"],
+        user_record["role"],
+        campus_id=campus_id,
+    )
     return LoginResponse(
         access_token=token,
         role=user_record["role"],
         user_id=user_record["campus_reg_id"],
+        campus_id=campus_id,
     )
 
 
@@ -237,21 +267,30 @@ def trigger_sos(
     current_user: Dict[str, Any] = Depends(auth.require_role("student")),
 ):
     student_id = current_user["sub"]
+    campus_id = auth.require_user_campus(current_user)
     if payload.user_id is not None and payload.user_id.strip() != student_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot trigger SOS for another user",
         )
 
+    campus = db.get_campus(campus_id)
+    if campus is None or not campus.get("is_active", True):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Campus '{campus_id}' is not configured or active.",
+        )
+
     incident_id = f"INC_{uuid.uuid4().hex[:8].upper()}"
 
-    # Load sanctuary metadata and query Redis GEO (<10ms) with Haversine fallback
-    sanctuary_lookup = db.get_sanctuaries_map()
+    # Load sanctuary metadata for this campus only and query sanctuaries:{campus_id}
+    sanctuary_lookup = db.get_sanctuaries_map(campus_id=campus_id)
     nearby_havens = redis_geo.find_nearby_sanctuaries_redis(
         lat=payload.latitude,
         lon=payload.longitude,
-        max_radius_m=500.0,
-        min_radius_m=0.0,
+        campus_id=campus_id,
+        max_radius_m=float(campus.get("radius_m", 500.0)),
+        min_radius_m=float(campus.get("min_radius_m", 0.0)),
         sanctuary_lookup=sanctuary_lookup,
     )
 
@@ -278,6 +317,7 @@ def trigger_sos(
         "incident_id": incident_id,
         "user_id": student_id,
         "user_name": user_info.get("full_name", "Campus Student"),
+        "campus_id": campus_id,
         "latitude": payload.latitude,
         "longitude": payload.longitude,
         "battery_level": payload.battery_level,
@@ -292,9 +332,9 @@ def trigger_sos(
 
     db.create_incident(incident_record)
 
-    # Dispatch high-priority FCM wake push in background so response stays <200ms
+    # Dispatch high-priority FCM wake push only to responders belonging to this campus
     try:
-        responder_tokens = db.get_responder_fcm_tokens()
+        responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
         if responder_tokens:
             print(
                 f"[ASAP FCM] Queueing emergency push for {incident_id} "
@@ -384,11 +424,19 @@ def list_incident_audio_chunks(
     incident_id: str,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
-    if db.get_incident(incident_id) is None:
+    incident = db.get_incident(incident_id)
+    if incident is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Incident {incident_id} not found",
         )
+    if current_user["role"] == "guard":
+        guard_campus = auth.require_user_campus(current_user)
+        if incident.get("campus_id") != guard_campus:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to access audio for another campus",
+            )
 
     chunks = db.list_incident_audio_signed_urls(incident_id)
     return [AudioSignedChunkResponse(**chunk) for chunk in chunks]
@@ -447,9 +495,22 @@ def cancel_sos(
     tags=["Security Portal"],
 )
 def get_active_incidents(
+    campus_id: Optional[str] = None,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
-    active_list = db.list_active_incidents()
+    requested_campus = campus_id.strip() if campus_id and campus_id.strip() else None
+    if current_user["role"] == "guard":
+        guard_campus = auth.require_user_campus(current_user)
+        if requested_campus is not None and requested_campus != guard_campus:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guards can only view incidents for their assigned campus",
+            )
+        target_campus_id: Optional[str] = guard_campus
+    else:
+        target_campus_id = requested_campus
+
+    active_list = db.list_active_incidents(campus_id=target_campus_id)
     return [IncidentActiveResponse(**inc) for inc in active_list]
 
 
@@ -459,10 +520,79 @@ def get_active_incidents(
     tags=["Security Portal"],
 )
 def get_sanctuaries(
+    campus_id: Optional[str] = None,
     current_user: Dict[str, Any] = Depends(auth.require_role("student", "guard", "admin")),
 ):
-    sanctuaries_map = db.get_sanctuaries_map()
+    requested_campus = campus_id.strip() if campus_id and campus_id.strip() else None
+    if current_user["role"] in ("student", "guard"):
+        user_campus = auth.require_user_campus(current_user)
+        if requested_campus is not None and requested_campus != user_campus:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot view sanctuaries for another campus",
+            )
+        target_campus_id: Optional[str] = user_campus
+    else:
+        target_campus_id = requested_campus
+
+    sanctuaries_map = db.get_sanctuaries_map(campus_id=target_campus_id)
     return [SanctuaryResponse(**item) for item in sanctuaries_map.values()]
+
+
+@app.get(
+    "/api/v1/campus/config",
+    response_model=CampusConfigResponse,
+    tags=["Campus Config"],
+)
+def get_campus_config(
+    campus_id: Optional[str] = None,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student", "guard", "admin")),
+):
+    requested_campus = campus_id.strip() if campus_id and campus_id.strip() else None
+    campus_row: Optional[Dict[str, Any]] = None
+
+    if current_user["role"] in ("student", "guard"):
+        user_campus = auth.require_user_campus(current_user)
+        if requested_campus is not None and requested_campus != user_campus:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot view configuration for another campus",
+            )
+        target_campus_id = user_campus
+    else:
+        target_campus_id = requested_campus or current_user.get("campus_id")
+        if not target_campus_id:
+            active_campuses = db.list_campuses(active_only=True)
+            if not active_campuses:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="No campus is configured. Run python -m backend.scripts.seed_campus first.",
+                )
+            campus_row = active_campuses[0]
+            target_campus_id = campus_row["id"]
+
+    if campus_row is None:
+        campus_row = db.get_campus(target_campus_id)
+
+    if campus_row is None or not campus_row.get("is_active", True):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Campus '{target_campus_id}' is not configured or active. "
+                "Run python -m backend.scripts.seed_campus first."
+            ),
+        )
+
+    sanctuaries_map = db.get_sanctuaries_map(campus_id=campus_row["id"])
+    return CampusConfigResponse(
+        campus_id=campus_row["id"],
+        name=campus_row["name"],
+        center_lat=campus_row["center_lat"],
+        center_lon=campus_row["center_lon"],
+        radius_m=campus_row.get("radius_m", 500.0),
+        min_radius_m=campus_row.get("min_radius_m", 0.0),
+        sanctuaries=[SanctuaryResponse(**item) for item in sanctuaries_map.values()],
+    )
 
 
 @app.get("/dashboard", include_in_schema=False)

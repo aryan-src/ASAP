@@ -14,14 +14,11 @@ from backend.scripts import seed_users
 @pytest.fixture(autouse=True)
 def clean_state(monkeypatch):
     monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
-    db.local_incidents_db.clear()
-    db.local_fcm_tokens.clear()
-    db.local_users_db.clear()
+    db.clear_local_mock_stores()
+    db.seed_mock_defaults()
     auth.login_rate_limiter.reset()
     yield
-    db.local_incidents_db.clear()
-    db.local_fcm_tokens.clear()
-    db.local_users_db.clear()
+    db.clear_local_mock_stores()
     auth.login_rate_limiter.reset()
 
 
@@ -33,6 +30,7 @@ def _provision_users():
         campus_reg_id="STU_A",
         full_name="Student A",
         role="student",
+        campus_id=db.MOCK_CAMPUS_ID,
         password_hash=auth.hash_secret("pass-stu-a"),
         real_pin_hash=auth.hash_secret("3141"),
         duress_pin_hash=auth.hash_secret("8642"),
@@ -41,6 +39,7 @@ def _provision_users():
         campus_reg_id="STU_B",
         full_name="Student B",
         role="student",
+        campus_id=db.MOCK_CAMPUS_ID,
         password_hash=auth.hash_secret("pass-stu-b"),
         real_pin_hash=auth.hash_secret("2718"),
         duress_pin_hash=auth.hash_secret("9512"),
@@ -49,18 +48,21 @@ def _provision_users():
         campus_reg_id="GRD_A",
         full_name="Guard A",
         role="guard",
+        campus_id=db.MOCK_CAMPUS_ID,
         password_hash=auth.hash_secret("pass-grd-a"),
     )
     db.upsert_user(
         campus_reg_id="GRD_B",
         full_name="Guard B",
         role="guard",
+        campus_id=db.MOCK_CAMPUS_ID,
         password_hash=auth.hash_secret("pass-grd-b"),
     )
     db.upsert_user(
         campus_reg_id="ADM_A",
         full_name="Admin A",
         role="admin",
+        campus_id=None,
         password_hash=auth.hash_secret("pass-adm-a"),
     )
 
@@ -79,7 +81,7 @@ def test_missing_token_returns_401_everywhere():
     stu_hdr = _auth_header("STU_A", "pass-stu-a")
     inc_id = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.5123, "longitude": 80.2329},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_hdr,
     ).json()["incident_id"]
 
@@ -89,7 +91,7 @@ def test_missing_token_returns_401_everywhere():
     assert (
         client.post(
             "/api/v1/sos/trigger",
-            json={"latitude": 26.5123, "longitude": 80.2329},
+            json={"latitude": 10.0, "longitude": 10.0},
         ).status_code
         == 401
     )
@@ -178,10 +180,12 @@ def test_jwt_claims_and_12h_expiry():
     body = resp.json()
     assert body["role"] == "student"
     assert body["user_id"] == "STU_A"
+    assert body["campus_id"] == db.MOCK_CAMPUS_ID
 
     claims = auth.decode_access_token(body["access_token"])
     assert claims["sub"] == "STU_A"
     assert claims["role"] == "student"
+    assert claims["campus_id"] == db.MOCK_CAMPUS_ID
     assert claims["exp"] - claims["iat"] == 12 * 3600
 
 
@@ -193,7 +197,7 @@ def test_rbac_student_forbidden_on_guard_admin_and_vice_versa():
 
     inc_id = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.5123, "longitude": 80.2329},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_hdr,
     ).json()["incident_id"]
 
@@ -215,7 +219,7 @@ def test_rbac_student_forbidden_on_guard_admin_and_vice_versa():
         assert (
             client.post(
                 "/api/v1/sos/trigger",
-                json={"latitude": 26.5123, "longitude": 80.2329},
+                json={"latitude": 10.0, "longitude": 10.0},
                 headers=role_hdr,
             ).status_code
             == 403
@@ -260,7 +264,7 @@ def test_student_cannot_act_on_another_students_incident_or_spoof_user_id():
     assert (
         client.post(
             "/api/v1/sos/trigger",
-            json={"user_id": "STU_B", "latitude": 26.5123, "longitude": 80.2329},
+            json={"user_id": "STU_B", "latitude": 10.0, "longitude": 10.0},
             headers=stu_a_hdr,
         ).status_code
         == 403
@@ -268,7 +272,7 @@ def test_student_cannot_act_on_another_students_incident_or_spoof_user_id():
 
     inc_a = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.5123, "longitude": 80.2329},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_a_hdr,
     ).json()["incident_id"]
 
@@ -445,7 +449,7 @@ def test_hashes_stored_and_never_leaked_in_responses():
 
     trig_resp = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.5123, "longitude": 80.2329},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=stu_hdr,
     )
     active_resp = client.get("/api/v1/sos/active", headers=grd_hdr)
@@ -486,8 +490,41 @@ def test_jwt_secret_enforced_when_not_in_mock_mode(monkeypatch):
 
 def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):
     monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "0")
+    monkeypatch.setenv("SEED_CAMPUS_ID", "fixture_campus")
+    monkeypatch.delenv("SEED_ADMIN_CAMPUS_ID", raising=False)
     monkeypatch.setattr(seed_users, "load_backend_env", lambda: None)
     monkeypatch.setattr(db, "get_supabase_client", lambda: object())
+    monkeypatch.setattr(
+        db,
+        "get_campus",
+        lambda cid: {
+            "id": cid,
+            "name": "Fixture Campus",
+            "center_lat": 15.0,
+            "center_lon": 25.0,
+            "radius_m": 500.0,
+            "min_radius_m": 0.0,
+            "is_active": True,
+        }
+        if cid == "fixture_campus"
+        else None,
+    )
+    monkeypatch.setattr(
+        db,
+        "get_sanctuaries_map",
+        lambda campus_id=None, active_only=True: {
+            "FIX_01": {
+                "id": "FIX_01",
+                "campus_id": campus_id,
+                "name": "Fixture Gate",
+                "type": "security_post",
+                "latitude": 15.001,
+                "longitude": 25.001,
+                "contact_phone": "+000000000001",
+                "is_active": True,
+            }
+        },
+    )
 
     seeded = {}
 
@@ -496,6 +533,7 @@ def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):
         full_name,
         role,
         password_hash,
+        campus_id=None,
         real_pin_hash=None,
         duress_pin_hash=None,
     ):
@@ -503,6 +541,7 @@ def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):
             "campus_reg_id": campus_reg_id,
             "full_name": full_name,
             "role": role,
+            "campus_id": campus_id,
             "password_hash": password_hash,
             "real_pin_hash": real_pin_hash,
             "duress_pin_hash": duress_pin_hash,
@@ -535,6 +574,9 @@ def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):
         "STU_102",
     }
     assert seeded["ADM_01"]["role"] == "admin"
+    assert seeded["ADM_01"]["campus_id"] is None
+    assert seeded["GRD_01"]["campus_id"] == "fixture_campus"
+    assert seeded["STU_101"]["campus_id"] == "fixture_campus"
     assert auth.verify_secret(seeded["ADM_01"]["password_hash"], "env-admin-pass-123")
     assert seeded["STU_101"]["real_pin_hash"].startswith("$argon2id$")
     assert seeded["STU_101"]["duress_pin_hash"].startswith("$argon2id$")

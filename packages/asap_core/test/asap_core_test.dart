@@ -5,6 +5,25 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:test/test.dart';
 
+const List<CachedSanctuary> _fixtureSanctuaries = [
+  CachedSanctuary(
+    id: 'TEST_SANC_01',
+    name: 'Test Library Haven',
+    type: 'study_hub',
+    latitude: 10.0009,
+    longitude: 10.0006,
+    contactPhone: '+000000000001',
+  ),
+  CachedSanctuary(
+    id: 'TEST_SANC_02',
+    name: 'Test Far Gate',
+    type: 'security_post',
+    latitude: 10.0062,
+    longitude: 10.0051,
+    contactPhone: '+000000000002',
+  ),
+];
+
 void main() {
   test('SosTriggerResult parses API_CONTRACT JSON accurately', () {
     final result = SosTriggerResult.fromJson({
@@ -13,11 +32,11 @@ void main() {
       'visual_otp_color': '#FFBF00',
       'visual_otp_code': 'AMBER FALCON',
       'nearest_haven': {
-        'id': 'SANC_01',
-        'name': '24/7 Library Desk',
-        'distance_m': 120.4,
-        'latitude': 26.8475,
-        'longitude': 80.9468,
+        'id': 'TEST_SANC_01',
+        'name': 'Test Library Haven',
+        'distance_m': 119.7,
+        'latitude': 10.0009,
+        'longitude': 10.0006,
       },
     });
 
@@ -25,8 +44,8 @@ void main() {
     expect(result.status, 'ACTIVE');
     expect(result.visualOtpColor, '#FFBF00');
     expect(result.visualOtpCode, 'AMBER FALCON');
-    expect(result.nearestHaven?.name, '24/7 Library Desk');
-    expect(result.nearestHaven?.distanceM, 120.4);
+    expect(result.nearestHaven?.name, 'Test Library Haven');
+    expect(result.nearestHaven?.distanceM, 119.7);
   });
 
   test('AudioUploadResult parses storage_path and tolerates missing path', () {
@@ -71,48 +90,50 @@ void main() {
 
   test('CachedSanctuary round-trips DB maps cleanly', () {
     const haven = CachedSanctuary(
-      id: 'SANC_99',
+      id: 'TEST_SANC_99',
       name: 'North Gate',
       type: 'security_post',
-      latitude: 26.5123,
-      longitude: 80.2329,
-      contactPhone: '+919876543210',
+      latitude: 10.0,
+      longitude: 10.0,
+      contactPhone: '+000000000099',
       isActive: true,
     );
     final decoded = CachedSanctuary.fromDbMap(haven.toDbMap());
-    expect(decoded.id, 'SANC_99');
+    expect(decoded.id, 'TEST_SANC_99');
     expect(decoded.name, 'North Gate');
-    expect(decoded.contactPhone, '+919876543210');
+    expect(decoded.contactPhone, '+000000000099');
     expect(decoded.isActive, isTrue);
   });
 
-  test('LocalGeoMath finds nearest campus sanctuary via Haversine within 500m',
-      () {
-    expect(LocalGeoMath.defaultSeedSanctuaries.length, 6);
+  test('LocalGeoMath finds nearest sanctuary from cached campus list', () {
+    expect(
+      LocalGeoMath.findNearestHaven(10.0, 10.0, const []),
+      isNull,
+    );
 
     final haven = LocalGeoMath.findNearestHaven(
-      26.5123,
-      80.2329,
-      LocalGeoMath.defaultSeedSanctuaries,
+      10.0,
+      10.0,
+      _fixtureSanctuaries,
     );
 
     expect(haven, isNotNull);
-    expect(haven!.id, 'SANC_01');
-    expect(haven.name, '24/7 Library Desk');
-    expect(haven.distanceM, inInclusiveRange(100.0, 130.0));
-    expect(haven.contactPhone, '+919876543210');
+    expect(haven!.id, 'TEST_SANC_01');
+    expect(haven.name, 'Test Library Haven');
+    expect(haven.distanceM, inInclusiveRange(110.0, 130.0));
+    expect(haven.contactPhone, '+000000000001');
 
     final missingPhoneHaven = CachedSanctuary.fromJson({
-      'id': 'SANC_TEST',
+      'id': 'TEST_NO_PHONE',
       'name': 'Test Gate',
-      'latitude': 26.5123,
-      'longitude': 80.2329,
+      'latitude': 10.0,
+      'longitude': 10.0,
     });
     expect(missingPhoneHaven.contactPhone, '+919999000112');
 
     expect(
       LocalGeoMath.resolveSmsRecipient(haven: haven),
-      '+919876543210',
+      '+000000000001',
     );
     expect(
       LocalGeoMath.resolveSmsRecipient(haven: null),
@@ -121,7 +142,7 @@ void main() {
 
     final smsUri = LocalGeoMath.buildOfflineSmsUri(
       recipientPhone: '+919999000112',
-      smsBody: 'ASAP_SOS|STU_101|26.512300,80.232900|MoveTo:SANC_01 Help Now',
+      smsBody: 'ASAP_SOS|STU_101|10.000000,10.000000|MoveTo:TEST_SANC_01 Help Now',
     );
     expect(smsUri.scheme, 'sms');
     expect(smsUri.path, '+919999000112');
@@ -132,16 +153,15 @@ void main() {
     final outOfRange = LocalGeoMath.findNearestHaven(
       28.0,
       80.0,
-      LocalGeoMath.defaultSeedSanctuaries,
+      _fixtureSanctuaries,
     );
     expect(outOfRange, isNull);
   });
 
   test('LocalGeoMath.haversineMeters computes zero and known lat delta', () {
-    expect(LocalGeoMath.haversineMeters(26.5123, 80.2329, 26.5123, 80.2329),
+    expect(LocalGeoMath.haversineMeters(10.0, 10.0, 10.0, 10.0),
         closeTo(0.0, 0.01));
-    final dist =
-        LocalGeoMath.haversineMeters(26.5123, 80.2329, 26.5133, 80.2329);
+    final dist = LocalGeoMath.haversineMeters(10.0, 10.0, 10.001, 10.0);
     expect(dist, inInclusiveRange(106.0, 116.0));
   });
 
@@ -182,8 +202,8 @@ void main() {
     final sos = await ApiService.triggerSos(
       rawBaseUrl: 'https://example.com',
       userId: 'STU_101',
-      latitude: 26.5123,
-      longitude: 80.2329,
+      latitude: 10.0,
+      longitude: 10.0,
       client: mockClient,
     );
     expect(sos.incidentId, 'INC_CORE_1');

@@ -101,7 +101,7 @@
         <h1 class="text-base font-bold tracking-wider uppercase text-white">
           Project ASAP — Campus Security Command
         </h1>
-        <p class="text-xs text-slate-400">
+        <p id="consoleSubtitle" class="text-xs text-slate-400">
           Dual-Tier Proximity Mesh • Authenticated Console &amp; Private SHA-256 Audio
         </p>
       </div>
@@ -254,7 +254,7 @@
 
   <script>
     (() => {
-      const CAMPUS_CENTER = [26.5123, 80.2329];
+      const DEFAULT_SUBTITLE = 'Dual-Tier Proximity Mesh • Authenticated Console & Private SHA-256 Audio';
       const POLL_INTERVAL_MS = 3000;
       const API_BASE =
         window.location.protocol === 'file:'
@@ -264,8 +264,10 @@
       // In-memory auth session ONLY (never persisted to browser web storage or cookies)
       let authSession = null;
       let pollTimerId = null;
+      let hasCenteredOnCampus = false;
 
       // DOM elements
+      const consoleSubtitle = document.getElementById('consoleSubtitle');
       const headerControls = document.getElementById('headerControls');
       const loginSection = document.getElementById('loginSection');
       const mainWorkspace = document.getElementById('mainWorkspace');
@@ -283,8 +285,8 @@
       const refreshBtn = document.getElementById('refreshBtn');
       const logoutBtn = document.getElementById('logoutBtn');
 
-      // Initialize Leaflet Map
-      const map = L.map('map').setView(CAMPUS_CENTER, 16);
+      // Initialize Leaflet Map neutrally until campus config loads from API
+      const map = L.map('map').setView([0, 0], 2);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
         attribution: '&copy; OpenStreetMap contributors',
@@ -364,6 +366,8 @@
           clearInterval(pollTimerId);
           pollTimerId = null;
         }
+        hasCenteredOnCampus = false;
+        consoleSubtitle.textContent = DEFAULT_SUBTITLE;
         sanctuaryLayer.clearLayers();
         incidentLayer.clearLayers();
         renderedCards.clear();
@@ -419,7 +423,7 @@
         // Resize Leaflet map after unhiding container
         requestAnimationFrame(() => map.invalidateSize());
 
-        loadSanctuaries();
+        loadCampusConfig(true);
         pollActiveIncidents();
         if (pollTimerId !== null) clearInterval(pollTimerId);
         pollTimerId = setInterval(pollActiveIncidents, POLL_INTERVAL_MS);
@@ -450,16 +454,39 @@
         return res;
       }
 
-      async function loadSanctuaries() {
+      async function loadCampusConfig(recenter = false) {
         try {
-          const res = await authedFetch(`${API_BASE}/api/v1/sanctuaries`, {
+          const res = await authedFetch(`${API_BASE}/api/v1/campus/config`, {
             signal: AbortSignal.timeout(5000),
           });
           if (!res) return;
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const sanctuaries = await res.json();
+          if (!res.ok) {
+            let errDetail = `Campus config unavailable (HTTP ${res.status})`;
+            try {
+              const errBody = await res.json();
+              if (errBody && errBody.detail) errDetail = String(errBody.detail);
+            } catch (_) {}
+            sanctuaryLayer.clearLayers();
+            consoleSubtitle.textContent = errDetail;
+            return;
+          }
+
+          const config = await res.json();
+          const centerLat = Number(config.center_lat);
+          const centerLon = Number(config.center_lon);
+          if (
+            Number.isFinite(centerLat) &&
+            Number.isFinite(centerLon) &&
+            (recenter || !hasCenteredOnCampus)
+          ) {
+            map.setView([centerLat, centerLon], 16);
+            hasCenteredOnCampus = true;
+          }
+
+          consoleSubtitle.textContent = `${config.name} (${config.campus_id}) • Authenticated Console & Private SHA-256 Audio`;
 
           sanctuaryLayer.clearLayers();
+          const sanctuaries = Array.isArray(config.sanctuaries) ? config.sanctuaries : [];
           for (const s of sanctuaries) {
             const lat = Number(s.latitude);
             const lon = Number(s.longitude);
@@ -484,7 +511,7 @@
             marker.addTo(sanctuaryLayer);
           }
         } catch (err) {
-          console.warn('Could not load sanctuaries:', err);
+          console.warn('Could not load campus config:', err);
         }
       }
 
@@ -923,7 +950,7 @@
       });
 
       refreshBtn.addEventListener('click', () => {
-        loadSanctuaries();
+        loadCampusConfig(true);
         pollActiveIncidents();
       });
 

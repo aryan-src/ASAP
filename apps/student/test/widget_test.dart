@@ -143,14 +143,50 @@ void main() {
 
     try {
       await queue.init();
+      // Without API sync, SQLite starts empty (no hardcoded campus coordinates)
+      expect(await queue.getCachedSanctuaries(), isEmpty);
+
+      await queue.cacheSanctuaries(const [
+        CachedSanctuary(
+          id: 'FIXTURE_SANC_01',
+          name: 'Fixture Library Haven',
+          type: 'study_hub',
+          latitude: 10.0009,
+          longitude: 10.0006,
+          contactPhone: '+000000000001',
+        ),
+        CachedSanctuary(
+          id: 'FIXTURE_SANC_02',
+          name: 'Fixture Gate',
+          type: 'security_post',
+          latitude: 10.0020,
+          longitude: 10.0020,
+          contactPhone: '+000000000002',
+        ),
+      ]);
       final cached = await queue.getCachedSanctuaries();
-      expect(cached.length, 6);
+      expect(cached.length, 2);
+
+      // Replacing cached sanctuaries clears stale rows from previous campus
+      await queue.cacheSanctuaries(const [
+        CachedSanctuary(
+          id: 'FIXTURE_SANC_01',
+          name: 'Fixture Library Haven',
+          type: 'study_hub',
+          latitude: 10.0009,
+          longitude: 10.0006,
+          contactPhone: '+000000000001',
+        ),
+      ]);
+      final replaced = await queue.getCachedSanctuaries();
+      expect(replaced.length, 1);
+      expect(replaced.first.id, 'FIXTURE_SANC_01');
 
       await queue.enqueuePendingSos(
         localId: 'OFFLINE_LOC_1',
         userId: 'STU_101',
-        latitude: 26.5123,
-        longitude: 80.2329,
+        latitude: 10.0,
+        longitude: 10.0,
         batteryLevel: 82,
         isDuress: true,
         createdAt: '2026-11-26T10:00:00Z',
@@ -185,11 +221,11 @@ void main() {
               'visual_otp_color': '#FFBF00',
               'visual_otp_code': 'AMBER FALCON',
               'nearest_haven': {
-                'id': 'SANC_01',
-                'name': '24/7 Library Desk',
-                'distance_m': 116.4,
-                'latitude': 26.5132,
-                'longitude': 80.2335,
+                'id': 'FIXTURE_SANC_01',
+                'name': 'Fixture Library Haven',
+                'distance_m': 119.7,
+                'latitude': 10.0009,
+                'longitude': 10.0006,
               },
             }),
             201,

@@ -98,7 +98,11 @@ def verify_student_pin(user_record: Optional[Dict[str, Any]], candidate_pin: str
     return None
 
 
-def create_access_token(user_id: str, role: str) -> str:
+def create_access_token(
+    user_id: str,
+    role: str,
+    campus_id: Optional[str] = None,
+) -> str:
     """Mint an HS256 JWT valid for 12 hours."""
     if role not in VALID_AUTH_ROLES:
         raise ValueError(f"Unsupported auth role: {role}")
@@ -106,9 +110,10 @@ def create_access_token(user_id: str, role: str) -> str:
     now = datetime.now(timezone.utc)
     iat = int(now.timestamp())
     exp = int((now + timedelta(hours=JWT_EXPIRY_HOURS)).timestamp())
-    payload = {
+    payload: Dict[str, Any] = {
         "sub": user_id,
         "role": role,
+        "campus_id": campus_id,
         "iat": iat,
         "exp": exp,
     }
@@ -133,7 +138,13 @@ def decode_access_token(token: str) -> Dict[str, Any]:
 
     sub = claims.get("sub")
     role = claims.get("role")
-    if not isinstance(sub, str) or not sub.strip() or role not in VALID_AUTH_ROLES:
+    campus_id = claims.get("campus_id")
+    if (
+        not isinstance(sub, str)
+        or not sub.strip()
+        or role not in VALID_AUTH_ROLES
+        or (campus_id is not None and (not isinstance(campus_id, str) or not campus_id.strip()))
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
@@ -141,6 +152,17 @@ def decode_access_token(token: str) -> Dict[str, Any]:
         )
 
     return claims
+
+
+def require_user_campus(current_user: Dict[str, Any]) -> str:
+    """Extract and validate required campus_id from an authenticated student or guard JWT."""
+    campus_id = current_user.get("campus_id")
+    if not isinstance(campus_id, str) or not campus_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is not assigned to a campus. Contact an administrator.",
+        )
+    return campus_id.strip()
 
 
 def get_current_user(

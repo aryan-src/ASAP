@@ -1,4 +1,3 @@
-import 'package:asap_core/asap_core.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
@@ -30,9 +29,6 @@ class GuardPlaceholderScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Reference asap_core so the shared package dependency stays exercised at compile time.
-    final defaultSanctuaryCount = LocalGeoMath.defaultSeedSanctuaries.length;
-
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF161B22),
@@ -41,23 +37,23 @@ class GuardPlaceholderScreen extends StatelessWidget {
           style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.2),
         ),
       ),
-      body: Center(
+      body: const Center(
         child: Padding(
-          padding: const EdgeInsets.all(24),
+          padding: EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.shield_outlined, size: 56, color: Color(0xFF58A6FF)),
-              const SizedBox(height: 16),
-              const Text(
+              Icon(Icons.shield_outlined, size: 56, color: Color(0xFF58A6FF)),
+              SizedBox(height: 16),
+              Text(
                 'ASAP Guard',
                 style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
               ),
-              const SizedBox(height: 8),
+              SizedBox(height: 8),
               Text(
-                'Responder console app scaffold ($defaultSanctuaryCount campus havens configured).',
+                'Responder console app scaffold (per-campus config loads after login).',
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70),
+                style: TextStyle(color: Colors.white70),
               ),
             ],
           ),

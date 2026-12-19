@@ -1,5 +1,5 @@
 # Project ASAP — API Contract Specification
-**Version:** 1.1.0  
+**Version:** 1.2.0  
 **Base URL:** `/api/v1`
 
 ---
@@ -9,13 +9,15 @@
 All `/api/v1/...` endpoints except `POST /api/v1/auth/login` require an `Authorization: Bearer <access_token>` header containing an HS256 JWT issued by `/api/v1/auth/login` (valid for 12 hours).
 
 * Missing, malformed, invalid, or expired tokens return **`401 Unauthorized`**.
-* Valid tokens lacking the required role or resource ownership return **`403 Forbidden`**.
+* Valid tokens lacking the required role, campus assignment, or resource ownership return **`403 Forbidden`**.
+* `campus_id` is embedded in the JWT on login. Changing a user's `campus_id` in the database applies at their next login.
+* `student` and `guard` accounts must be assigned a `campus_id` (enforced from the JWT, never from the request body). `admin` accounts are cross-campus (`campus_id: null`) by default.
 * `GET /health` and `GET /dashboard` remain public.
 
 ---
 
 ## 0. POST /api/v1/auth/login
-Authenticates a seeded user (`student`, `guard`, or `admin`) and issues a 12-hour HS256 Bearer JWT.  
+Authenticates a seeded user (`student`, `guard`, or `admin`) and issues a 12-hour HS256 Bearer JWT carrying `sub`, `role`, `campus_id`, `iat`, and `exp`.  
 Rate-limited to **5 failed attempts per `user_id`** and **100 failed attempts per client IP** (configurable via `LOGIN_IP_LIMIT`) within a 10-minute window (`429 Too Many Requests`).
 
 ### Request Body (JSON)
@@ -31,9 +33,12 @@ Rate-limited to **5 failed attempts per `user_id`** and **100 failed attempts pe
 {
   "access_token": "<jwt>",
   "role": "student",
-  "user_id": "<campus_reg_id>"
+  "user_id": "<campus_reg_id>",
+  "campus_id": "<campus_id>"
 }
 ```
+
+*(For cross-campus admins, `campus_id` is `null`.)*
 
 ### Error Responses
 * `401 Unauthorized`: `{"detail": "Invalid credentials"}` (same generic error whether user exists or not)
@@ -42,14 +47,14 @@ Rate-limited to **5 failed attempts per `user_id`** and **100 failed attempts pe
 ---
 
 ## 1. POST /api/v1/sos/trigger
-**Allowed role:** `student` only (`403` for `guard` or `admin`).  
-Student identity comes from the JWT `sub` claim. If `user_id` is included in the body and does not match the token, the request is rejected with `403 Forbidden`.
+**Allowed role:** `student` only (`403` for `guard`, `admin`, or an unassigned student without `campus_id`).  
+Student identity (`sub`) and campus (`campus_id`) come from the JWT. Searches `sanctuaries:<campus_id>` using the campus's `radius_m` and `min_radius_m` config, and dispatches FCM push alerts only to `guard`/`sanctuary_hub` responders of that campus. If `user_id` is included in the body and does not match the token, the request is rejected with `403 Forbidden`.
 
 ### Request Body (JSON)
 ```json
 {
-  "latitude": 26.846723,
-  "longitude": 80.946211,
+  "latitude": 10.000000,
+  "longitude": 10.000000,
   "timestamp": "2026-11-25T22:15:00Z",
   "battery_level": 74,
   "is_duress": false
@@ -64,11 +69,11 @@ Student identity comes from the JWT `sub` claim. If `user_id` is included in the
   "visual_otp_color": "#FFBF00",
   "visual_otp_code": "AMBER FALCON",
   "nearest_haven": {
-    "id": "SANC_01",
-    "name": "24/7 Library Desk",
+    "id": "CAMPUS_SANC_01",
+    "name": "Library Haven",
     "distance_m": 120.4,
-    "latitude": 26.847500,
-    "longitude": 80.946800
+    "latitude": 10.000900,
+    "longitude": 10.000600
   }
 }
 ```
@@ -99,7 +104,7 @@ Uploads rolling 30-second AAC `.m4a` audio chunks with SHA-256 integrity hash.
 ---
 
 ## 2b. GET /api/v1/sos/{incident_id}/audio
-**Allowed roles:** `guard`, `admin` (`401` unauthenticated, `403` for `student`, `404` if incident not found).  
+**Allowed roles:** `guard` (own campus incidents only; `403` for another campus), `admin` (all campuses). (`401` unauthenticated, `403` for `student`, `404` if incident not found).  
 Lists an incident's audio chunks with short-lived signed URLs (10-minute / 600s TTL) from the private `sos-audio` bucket.
 
 ### Response Body (JSON) — Status 200 OK
@@ -143,7 +148,7 @@ Verifies the submitted PIN in constant time against the student's hashed `real_p
 ---
 
 ## 4. GET /api/v1/sos/active
-**Allowed roles:** `guard`, `admin` (`403` for `student`).  
+**Allowed roles:** `guard` (scoped strictly to the guard's JWT `campus_id`), `admin` (all campuses, with optional `?campus_id=<id>` filter). (`403` for `student`, or if a `guard` requests another `?campus_id=`).  
 Polled by Campus Security Web Console.
 
 ### Response Body (JSON) — Status 200 OK
@@ -153,19 +158,20 @@ Polled by Campus Security Web Console.
     "incident_id": "INC_42",
     "user_id": "<student_id>",
     "user_name": "Student Name",
-    "latitude": 26.846723,
-    "longitude": 80.946211,
+    "campus_id": "<campus_id>",
+    "latitude": 10.000000,
+    "longitude": 10.000000,
     "battery_level": 74,
     "status": "ACTIVE",
     "is_duress": false,
     "visual_otp_color": "#FFBF00",
     "visual_otp_code": "AMBER FALCON",
     "nearest_haven": {
-      "id": "SANC_01",
-      "name": "24/7 Library Desk",
+      "id": "CAMPUS_SANC_01",
+      "name": "Library Haven",
       "distance_m": 120.4,
-      "latitude": 26.847500,
-      "longitude": 80.946800
+      "latitude": 10.000900,
+      "longitude": 10.000600
     },
     "created_at": "2026-11-25T22:15:00Z",
     "audio_evidence": [
@@ -206,5 +212,35 @@ Polled by Campus Security Web Console.
 ---
 
 ## 6. GET /api/v1/sanctuaries
-**Allowed roles:** `student`, `guard`, `admin` (any authenticated role).  
+**Allowed roles:** `student`, `guard` (returns sanctuaries for JWT `campus_id`; `403` on mismatched `?campus_id=`), `admin` (returns all active sanctuaries, or filtered by `?campus_id=<id>`).  
 Returns active verified Safe Havens.
+
+---
+
+## 7. GET /api/v1/campus/config
+**Allowed roles:** `student`, `guard` (returns JWT `campus_id` config; `403` on unassigned account or mismatched `?campus_id=`), `admin` (accepts optional `?campus_id=<id>`, or returns the admin's `campus_id` / first active campus).  
+Returns campus map center, perimeter radius, `min_radius_m` (`0.0` while donut geofence is disabled), and active sanctuaries for that campus. Returns `404 Not Found` if no campus has been seeded yet.
+
+### Response Body (JSON) — Status 200 OK
+```json
+{
+  "campus_id": "<campus_id>",
+  "name": "Campus Name",
+  "center_lat": 10.000000,
+  "center_lon": 10.000000,
+  "radius_m": 500.0,
+  "min_radius_m": 0.0,
+  "sanctuaries": [
+    {
+      "id": "CAMPUS_SANC_01",
+      "campus_id": "<campus_id>",
+      "name": "Library Haven",
+      "type": "study_hub",
+      "latitude": 10.000900,
+      "longitude": 10.000600,
+      "contact_phone": "+000000000001",
+      "is_active": true
+    }
+  ]
+}
+```

@@ -5,58 +5,6 @@ import 'package:asap_core/models.dart';
 class LocalGeoMath {
   static const double earthRadiusMeters = 6371000.0;
 
-  /// Fallback campus benchmark havens used if offline before the first API sync.
-  static const List<CachedSanctuary> defaultSeedSanctuaries = [
-    CachedSanctuary(
-      id: 'SANC_01',
-      name: '24/7 Library Desk',
-      type: 'study_hub',
-      latitude: 26.513200,
-      longitude: 80.233500,
-      contactPhone: '+919876543210',
-    ),
-    CachedSanctuary(
-      id: 'SANC_02',
-      name: 'Campus Health Center',
-      type: 'medical',
-      latitude: 26.511000,
-      longitude: 80.231500,
-      contactPhone: '+919876543211',
-    ),
-    CachedSanctuary(
-      id: 'SANC_03',
-      name: 'Night Canteen',
-      type: 'commercial',
-      latitude: 26.514500,
-      longitude: 80.234800,
-      contactPhone: '+919876543212',
-    ),
-    CachedSanctuary(
-      id: 'SANC_04',
-      name: 'Girls Hostel Security Booth',
-      type: 'security_post',
-      latitude: 26.515500,
-      longitude: 80.231000,
-      contactPhone: '+919876543213',
-    ),
-    CachedSanctuary(
-      id: 'SANC_05',
-      name: 'Boys Hostel Security Gate',
-      type: 'security_post',
-      latitude: 26.509000,
-      longitude: 80.236000,
-      contactPhone: '+919876543214',
-    ),
-    CachedSanctuary(
-      id: 'SANC_06',
-      name: 'Campus Main Gate Guardhouse',
-      type: 'security_post',
-      latitude: 26.518500,
-      longitude: 80.238000,
-      contactPhone: '+919876543215',
-    ),
-  ];
-
   static double _toRadians(double deg) => deg * math.pi / 180.0;
 
   /// Great-circle distance in meters using the Haversine formula.
@@ -79,7 +27,8 @@ class LocalGeoMath {
     return earthRadiusMeters * c;
   }
 
-  /// Offline Asymmetric Routing fallback: finds the nearest active haven within [maxRadiusM].
+  /// Offline Asymmetric Routing fallback: finds the nearest active haven within [maxRadiusM]
+  /// from the campus sanctuaries synced into local SQLite.
   static NearestHaven? findNearestHaven(
     double lat,
     double lon,

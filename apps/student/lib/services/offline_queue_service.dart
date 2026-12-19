@@ -103,15 +103,6 @@ class OfflineQueueService {
       },
     );
 
-    // Seed default sanctuaries on initial creation if table is empty
-    final count = Sqflite.firstIntValue(
-          await _db!.rawQuery('SELECT COUNT(*) FROM cached_sanctuaries'),
-        ) ??
-        0;
-    if (count == 0) {
-      await cacheSanctuaries(LocalGeoMath.defaultSeedSanctuaries);
-    }
-
     return _db!;
   }
 
@@ -123,6 +114,7 @@ class OfflineQueueService {
   Future<void> cacheSanctuaries(List<CachedSanctuary> sanctuaries) async {
     final db = await _database();
     final batch = db.batch();
+    batch.delete('cached_sanctuaries');
     for (final s in sanctuaries) {
       batch.insert(
         'cached_sanctuaries',
@@ -140,9 +132,6 @@ class OfflineQueueService {
       where: 'is_active = ?',
       whereArgs: [1],
     );
-    if (rows.isEmpty) {
-      return LocalGeoMath.defaultSeedSanctuaries;
-    }
     return rows.map(CachedSanctuary.fromDbMap).toList();
   }
 

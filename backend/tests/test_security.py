@@ -14,14 +14,11 @@ from backend.main import app
 def clean_state(monkeypatch):
     monkeypatch.setenv("ASAP_USE_LOCAL_MOCK", "1")
     monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
-    db.local_incidents_db.clear()
-    db.local_fcm_tokens.clear()
-    db.local_users_db.clear()
+    db.clear_local_mock_stores()
+    db.seed_mock_defaults()
     auth.login_rate_limiter.reset()
     yield
-    db.local_incidents_db.clear()
-    db.local_fcm_tokens.clear()
-    db.local_users_db.clear()
+    db.clear_local_mock_stores()
     auth.login_rate_limiter.reset()
 
 
@@ -33,6 +30,7 @@ def _seed_roles():
         campus_reg_id="STU_SEC",
         full_name="Security Student",
         role="student",
+        campus_id=db.MOCK_CAMPUS_ID,
         password_hash=auth.hash_secret("stu-sec-pass"),
         real_pin_hash=auth.hash_secret("4123"),
         duress_pin_hash=auth.hash_secret("8765"),
@@ -41,12 +39,14 @@ def _seed_roles():
         campus_reg_id="GRD_SEC",
         full_name="Security Guard",
         role="guard",
+        campus_id=db.MOCK_CAMPUS_ID,
         password_hash=auth.hash_secret("grd-sec-pass"),
     )
     db.upsert_user(
         campus_reg_id="ADM_SEC",
         full_name="Security Admin",
         role="admin",
+        campus_id=None,
         password_hash=auth.hash_secret("adm-sec-pass"),
     )
 
@@ -64,7 +64,7 @@ def _trigger_and_upload_chunk(stu_token: str) -> tuple[str, str]:
     hdr = {"Authorization": f"Bearer {stu_token}"}
     inc_id = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.5123, "longitude": 80.2329},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers=hdr,
     ).json()["incident_id"]
 
@@ -141,7 +141,7 @@ def test_legacy_public_url_rows_are_normalized_and_signed(monkeypatch):
 
     inc_id = client.post(
         "/api/v1/sos/trigger",
-        json={"latitude": 26.5123, "longitude": 80.2329},
+        json={"latitude": 10.0, "longitude": 10.0},
         headers={"Authorization": f"Bearer {stu_tok}"},
     ).json()["incident_id"]
 

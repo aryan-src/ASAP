@@ -2,12 +2,17 @@
 Seed 1 admin, 3 guards (GRD_01..GRD_03), and 2 students (STU_101, STU_102) into Supabase.
 
 Usage:
-    python -m backend.scripts.seed_users
+    SEED_CAMPUS_ID=lpu python -m backend.scripts.seed_users
+    python -m backend.scripts.seed_users --campus-id lpu
 
+Guards and students are assigned to SEED_CAMPUS_ID (must already be seeded via
+`python -m backend.scripts.seed_campus`). Admin remains cross-campus (`campus_id=None`)
+by default unless SEED_ADMIN_CAMPUS_ID is explicitly provided.
 Passwords and PINs are read from environment variables (or backend/.env).
-If any SEED_* variable is omitted, a random secret is generated and printed ONCE.
+If any SEED_* secret is omitted, a random secret is generated and printed ONCE.
 """
 
+import argparse
 import os
 import secrets
 import sys
@@ -15,6 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 from backend import auth, db
 from backend.env_loader import load_backend_env
+from backend.scripts.seed_campus import PlaceholderDataError, find_campus_placeholders
 
 
 def _read_or_generate_password(env_var: str) -> Tuple[str, bool]:
@@ -37,7 +43,10 @@ def _read_or_generate_pin(env_var: str, disallow: Optional[str] = None) -> Tuple
             return pin, True
 
 
-def seed_users() -> List[Dict[str, str]]:
+def seed_users(
+    campus_id: Optional[str] = None,
+    allow_placeholders: bool = False,
+) -> List[Dict[str, str]]:
     load_backend_env()
 
     if auth.is_test_mock_mode():
@@ -47,17 +56,74 @@ def seed_users() -> List[Dict[str, str]]:
             "Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY first."
         )
 
+    target_campus_id = (campus_id or os.getenv("SEED_CAMPUS_ID", "")).strip()
+    if not target_campus_id:
+        raise RuntimeError(
+            "SEED_CAMPUS_ID is required (e.g. SEED_CAMPUS_ID=lpu). "
+            "Set SEED_CAMPUS_ID or pass --campus-id."
+        )
+
+    campus = db.get_campus(target_campus_id)
+    if campus is None:
+        raise RuntimeError(
+            f"Campus '{target_campus_id}' does not exist in Supabase. "
+            f"Seed it first via: python -m backend.scripts.seed_campus --file backend/data/campuses/{target_campus_id}.json"
+        )
+
+    havens = list(db.get_sanctuaries_map(campus_id=target_campus_id, active_only=False).values())
+    placeholder_issues = find_campus_placeholders(
+        {**campus, "campus_id": target_campus_id},
+        havens,
+    )
+    if placeholder_issues and not allow_placeholders:
+        summary = "\n".join(f"  - {item}" for item in placeholder_issues)
+        raise PlaceholderDataError(
+            f"Refusing to seed users for campus '{target_campus_id}' because it still "
+            f"contains 0.0 or TODO placeholders:\n{summary}\n"
+            "Update the campus JSON and re-run seed_campus, or pass --allow-placeholders explicitly."
+        )
+
+    admin_campus_id = os.getenv("SEED_ADMIN_CAMPUS_ID", "").strip() or None
+    if admin_campus_id and admin_campus_id != target_campus_id:
+        if db.get_campus(admin_campus_id) is None:
+            raise RuntimeError(f"SEED_ADMIN_CAMPUS_ID '{admin_campus_id}' does not exist in Supabase.")
+
     generated_notice: List[Dict[str, str]] = []
 
     specs = [
-        {"campus_reg_id": "ADM_01", "full_name": "Campus Security Admin", "role": "admin", "pw_env": "SEED_ADMIN_PASSWORD"},
-        {"campus_reg_id": "GRD_01", "full_name": "Campus Guard 01", "role": "guard", "pw_env": "SEED_GRD_01_PASSWORD"},
-        {"campus_reg_id": "GRD_02", "full_name": "Campus Guard 02", "role": "guard", "pw_env": "SEED_GRD_02_PASSWORD"},
-        {"campus_reg_id": "GRD_03", "full_name": "Campus Guard 03", "role": "guard", "pw_env": "SEED_GRD_03_PASSWORD"},
+        {
+            "campus_reg_id": "ADM_01",
+            "full_name": "Campus Security Admin",
+            "role": "admin",
+            "campus_id": admin_campus_id,
+            "pw_env": "SEED_ADMIN_PASSWORD",
+        },
+        {
+            "campus_reg_id": "GRD_01",
+            "full_name": "Campus Guard 01",
+            "role": "guard",
+            "campus_id": target_campus_id,
+            "pw_env": "SEED_GRD_01_PASSWORD",
+        },
+        {
+            "campus_reg_id": "GRD_02",
+            "full_name": "Campus Guard 02",
+            "role": "guard",
+            "campus_id": target_campus_id,
+            "pw_env": "SEED_GRD_02_PASSWORD",
+        },
+        {
+            "campus_reg_id": "GRD_03",
+            "full_name": "Campus Guard 03",
+            "role": "guard",
+            "campus_id": target_campus_id,
+            "pw_env": "SEED_GRD_03_PASSWORD",
+        },
         {
             "campus_reg_id": "STU_101",
             "full_name": "Student 101",
             "role": "student",
+            "campus_id": target_campus_id,
             "pw_env": "SEED_STU_101_PASSWORD",
             "real_pin_env": "SEED_STU_101_REAL_PIN",
             "duress_pin_env": "SEED_STU_101_DURESS_PIN",
@@ -66,6 +132,7 @@ def seed_users() -> List[Dict[str, str]]:
             "campus_reg_id": "STU_102",
             "full_name": "Student 102",
             "role": "student",
+            "campus_id": target_campus_id,
             "pw_env": "SEED_STU_102_PASSWORD",
             "real_pin_env": "SEED_STU_102_REAL_PIN",
             "duress_pin_env": "SEED_STU_102_DURESS_PIN",
@@ -101,6 +168,7 @@ def seed_users() -> List[Dict[str, str]]:
             campus_reg_id=user_id,
             full_name=spec["full_name"],
             role=role,
+            campus_id=spec["campus_id"],
             password_hash=password_hash,
             real_pin_hash=real_pin_hash,
             duress_pin_hash=duress_pin_hash,
@@ -112,14 +180,36 @@ def seed_users() -> List[Dict[str, str]]:
     return generated_notice
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Provision seeded admin, guard, and student accounts for an ASAP campus."
+    )
+    parser.add_argument(
+        "--campus-id",
+        default=None,
+        help="Target campus ID for guards and students (defaults to SEED_CAMPUS_ID env var).",
+    )
+    parser.add_argument(
+        "--allow-placeholders",
+        action="store_true",
+        help="Allow seeding users even if the campus still uses 0.0/TODO placeholders.",
+    )
+    args = parser.parse_args(argv)
+
     try:
-        generated = seed_users()
+        generated = seed_users(
+            campus_id=args.campus_id,
+            allow_placeholders=args.allow_placeholders,
+        )
     except Exception as exc:
         print(f"[ASAP Seed] Error: {exc}", file=sys.stderr)
         return 1
 
-    print("[ASAP Seed] Seeded 1 admin (ADM_01), 3 guards (GRD_01..GRD_03), and 2 students (STU_101, STU_102).")
+    resolved_campus = (args.campus_id or os.getenv("SEED_CAMPUS_ID", "")).strip()
+    print(
+        f"[ASAP Seed] Seeded 1 cross-campus admin (ADM_01), 3 guards (GRD_01..GRD_03), "
+        f"and 2 students (STU_101, STU_102) for campus '{resolved_campus}'."
+    )
     if generated:
         print("[ASAP Seed] Generated random credentials for unset SEED_* variables (shown ONCE):")
         for entry in generated:
