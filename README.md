@@ -66,6 +66,9 @@ All cloud integrations run cleanly against synthetic in-memory fixtures ONLY whe
 | `JWT_SECRET` | Yes | HS256 JWT signing key (**at least 32 characters**). App refuses to start without it outside mock test mode. |
 | `SEED_CAMPUS_ID` | Seeding only | Target `campus_id` assigned to seeded guards and students by `python -m backend.scripts.seed_users`. |
 | `ALLOWED_ORIGINS` | Optional | Comma-separated CORS allowlist (defaults to same-origin only when unset). |
+| `SENTRY_DSN` | Recommended | Sentry DSN for backend error tracking (disabled when blank). Strict `before_send` scrubbing removes auth headers, bodies, tokens, PINs, audio links/paths, and precise coordinates. |
+| `SENTRY_ENVIRONMENT` | Optional | Sentry environment tag (defaults to `production` on Render, `development` locally). |
+| `SENTRY_TRACES_SAMPLE_RATE` | Optional | Defaults to `0.0` (errors only, no performance tracing overhead). |
 | `UPSTASH_REDIS_URL` | Recommended | `rediss://default:<password>@<endpoint>.upstash.io:6379`. Falls back to pure-Python Haversine if unset. |
 | `FIREBASE_CREDENTIALS_JSON` | Recommended (Cloud) | Full Firebase Service Account JSON string **or base64-encoded JSON string** (ideal for Render/cloud env vars). |
 | `FIREBASE_CREDENTIALS_PATH` | Optional (Local) | Local path to `firebase-service-account.json` (git-ignored) if not using `FIREBASE_CREDENTIALS_JSON`. |
@@ -120,12 +123,21 @@ flutter build apk --debug
 
 ---
 
-## Cloud Deploy on Render.com (Free Tier)
+## Cloud Deploy on Render.com (Singapore)
 
-1. Push this repository to GitHub (confirm `backend/.env`, `backend/firebase-service-account.json`, and `apps/student/android/app/google-services.json` do **not** appear in `git status`).
-2. In the [Render Dashboard](https://dashboard.render.com), click **New + -> Blueprint** and select your repo (`render.yaml` sets `pip install -r backend/requirements.txt` and `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`).
-3. Populate `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET` (>= 32 chars), `UPSTASH_REDIS_URL`, and `FIREBASE_CREDENTIALS_JSON`.
-4. Open `https://<your-app>.onrender.com/health` and `https://<your-app>.onrender.com/dashboard`.
+1. Push this repository to GitHub (confirm `backend/.env`, `backend/data/campuses/pw_lko_demo.json`, `backend/firebase-service-account.json`, and `apps/student/android/app/google-services.json` do **not** appear in `git status`).
+2. In the [Render Dashboard](https://dashboard.render.com), click **New + -> Blueprint** and select your repo. `render.yaml` configures:
+   - `region: singapore` (closest Render region to India)
+   - `plan: free` by default (switch to `starter`, ~\$7/month always-on, for a real campus pilot to eliminate the Free tier's 15-minute idle spin-down and 30–60s cold starts)
+   - `--workers 1 --proxy-headers` (single worker **required** so the in-memory login rate limiter stays consistent across requests)
+   - `healthCheckPath: /health` (zero-dependency liveness probe)
+3. Populate `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET` (>= 32 chars), `UPSTASH_REDIS_URL`, `FIREBASE_CREDENTIALS_JSON`, and `SENTRY_DSN`.
+4. Open `https://<your-app>.onrender.com/health`, `https://<your-app>.onrender.com/health/ready`, and `https://<your-app>.onrender.com/dashboard`.
+5. **Test Sentry Scrubbing:** Run `python -m backend.scripts.sentry_check` when `SENTRY_DSN` is set to confirm the single verification event arrives in Sentry with fake tokens, passwords, PINs, signed URLs, and coordinates replaced by `[Filtered]` (does nothing if `SENTRY_DSN` is empty).
+
+> **Important on Switching Regions in Render:** Render does **not** move an existing web service between regions. If you currently run a service in Oregon/US or EU and move to Singapore, you must create a **new Render service** in Singapore, which gives you a **new `https://<service>.onrender.com` URL**. Whenever that URL changes, update:
+> 1. The backend URL setting in **`apps/student`** and **`apps/guard`** (rebuilding any hardcoded/default URL in the apps and updating the URL field during testing).
+> 2. `ALLOWED_ORIGINS` (if serving an external frontend) and any external keep-warm pinger / uptime monitor pointing to `/health`.
 
 ---
 

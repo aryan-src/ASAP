@@ -920,3 +920,21 @@ def list_active_incidents(
         )
 
     return result
+
+
+def check_supabase_ready() -> str:
+    """
+    Lightweight readiness check for Supabase DB connectivity.
+    Returns coarse state ('mock', 'ok', or 'unavailable') without secrets or tracebacks.
+    """
+    if _is_test_mock_mode():
+        return "mock"
+    client = get_supabase_client()
+    if client is None:
+        return "unavailable"
+    try:
+        client.table("campuses").select("id").limit(1).execute()
+        return "ok"
+    except Exception as exc:
+        logger.warning("Readiness DB check failed (%s).", type(exc).__name__)
+        return "unavailable"

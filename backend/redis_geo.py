@@ -225,3 +225,20 @@ def find_nearby_sanctuaries_redis(
             min_radius_m=min_radius_m,
             sanctuaries=scoped_list,
         )
+
+
+def check_redis_ready() -> str:
+    """
+    Lightweight readiness check for Upstash Redis connectivity.
+    Returns coarse state ('mock', 'fallback', 'ok', or 'unavailable') without leaking URLs.
+    """
+    if _is_test_mock_mode():
+        return "mock"
+    client = get_redis_client()
+    if client is None:
+        return "fallback"
+    try:
+        return "ok" if bool(client.ping()) else "unavailable"
+    except Exception as exc:
+        logger.warning("Readiness Redis check failed (%s).", type(exc).__name__)
+        return "unavailable"

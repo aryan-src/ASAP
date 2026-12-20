@@ -298,6 +298,8 @@ CREATE TABLE incident_evidence (
 
 ## 6. API Specifications (REST, WebSocket, FCM)
 
+*Note (Step 6): The student app should call `GET /health` on launch to warm the server before any SOS trigger.*
+
 ### 6.1 Core Endpoints
 1. `POST /api/v1/sos/trigger`
    - **Payload:**

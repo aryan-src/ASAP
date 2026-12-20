@@ -12,7 +12,7 @@ All `/api/v1/...` endpoints except `POST /api/v1/auth/login` require an `Authori
 * Valid tokens lacking the required role, campus assignment, or resource ownership return **`403 Forbidden`**.
 * `campus_id` is embedded in the JWT on login. Changing a user's `campus_id` in the database applies at their next login.
 * `student` and `guard` accounts must be assigned a `campus_id` (enforced from the JWT, never from the request body). `admin` accounts are cross-campus (`campus_id: null`) by default.
-* `GET /health` and `GET /dashboard` remain public.
+* `GET /health`, `GET /health/ready`, and `GET /dashboard` remain public.
 
 ---
 
@@ -244,3 +244,23 @@ Returns campus map center, perimeter radius, `min_radius_m` (`0.0` while donut g
   ]
 }
 ```
+
+---
+
+## 8. GET /health and GET /health/ready
+Public liveness and readiness endpoints (no authentication required):
+
+* `GET /health` — Zero-dependency liveness probe (never calls Supabase or Redis). Used for Render's `healthCheckPath` and external keep-warm pingers. Returns `200 OK`:
+  ```json
+  {"status": "ASAP backend alive"}
+  ```
+* `GET /health/ready` — Dependency readiness probe cached for **10 seconds**, returning coarse status only (no stack traces, URLs, or credentials). Returns `200 OK` when ready (`database: ok` and `redis: ok | fallback`) or `503 Service Unavailable` when degraded:
+  ```json
+  {
+    "status": "ready",
+    "checks": {
+      "database": "ok",
+      "redis": "ok"
+    }
+  }
+  ```

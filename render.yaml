@@ -2,9 +2,13 @@ services:
   - type: web
     name: asap-campus-sos
     runtime: python
+    region: singapore
+    # Free tier (~$0/mo) spins down after 15 min idle (30-60s cold start).
+    # For a real campus pilot, switch plan to `starter` (~$7/mo, always-on).
     plan: free
     buildCommand: pip install --upgrade pip && pip install -r backend/requirements.txt
-    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    # Single worker REQUIRED so the in-memory login rate limiter stays consistent across requests.
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
@@ -21,3 +25,11 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         sync: false
+      - key: LOGIN_IP_LIMIT
+        value: "100"
+      - key: SENTRY_DSN
+        sync: false
+      - key: SENTRY_ENVIRONMENT
+        value: production
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.0"

@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import random
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from fastapi import (
@@ -20,9 +22,9 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-from backend import auth, db, fcm_service, redis_geo
+from backend import auth, db, fcm_service, observability, redis_geo
 from backend.schemas import (
     AudioSignedChunkResponse,
     AudioUploadResponse,
@@ -43,6 +45,20 @@ from backend.schemas import (
 DASHBOARD_HTML_PATH = Path(__file__).resolve().parent.parent / "web" / "console" / "index.html"
 
 logger = logging.getLogger(__name__)
+
+# Initialize Sentry backend error tracking (disabled cleanly when SENTRY_DSN is empty)
+observability.init_sentry()
+
+READINESS_CACHE_TTL_SECONDS = 10.0
+_readiness_lock = threading.Lock()
+_readiness_cache: Optional[Tuple[float, int, Dict[str, Any]]] = None
+
+
+def reset_readiness_cache() -> None:
+    """Clear cached /health/ready response (for isolated unit tests)."""
+    global _readiness_cache
+    with _readiness_lock:
+        _readiness_cache = None
 
 
 @asynccontextmanager
@@ -173,6 +189,44 @@ def generate_visual_otp():
 @app.get("/health", tags=["System"])
 def health_check():
     return {"status": "ASAP backend alive"}
+
+
+@app.get("/health/ready", tags=["System"])
+def readiness_check():
+    """
+    Lightweight readiness check reporting coarse DB & Redis status (cached ~10s).
+    Never exposes credentials, URLs, or exception tracebacks.
+    """
+    global _readiness_cache
+    now = time.monotonic()
+
+    with _readiness_lock:
+        if _readiness_cache is not None:
+            cached_at, cached_code, cached_body = _readiness_cache
+            if (now - cached_at) < READINESS_CACHE_TTL_SECONDS:
+                return JSONResponse(status_code=cached_code, content=cached_body)
+
+    db_state = db.check_supabase_ready()
+    redis_state = redis_geo.check_redis_ready()
+
+    if auth.is_test_mock_mode():
+        is_ready = True
+    else:
+        is_ready = db_state == "ok" and redis_state != "unavailable"
+
+    http_code = status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE
+    payload: Dict[str, Any] = {
+        "status": "ready" if is_ready else "degraded",
+        "checks": {
+            "database": db_state,
+            "redis": redis_state,
+        },
+    }
+
+    with _readiness_lock:
+        _readiness_cache = (time.monotonic(), http_code, payload)
+
+    return JSONResponse(status_code=http_code, content=payload)
 
 
 @app.post(
