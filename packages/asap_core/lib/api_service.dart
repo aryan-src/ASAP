@@ -457,6 +457,126 @@ class ApiService {
     }
   }
 
+  /// Unregisters the authenticated user's FCM token via `DELETE <baseUrl>/api/v1/users/fcm-token`.
+  static Future<void> unregisterFcmToken({
+    required String rawBaseUrl,
+    String? campusRegId,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final query = (campusRegId != null && campusRegId.trim().isNotEmpty)
+          ? '?campus_reg_id=${Uri.encodeQueryComponent(campusRegId.trim())}'
+          : '';
+      final headers = await _buildHeaders(authToken: authToken);
+      final response = await httpClient
+          .delete(
+            Uri.parse('$baseUrl/api/v1/users/fcm-token$query'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 6));
+
+      if (response.statusCode != 200) {
+        _throwForStatus(
+          response.statusCode,
+          response.body,
+          source: 'unregister_fcm',
+          fallbackPrefix: 'FCM unregister failed',
+        );
+      }
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Fetches active SOS incidents for the authenticated guard/admin via
+  /// `GET <baseUrl>/api/v1/sos/active`.
+  static Future<List<ActiveIncident>> fetchActiveIncidents(
+    String rawBaseUrl, {
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final headers = await _buildHeaders(authToken: authToken);
+      final response = await httpClient
+          .get(
+            Uri.parse('$baseUrl/api/v1/sos/active'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode == 200) {
+        final rawList = jsonDecode(response.body) as List<dynamic>;
+        return rawList
+            .map((e) => ActiveIncident.fromJson(e as Map<String, dynamic>))
+            .toList();
+      }
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'active_incidents',
+        fallbackPrefix: 'Active incidents fetch failed',
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Lists short-lived signed URLs for an incident's audio evidence via
+  /// `GET <baseUrl>/api/v1/sos/<incidentId>/audio`.
+  static Future<List<AudioSignedChunk>> fetchIncidentAudio(
+    String rawBaseUrl, {
+    required String incidentId,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final headers = await _buildHeaders(authToken: authToken);
+      final response = await httpClient
+          .get(
+            Uri.parse('$baseUrl/api/v1/sos/$incidentId/audio'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode == 200) {
+        final nowUtc = DateTime.now().toUtc();
+        final rawList = jsonDecode(response.body) as List<dynamic>;
+        return rawList
+            .map(
+              (e) => AudioSignedChunk.fromJson(
+                e as Map<String, dynamic>,
+                fetchedAtUtc: nowUtc,
+              ),
+            )
+            .toList();
+      }
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'incident_audio',
+        fallbackPrefix: 'Audio evidence fetch failed',
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
   /// Fetches active Safe Havens from `GET <baseUrl>/api/v1/sanctuaries` for offline caching.
   static Future<List<CachedSanctuary>> fetchSanctuaries(
     String baseUrl, {

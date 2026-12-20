@@ -322,3 +322,297 @@ class PinVerifyResult {
     return PinVerifyResult(action: json['action'] as String);
   }
 }
+
+/// Formats location staleness consistently across Guard UI and alerts without
+/// ever exposing raw latitude/longitude coordinates.
+String formatLocationStatusSummary({
+  required String locationStatus,
+  int? locationAgeSeconds,
+}) {
+  if (locationStatus == SosLocationFix.sourceUnavailable) {
+    return 'GPS unavailable';
+  }
+  if (locationStatus == 'stale') {
+    if (locationAgeSeconds == null || locationAgeSeconds < 0) {
+      return 'Stale GPS';
+    }
+    if (locationAgeSeconds < 60) {
+      return 'Stale GPS (${locationAgeSeconds}s old)';
+    }
+    if (locationAgeSeconds < 3600) {
+      final mins = (locationAgeSeconds / 60).round().clamp(1, 59);
+      return 'Stale GPS (${mins}m old)';
+    }
+    final hours = (locationAgeSeconds / 3600).floor();
+    return 'Stale GPS (${hours}h old)';
+  }
+  return 'Live GPS';
+}
+
+class IncidentAudioEvidenceItem {
+  final int chunkIndex;
+  final String storagePath;
+  final String sha256Hash;
+  final bool hashVerified;
+  final String recordedAt;
+
+  const IncidentAudioEvidenceItem({
+    required this.chunkIndex,
+    required this.storagePath,
+    required this.sha256Hash,
+    required this.hashVerified,
+    required this.recordedAt,
+  });
+
+  factory IncidentAudioEvidenceItem.fromJson(Map<String, dynamic> json) {
+    return IncidentAudioEvidenceItem(
+      chunkIndex: (json['chunk_index'] as num).toInt(),
+      storagePath: (json['storage_path'] as String?) ?? '',
+      sha256Hash: (json['sha256_hash'] as String?) ?? '',
+      hashVerified: (json['hash_verified'] as bool?) ?? false,
+      recordedAt: (json['recorded_at'] as String?) ?? '',
+    );
+  }
+}
+
+class AudioSignedChunk {
+  final int chunkIndex;
+  final String storagePath;
+  final String signedUrl;
+  final int expiresIn;
+  final String sha256Hash;
+  final bool hashVerified;
+  final String recordedAt;
+  final DateTime fetchedAtUtc;
+
+  const AudioSignedChunk({
+    required this.chunkIndex,
+    required this.storagePath,
+    required this.signedUrl,
+    required this.expiresIn,
+    required this.sha256Hash,
+    required this.hashVerified,
+    required this.recordedAt,
+    required this.fetchedAtUtc,
+  });
+
+  factory AudioSignedChunk.fromJson(
+    Map<String, dynamic> json, {
+    DateTime? fetchedAtUtc,
+  }) {
+    return AudioSignedChunk(
+      chunkIndex: (json['chunk_index'] as num).toInt(),
+      storagePath: (json['storage_path'] as String?) ?? '',
+      signedUrl: (json['signed_url'] as String?) ?? '',
+      expiresIn: (json['expires_in'] as num?)?.toInt() ?? 600,
+      sha256Hash: (json['sha256_hash'] as String?) ?? '',
+      hashVerified: (json['hash_verified'] as bool?) ?? false,
+      recordedAt: (json['recorded_at'] as String?) ?? '',
+      fetchedAtUtc: (fetchedAtUtc ?? DateTime.now().toUtc()),
+    );
+  }
+
+  bool isExpiredOrExpiring({
+    DateTime? nowUtc,
+    Duration safetyMargin = const Duration(seconds: 60),
+  }) {
+    if (signedUrl.trim().isEmpty) return true;
+    final now = (nowUtc ?? DateTime.now()).toUtc();
+    final ttlSeconds = expiresIn > 0 ? expiresIn : 600;
+    final effectiveMargin =
+        safetyMargin.inSeconds >= ttlSeconds ? Duration.zero : safetyMargin;
+    return now.difference(fetchedAtUtc) >=
+        Duration(seconds: ttlSeconds) - effectiveMargin;
+  }
+
+  AudioSignedChunk copyWith({
+    DateTime? fetchedAtUtc,
+  }) {
+    return AudioSignedChunk(
+      chunkIndex: chunkIndex,
+      storagePath: storagePath,
+      signedUrl: signedUrl,
+      expiresIn: expiresIn,
+      sha256Hash: sha256Hash,
+      hashVerified: hashVerified,
+      recordedAt: recordedAt,
+      fetchedAtUtc: fetchedAtUtc ?? this.fetchedAtUtc,
+    );
+  }
+}
+
+class ActiveIncident {
+  final String incidentId;
+  final String userId;
+  final String? userName;
+  final String? campusId;
+  final double? latitude;
+  final double? longitude;
+  final String locationStatus;
+  final String? locationSource;
+  final int? locationAgeSeconds;
+  final double? locationAccuracyM;
+  final int? batteryLevel;
+  final String status;
+  final bool isDuress;
+  final String visualOtpColor;
+  final String visualOtpCode;
+  final NearestHaven? nearestHaven;
+  final String createdAt;
+  final List<IncidentAudioEvidenceItem> audioEvidence;
+
+  const ActiveIncident({
+    required this.incidentId,
+    required this.userId,
+    this.userName,
+    this.campusId,
+    this.latitude,
+    this.longitude,
+    this.locationStatus = SosLocationFix.sourceLive,
+    this.locationSource,
+    this.locationAgeSeconds,
+    this.locationAccuracyM,
+    this.batteryLevel,
+    required this.status,
+    required this.isDuress,
+    required this.visualOtpColor,
+    required this.visualOtpCode,
+    this.nearestHaven,
+    required this.createdAt,
+    this.audioEvidence = const <IncidentAudioEvidenceItem>[],
+  });
+
+  bool get hasUsableCoordinates =>
+      locationStatus != SosLocationFix.sourceUnavailable &&
+      latitude != null &&
+      longitude != null &&
+      latitude!.isFinite &&
+      longitude!.isFinite &&
+      !(latitude == 0.0 && longitude == 0.0);
+
+  String get locationSummaryText => formatLocationStatusSummary(
+        locationStatus: locationStatus,
+        locationAgeSeconds: locationAgeSeconds,
+      );
+
+  factory ActiveIncident.fromJson(Map<String, dynamic> json) {
+    final havenJson = json['nearest_haven'] as Map<String, dynamic>?;
+    final rawAudio =
+        (json['audio_evidence'] as List<dynamic>?) ?? const <dynamic>[];
+    final rawStatus = (json['location_status'] as String?) ??
+        SosLocationFix.sourceUnavailable;
+    final normalizedStatus =
+        (rawStatus == 'live' || rawStatus == 'stale' || rawStatus == 'unavailable')
+            ? rawStatus
+            : SosLocationFix.sourceUnavailable;
+    return ActiveIncident(
+      incidentId: json['incident_id'] as String,
+      userId: json['user_id'] as String,
+      userName: json['user_name'] as String?,
+      campusId: json['campus_id'] as String?,
+      latitude: (json['latitude'] as num?)?.toDouble(),
+      longitude: (json['longitude'] as num?)?.toDouble(),
+      locationStatus: normalizedStatus,
+      locationSource: json['location_source'] as String?,
+      locationAgeSeconds: (json['location_age_seconds'] as num?)?.toInt(),
+      locationAccuracyM: (json['location_accuracy_m'] as num?)?.toDouble(),
+      batteryLevel: (json['battery_level'] as num?)?.toInt(),
+      status: (json['status'] as String?) ?? 'ACTIVE',
+      isDuress: (json['is_duress'] as bool?) ?? false,
+      visualOtpColor: (json['visual_otp_color'] as String?) ?? '#FFBF00',
+      visualOtpCode: (json['visual_otp_code'] as String?) ?? '',
+      nearestHaven:
+          havenJson != null ? NearestHaven.fromJson(havenJson) : null,
+      createdAt: (json['created_at'] as String?) ?? '',
+      audioEvidence: rawAudio
+          .map((e) =>
+              IncidentAudioEvidenceItem.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+/// Safe, non-coordinate representation of an incoming SOS FCM `data` payload.
+/// Deliberately omits raw `latitude`/`longitude` strings so alerts and tray
+/// notifications never leak precise coordinates.
+class GuardPushAlert {
+  final String type;
+  final String incidentId;
+  final String studentId;
+  final String visualOtpCode;
+  final String visualOtpColor;
+  final String nearestHavenName;
+  final String locationStatus;
+  final int? locationAgeSeconds;
+  final bool isDuress;
+
+  const GuardPushAlert({
+    required this.type,
+    required this.incidentId,
+    required this.studentId,
+    required this.visualOtpCode,
+    required this.visualOtpColor,
+    required this.nearestHavenName,
+    required this.locationStatus,
+    this.locationAgeSeconds,
+    required this.isDuress,
+  });
+
+  static GuardPushAlert? tryParse(Map<String, dynamic> data) {
+    final type = data['type']?.toString().trim() ?? '';
+    final incidentId = data['incident_id']?.toString().trim() ?? '';
+    if (type != 'ASAP_SOS' || incidentId.isEmpty) {
+      return null;
+    }
+
+    final rawStatus = data['location_status']?.toString().trim() ?? '';
+    final normalizedStatus =
+        (rawStatus == 'live' || rawStatus == 'stale' || rawStatus == 'unavailable')
+            ? rawStatus
+            : SosLocationFix.sourceUnavailable;
+
+    final rawAge = data['location_age_seconds']?.toString().trim() ?? '';
+    final parsedAge = rawAge.isNotEmpty ? int.tryParse(rawAge) : null;
+
+    // Strip any backend parenthetical location suffix from nearest_haven_name
+    // so UI & notification format location status cleanly once without duplication.
+    final rawHaven = data['nearest_haven_name']?.toString().trim() ?? '';
+    final cleanHaven = rawHaven
+        .replaceAll(
+          RegExp(
+            r'\s*\((?:location unavailable|stale location (?:\([^)]*\)|[^)])*)\)\s*$',
+          ),
+          '',
+        )
+        .trim();
+
+    return GuardPushAlert(
+      type: type,
+      incidentId: incidentId,
+      studentId: data['student_id']?.toString().trim() ?? 'Unknown student',
+      visualOtpCode: data['visual_otp_code']?.toString().trim() ?? '',
+      visualOtpColor: data['visual_otp_color']?.toString().trim() ?? '#FFBF00',
+      nearestHavenName: cleanHaven,
+      locationStatus: normalizedStatus,
+      locationAgeSeconds: parsedAge,
+      isDuress: data['is_duress']?.toString().toLowerCase() == 'true',
+    );
+  }
+
+  String get locationStatusText => formatLocationStatusSummary(
+        locationStatus: locationStatus,
+        locationAgeSeconds: locationAgeSeconds,
+      );
+
+  String get notificationTitle =>
+      isDuress ? 'DURESS SOS: $studentId' : 'SOS Alert: $studentId';
+
+  /// Summarizes nearest Safe Haven and location status text only (never raw lat/lon).
+  String get notificationBody {
+    final havenText = locationStatus == SosLocationFix.sourceUnavailable ||
+            nearestHavenName.isEmpty
+        ? 'Nearest Safe Haven: Unavailable'
+        : 'Nearest Safe Haven: $nearestHavenName';
+    return '$havenText • $locationStatusText';
+  }
+}

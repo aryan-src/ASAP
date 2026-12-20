@@ -475,4 +475,231 @@ void main() {
     expect(sentBodies[2]['location_accuracy_m'], 34.5);
     expect(sentBodies[2]['location_age_seconds'], 120);
   });
+
+  test('ActiveIncident, AudioSignedChunk expiry, and GuardPushAlert hide raw coords',
+      () {
+    final live = ActiveIncident.fromJson({
+      'incident_id': 'INC_LIVE_1',
+      'user_id': 'STU_101',
+      'user_name': 'Student 101',
+      'campus_id': 'pw_lko_demo',
+      'latitude': 26.7841,
+      'longitude': 80.9920,
+      'location_status': 'live',
+      'location_age_seconds': 3,
+      'location_accuracy_m': 8.2,
+      'battery_level': 64,
+      'status': 'ACTIVE',
+      'is_duress': false,
+      'visual_otp_color': '#FFBF00',
+      'visual_otp_code': 'AMBER FALCON',
+      'nearest_haven': {
+        'id': 'SANC_01',
+        'name': 'Lulu Mall',
+        'distance_m': 110.5,
+        'latitude': 26.7843,
+        'longitude': 80.9915,
+      },
+      'created_at': '2026-12-20T10:00:00Z',
+      'audio_evidence': [
+        {
+          'chunk_index': 1,
+          'storage_path': 'INC_LIVE_1_chunk_1.m4a',
+          'sha256_hash': 'abc123',
+          'hash_verified': true,
+          'recorded_at': '2026-12-20T10:00:15Z',
+        },
+      ],
+    });
+    expect(live.hasUsableCoordinates, isTrue);
+    expect(live.locationSummaryText, 'Live GPS');
+    expect(live.audioEvidence.single.chunkIndex, 1);
+
+    final stale = ActiveIncident.fromJson({
+      'incident_id': 'INC_STALE_1',
+      'user_id': 'STU_102',
+      'latitude': 26.78,
+      'longitude': 80.99,
+      'location_status': 'stale',
+      'location_age_seconds': 185,
+      'status': 'ACTIVE',
+      'is_duress': true,
+      'visual_otp_color': '#38BDF8',
+      'visual_otp_code': 'COBALT SHIELD',
+      'created_at': '2026-12-20T10:01:00Z',
+    });
+    expect(stale.hasUsableCoordinates, isTrue);
+    expect(stale.locationSummaryText, 'Stale GPS (3m old)');
+    expect(stale.isDuress, isTrue);
+
+    final unavailable = ActiveIncident.fromJson({
+      'incident_id': 'INC_NONE_1',
+      'user_id': 'STU_103',
+      'latitude': null,
+      'longitude': null,
+      'location_status': 'unavailable',
+      'status': 'ACTIVE',
+      'is_duress': false,
+      'visual_otp_color': '#EF4444',
+      'visual_otp_code': 'CRIMSON BEACON',
+      'created_at': '2026-12-20T10:02:00Z',
+    });
+    expect(unavailable.hasUsableCoordinates, isFalse);
+    expect(unavailable.locationSummaryText, 'GPS unavailable');
+
+    final fetchedAt = DateTime.utc(2026, 12, 20, 10, 0, 0);
+    final chunk = AudioSignedChunk.fromJson(
+      {
+        'chunk_index': 1,
+        'storage_path': 'INC_LIVE_1_chunk_1.m4a',
+        'signed_url': 'https://signed.example/audio.m4a?token=secret',
+        'expires_in': 600,
+        'sha256_hash': 'hash',
+        'hash_verified': true,
+        'recorded_at': '2026-12-20T10:00:15Z',
+      },
+      fetchedAtUtc: fetchedAt,
+    );
+    expect(
+      chunk.isExpiredOrExpiring(
+        nowUtc: fetchedAt.add(const Duration(minutes: 8)),
+      ),
+      isFalse,
+    );
+    expect(
+      chunk.isExpiredOrExpiring(
+        nowUtc: fetchedAt.add(const Duration(minutes: 9)),
+      ),
+      isTrue,
+    );
+
+    final push = GuardPushAlert.tryParse({
+      'type': 'ASAP_SOS',
+      'incident_id': 'INC_PUSH_1',
+      'student_id': 'STU_101',
+      'nearest_haven_name': 'Lulu Mall (stale location (3m old))',
+      'latitude': '26.784113',
+      'longitude': '80.992029',
+      'location_status': 'stale',
+      'location_age_seconds': '180',
+      'is_duress': 'true',
+    });
+    expect(push, isNotNull);
+    expect(push!.notificationTitle, 'DURESS SOS: STU_101');
+    expect(
+      push.notificationBody,
+      'Nearest Safe Haven: Lulu Mall • Stale GPS (3m old)',
+    );
+    expect(push.notificationBody, isNot(contains('26.784113')));
+    expect(push.notificationBody, isNot(contains('80.992029')));
+  });
+
+  test('ApiService fetches active incidents, audio signed chunks, and unregisters FCM',
+      () async {
+    final unauthorizedCalls = <String>[];
+    ApiService.tokenProvider = () async => 'guard_jwt_token';
+    ApiService.onUnauthorized = (src) => unauthorizedCalls.add(src);
+    addTearDown(() {
+      ApiService.tokenProvider = null;
+      ApiService.onUnauthorized = null;
+    });
+
+    final requests = <String>[];
+    final mockClient = MockClient((request) async {
+      requests.add('${request.method} ${request.url.path}');
+      expect(request.headers['Authorization'], 'Bearer guard_jwt_token');
+
+      if (request.method == 'GET' && request.url.path == '/api/v1/sos/active') {
+        return http.Response(
+          jsonEncode([
+            {
+              'incident_id': 'INC_G_1',
+              'user_id': 'STU_101',
+              'location_status': 'live',
+              'latitude': 26.7841,
+              'longitude': 80.9920,
+              'status': 'ACTIVE',
+              'is_duress': false,
+              'visual_otp_color': '#FFBF00',
+              'visual_otp_code': 'AMBER FALCON',
+              'created_at': '2026-12-20T10:00:00Z',
+              'audio_evidence': [],
+            }
+          ]),
+          200,
+        );
+      }
+      if (request.method == 'GET' &&
+          request.url.path == '/api/v1/sos/INC_G_1/audio') {
+        return http.Response(
+          jsonEncode([
+            {
+              'chunk_index': 1,
+              'storage_path': 'INC_G_1_chunk_1.m4a',
+              'signed_url': 'https://signed.example/INC_G_1_chunk_1.m4a',
+              'expires_in': 600,
+              'sha256_hash': 'deadbeef',
+              'hash_verified': true,
+              'recorded_at': '2026-12-20T10:00:20Z',
+            }
+          ]),
+          200,
+        );
+      }
+      if (request.method == 'DELETE' &&
+          request.url.path == '/api/v1/users/fcm-token') {
+        return http.Response(
+          jsonEncode({
+            'status': 'unregistered',
+            'campus_reg_id': 'GRD_01',
+            'role': 'guard',
+          }),
+          200,
+        );
+      }
+      if (request.method == 'GET' &&
+          request.url.path == '/api/v1/sos/INC_401/audio') {
+        return http.Response(jsonEncode({'detail': 'Expired'}), 401);
+      }
+      return http.Response('Not found', 404);
+    });
+
+    final incidents = await ApiService.fetchActiveIncidents(
+      'https://example.com',
+      client: mockClient,
+    );
+    expect(incidents, hasLength(1));
+    expect(incidents.single.incidentId, 'INC_G_1');
+
+    final chunks = await ApiService.fetchIncidentAudio(
+      'https://example.com',
+      incidentId: 'INC_G_1',
+      client: mockClient,
+    );
+    expect(chunks, hasLength(1));
+    expect(chunks.single.signedUrl, 'https://signed.example/INC_G_1_chunk_1.m4a');
+
+    await ApiService.unregisterFcmToken(
+      rawBaseUrl: 'https://example.com',
+      client: mockClient,
+    );
+    expect(
+      requests,
+      containsAllInOrder([
+        'GET /api/v1/sos/active',
+        'GET /api/v1/sos/INC_G_1/audio',
+        'DELETE /api/v1/users/fcm-token',
+      ]),
+    );
+
+    await expectLater(
+      () => ApiService.fetchIncidentAudio(
+        'https://example.com',
+        incidentId: 'INC_401',
+        client: mockClient,
+      ),
+      throwsA(isA<ApiUnauthorizedException>()),
+    );
+    expect(unauthorizedCalls, ['incident_audio']);
+  });
 }
