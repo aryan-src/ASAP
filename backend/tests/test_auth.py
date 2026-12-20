@@ -17,9 +17,11 @@ def clean_state(monkeypatch):
     db.clear_local_mock_stores()
     db.seed_mock_defaults()
     auth.login_rate_limiter.reset()
+    auth.pin_rate_limiter.reset()
     yield
     db.clear_local_mock_stores()
     auth.login_rate_limiter.reset()
+    auth.pin_rate_limiter.reset()
 
 
 client = TestClient(app)
@@ -170,8 +172,9 @@ def test_expired_and_tampered_tokens_return_401():
     )
 
 
-def test_jwt_claims_and_12h_expiry():
+def test_jwt_claims_and_role_based_expiry(monkeypatch):
     _provision_users()
+    monkeypatch.delenv("STUDENT_TOKEN_TTL_HOURS", raising=False)
     resp = client.post(
         "/api/v1/auth/login",
         json={"user_id": "STU_A", "password": "pass-stu-a"},
@@ -186,7 +189,23 @@ def test_jwt_claims_and_12h_expiry():
     assert claims["sub"] == "STU_A"
     assert claims["role"] == "student"
     assert claims["campus_id"] == db.MOCK_CAMPUS_ID
-    assert claims["exp"] - claims["iat"] == 12 * 3600
+    assert claims["exp"] - claims["iat"] == 336 * 3600
+
+    # Custom STUDENT_TOKEN_TTL_HOURS overrides student expiry while keeping guard/admin at 12h
+    monkeypatch.setenv("STUDENT_TOKEN_TTL_HOURS", "48")
+    stu_custom = client.post(
+        "/api/v1/auth/login",
+        json={"user_id": "STU_A", "password": "pass-stu-a"},
+    ).json()["access_token"]
+    assert auth.decode_access_token(stu_custom)["exp"] - auth.decode_access_token(stu_custom)["iat"] == 48 * 3600
+
+    for uid, pw in (("GRD_A", "pass-grd-a"), ("ADM_A", "pass-adm-a")):
+        tok = client.post(
+            "/api/v1/auth/login",
+            json={"user_id": uid, "password": pw},
+        ).json()["access_token"]
+        dec = auth.decode_access_token(tok)
+        assert dec["exp"] - dec["iat"] == 12 * 3600
 
 
 def test_rbac_student_forbidden_on_guard_admin_and_vice_versa():
@@ -486,6 +505,79 @@ def test_jwt_secret_enforced_when_not_in_mock_mode(monkeypatch):
 
     monkeypatch.setenv("JWT_SECRET", "valid-secret-that-is-32-chars-ok")
     assert len(auth.get_jwt_secret()) == 32
+
+
+def test_verify_pin_endpoint_and_shared_pin_rate_limit():
+    _provision_users()
+    stu_a_hdr = _auth_header("STU_A", "pass-stu-a")
+    stu_b_hdr = _auth_header("STU_B", "pass-stu-b")
+    grd_hdr = _auth_header("GRD_A", "pass-grd-a")
+    adm_hdr = _auth_header("ADM_A", "pass-adm-a")
+
+    # Requires authentication & student role only
+    assert client.post("/api/v1/auth/verify-pin", json={"pin": "3141"}).status_code == 401
+    assert client.post("/api/v1/auth/verify-pin", json={"pin": "3141"}, headers=grd_hdr).status_code == 403
+    assert client.post("/api/v1/auth/verify-pin", json={"pin": "3141"}, headers=adm_hdr).status_code == 403
+
+    # Real PIN vs Duress PIN vs Wrong PIN
+    real_resp = client.post("/api/v1/auth/verify-pin", json={"pin": "3141"}, headers=stu_a_hdr)
+    assert real_resp.status_code == 200
+    assert real_resp.json() == {"action": "STOP_ALL"}
+
+    duress_resp = client.post("/api/v1/auth/verify-pin", json={"pin": "8642"}, headers=stu_a_hdr)
+    assert duress_resp.status_code == 200
+    assert duress_resp.json() == {"action": "FAKE_CANCEL_CONTINUE_SILENTLY"}
+
+    wrong_resp = client.post("/api/v1/auth/verify-pin", json={"pin": "0000"}, headers=stu_a_hdr)
+    assert wrong_resp.status_code == 403
+    assert wrong_resp.json() == {"detail": "Invalid PIN"}
+
+    # Success resets failure counter before limit
+    assert (
+        client.post("/api/v1/auth/verify-pin", json={"pin": "3141"}, headers=stu_a_hdr).status_code
+        == 200
+    )
+
+    # Shared limiter across verify-pin and cancel: 5 wrong attempts -> 6th blocked with 429 even for valid PIN
+    inc_id = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 10.0, "longitude": 10.0},
+        headers=stu_a_hdr,
+    ).json()["incident_id"]
+
+    for idx in range(3):
+        r = client.post("/api/v1/auth/verify-pin", json={"pin": f"900{idx}"}, headers=stu_a_hdr)
+        assert r.status_code == 403
+        assert r.json() == {"detail": "Invalid PIN"}
+
+    for idx in range(2):
+        r = client.post(
+            f"/api/v1/sos/{inc_id}/cancel",
+            json={"pin": f"800{idx}"},
+            headers=stu_a_hdr,
+        )
+        assert r.status_code == 403
+        assert r.json() == {"detail": "Invalid PIN"}
+
+    locked_verify = client.post("/api/v1/auth/verify-pin", json={"pin": "3141"}, headers=stu_a_hdr)
+    assert locked_verify.status_code == 429
+    assert "Retry-After" in locked_verify.headers
+
+    locked_cancel_real = client.post(
+        f"/api/v1/sos/{inc_id}/cancel", json={"pin": "3141"}, headers=stu_a_hdr
+    )
+    assert locked_cancel_real.status_code == 429
+
+    locked_cancel_duress = client.post(
+        f"/api/v1/sos/{inc_id}/cancel", json={"pin": "8642"}, headers=stu_a_hdr
+    )
+    assert locked_cancel_duress.status_code == 429
+
+    # Different student stays unaffected
+    assert (
+        client.post("/api/v1/auth/verify-pin", json={"pin": "2718"}, headers=stu_b_hdr).status_code
+        == 200
+    )
 
 
 def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):

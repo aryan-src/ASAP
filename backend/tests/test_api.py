@@ -48,9 +48,11 @@ def clean_db(monkeypatch):
     db.clear_local_mock_stores()
     db.seed_mock_defaults()
     auth.login_rate_limiter.reset()
+    auth.pin_rate_limiter.reset()
     yield
     db.clear_local_mock_stores()
     auth.login_rate_limiter.reset()
+    auth.pin_rate_limiter.reset()
 
 
 client = TestClient(app)

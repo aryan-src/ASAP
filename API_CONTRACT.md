@@ -6,7 +6,7 @@
 
 ## Authentication & Authorization
 
-All `/api/v1/...` endpoints except `POST /api/v1/auth/login` require an `Authorization: Bearer <access_token>` header containing an HS256 JWT issued by `/api/v1/auth/login` (valid for 12 hours).
+All `/api/v1/...` endpoints except `POST /api/v1/auth/login` require an `Authorization: Bearer <access_token>` header containing an HS256 JWT issued by `/api/v1/auth/login` (valid for `STUDENT_TOKEN_TTL_HOURS`, default `336` hours / 14 days for `student`; `12` hours for `guard` and `admin`).
 
 * Missing, malformed, invalid, or expired tokens return **`401 Unauthorized`**.
 * Valid tokens lacking the required role, campus assignment, or resource ownership return **`403 Forbidden`**.
@@ -17,7 +17,7 @@ All `/api/v1/...` endpoints except `POST /api/v1/auth/login` require an `Authori
 ---
 
 ## 0. POST /api/v1/auth/login
-Authenticates a seeded user (`student`, `guard`, or `admin`) and issues a 12-hour HS256 Bearer JWT carrying `sub`, `role`, `campus_id`, `iat`, and `exp`.  
+Authenticates a seeded user (`student`, `guard`, or `admin`) and issues an HS256 Bearer JWT carrying `sub`, `role`, `campus_id`, `iat`, and `exp` (TTL: `STUDENT_TOKEN_TTL_HOURS`, default `336` hours / 14 days for `student`; `12` hours for `guard` and `admin`).  
 Rate-limited to **5 failed attempts per `user_id`** and **100 failed attempts per client IP** (configurable via `LOGIN_IP_LIMIT`) within a 10-minute window (`429 Too Many Requests`).
 
 ### Request Body (JSON)
@@ -43,6 +43,25 @@ Rate-limited to **5 failed attempts per `user_id`** and **100 failed attempts pe
 ### Error Responses
 * `401 Unauthorized`: `{"detail": "Invalid credentials"}` (same generic error whether user exists or not)
 * `429 Too Many Requests`: `{"detail": "Too many failed login attempts. Please try again later."}`
+
+---
+
+## 0b. POST /api/v1/auth/verify-pin
+**Allowed role:** `student` only (`403` for `guard` or `admin`).  
+Verifies the student's deactivation/duress PIN in constant time against hashed `real_pin_hash` and `duress_pin_hash` **without mutating any incident** (used when cancelling an offline/queued SOS before it has a `server_incident_id`). Shares a per-student **5 wrong attempts per 10-minute window** rate limiter (`429 Too Many Requests`) with `POST /api/v1/sos/{incident_id}/cancel`. Failed attempts never reveal whether a duress PIN exists or matched.
+
+### Request Body (JSON)
+```json
+{
+  "pin": "<student_pin>"
+}
+```
+
+### Response Scenarios
+* **Real Deactivation PIN (`200 OK`):** `{"action": "STOP_ALL"}`
+* **Duress PIN (`200 OK`):** `{"action": "FAKE_CANCEL_CONTINUE_SILENTLY"}`
+* **Wrong PIN (`403 Forbidden`):** `{"detail": "Invalid PIN"}`
+* **Rate-limited (`429 Too Many Requests`):** `{"detail": "Too many failed PIN attempts. Please try again later."}`
 
 ---
 
@@ -126,7 +145,7 @@ Lists an incident's audio chunks with short-lived signed URLs (10-minute / 600s 
 
 ## 3. POST /api/v1/sos/{incident_id}/cancel
 **Allowed role:** `student` only (`403` for `guard` or `admin`, if the incident belongs to another student, or if a supplied `user_id` mismatches the token).  
-Verifies the submitted PIN in constant time against the student's hashed `real_pin_hash` and `duress_pin_hash` provisioned by the seed script.
+Verifies the submitted PIN in constant time against the student's hashed `real_pin_hash` and `duress_pin_hash` provisioned by the seed script. Shares the per-student **5 wrong attempts per 10-minute window** rate limiter (`429`) with `POST /api/v1/auth/verify-pin`.
 
 ### Request Body (JSON)
 ```json
@@ -144,6 +163,8 @@ Verifies the submitted PIN in constant time against the student's hashed `real_p
   * Response (`200 OK`): `{"action": "FAKE_CANCEL_CONTINUE_SILENTLY", "status": "ACTIVE"}`
 * **Wrong PIN:**
   * Response (`403 Forbidden`): `{"detail": "Invalid PIN"}`
+* **Rate-limited:**
+  * Response (`429 Too Many Requests`): `{"detail": "Too many failed PIN attempts. Please try again later."}`
 
 ---
 

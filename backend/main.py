@@ -36,6 +36,8 @@ from backend.schemas import (
     LoginResponse,
     MapTileConfigResponse,
     NearestHavenResponse,
+    PinVerifyRequest,
+    PinVerifyResponse,
     SOSCancelRequest,
     SOSCancelResponse,
     SOSTriggerRequest,
@@ -277,6 +279,48 @@ def login(payload: LoginRequest, request: Request):
         user_id=user_record["campus_reg_id"],
         campus_id=campus_id,
     )
+
+
+def _verify_student_pin_with_rate_limit(student_id: str, candidate_pin: str) -> str:
+    """
+    Shared constant-time PIN verification with 5-attempt/10-minute per-student lockout.
+    Returns 'real' or 'duress' on match; raises 429 or generic 403 otherwise.
+    """
+    allowed, retry_after = auth.pin_rate_limiter.check_allowed(student_id)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed PIN attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    user_info = db.get_user_by_reg_id(student_id)
+    pin_match = auth.verify_student_pin(user_info, candidate_pin)
+    if pin_match in ("real", "duress"):
+        auth.pin_rate_limiter.record_success(student_id)
+        return pin_match
+
+    auth.pin_rate_limiter.record_failure(student_id)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Invalid PIN",
+    )
+
+
+@app.post(
+    "/api/v1/auth/verify-pin",
+    response_model=PinVerifyResponse,
+    tags=["Auth"],
+)
+def verify_pin(
+    payload: PinVerifyRequest,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    student_id = current_user["sub"]
+    pin_match = _verify_student_pin_with_rate_limit(student_id, payload.pin)
+    if pin_match == "real":
+        return PinVerifyResponse(action="STOP_ALL")
+    return PinVerifyResponse(action="FAKE_CANCEL_CONTINUE_SILENTLY")
 
 
 @app.post(
@@ -547,22 +591,15 @@ def cancel_sos(
             detail="Not authorized to cancel this incident",
         )
 
-    user_info = db.get_user_by_reg_id(student_id)
-    pin_match = auth.verify_student_pin(user_info, payload.pin)
+    pin_match = _verify_student_pin_with_rate_limit(student_id, payload.pin)
 
     if pin_match == "real":
         db.update_incident_status(incident_id, "RESOLVED")
         return SOSCancelResponse(action="STOP_ALL", status="RESOLVED")
-    elif pin_match == "duress":
-        db.update_incident_status(incident_id, "ACTIVE", is_duress=True)
-        return SOSCancelResponse(
-            action="FAKE_CANCEL_CONTINUE_SILENTLY", status="ACTIVE"
-        )
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid PIN",
-        )
+    db.update_incident_status(incident_id, "ACTIVE", is_duress=True)
+    return SOSCancelResponse(
+        action="FAKE_CANCEL_CONTINUE_SILENTLY", status="ACTIVE"
+    )
 
 
 @app.get(

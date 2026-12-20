@@ -57,6 +57,14 @@ class SOSCancelResponse(BaseModel):
     status: str
 
 
+class PinVerifyRequest(BaseModel):
+    pin: str = Field(..., min_length=1)
+
+
+class PinVerifyResponse(BaseModel):
+    action: str
+
+
 class AudioEvidenceItem(BaseModel):
     chunk_index: int
     storage_path: str

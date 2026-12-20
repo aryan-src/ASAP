@@ -14,6 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_HOURS = 12
+DEFAULT_STUDENT_TOKEN_TTL_HOURS = 336
 MIN_JWT_SECRET_LENGTH = 32
 VALID_AUTH_ROLES = frozenset({"student", "guard", "admin"})
 
@@ -102,18 +103,31 @@ def verify_student_pin(user_record: Optional[Dict[str, Any]], candidate_pin: str
     return None
 
 
+def get_student_token_ttl_hours() -> int:
+    """Return student JWT TTL in hours (default 336 = 14 days)."""
+    raw = os.getenv("STUDENT_TOKEN_TTL_HOURS", "").strip()
+    if not raw:
+        return DEFAULT_STUDENT_TOKEN_TTL_HOURS
+    try:
+        parsed = int(raw)
+        return parsed if parsed >= 1 else DEFAULT_STUDENT_TOKEN_TTL_HOURS
+    except ValueError:
+        return DEFAULT_STUDENT_TOKEN_TTL_HOURS
+
+
 def create_access_token(
     user_id: str,
     role: str,
     campus_id: Optional[str] = None,
 ) -> str:
-    """Mint an HS256 JWT valid for 12 hours."""
+    """Mint an HS256 JWT (student uses STUDENT_TOKEN_TTL_HOURS, guard/admin 12h)."""
     if role not in VALID_AUTH_ROLES:
         raise ValueError(f"Unsupported auth role: {role}")
 
+    ttl_hours = get_student_token_ttl_hours() if role == "student" else JWT_EXPIRY_HOURS
     now = datetime.now(timezone.utc)
     iat = int(now.timestamp())
-    exp = int((now + timedelta(hours=JWT_EXPIRY_HOURS)).timestamp())
+    exp = int((now + timedelta(hours=ttl_hours)).timestamp())
     payload: Dict[str, Any] = {
         "sub": user_id,
         "role": role,
@@ -253,6 +267,44 @@ def get_login_ip_limit() -> int:
         return DEFAULT_LOGIN_IP_LIMIT
 
 
+class _SlidingWindowMap:
+    """Thread-safe per-key sliding-window attempt tracker."""
+
+    def __init__(self, window_seconds: int = 600) -> None:
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, List[float]] = defaultdict(list)
+
+    def _prune(self, timestamps: List[float], now: float) -> List[float]:
+        cutoff = now - self.window_seconds
+        return [ts for ts in timestamps if ts > cutoff]
+
+    def retry_after_if_limited(self, key: str, max_attempts: int, now: float) -> int:
+        with self._lock:
+            entries = self._prune(self._buckets.get(key, []), now)
+            if entries:
+                self._buckets[key] = entries
+            else:
+                self._buckets.pop(key, None)
+            if len(entries) >= max_attempts:
+                return int(self.window_seconds - (now - entries[0])) + 1
+            return 0
+
+    def record(self, key: str, now: float) -> None:
+        with self._lock:
+            entries = self._prune(self._buckets.get(key, []), now)
+            entries.append(now)
+            self._buckets[key] = entries
+
+    def clear_key(self, key: str) -> None:
+        with self._lock:
+            self._buckets.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
 class LoginRateLimiter:
     """
     In-memory sliding-window failed-login limiter.
@@ -269,9 +321,8 @@ class LoginRateLimiter:
         self.window_seconds = window_seconds
         self.max_user_attempts = max_user_attempts
         self._max_ip_attempts_override = max_ip_attempts
-        self._lock = threading.Lock()
-        self._user_failures: Dict[str, List[float]] = defaultdict(list)
-        self._ip_failures: Dict[str, List[float]] = defaultdict(list)
+        self._user_window = _SlidingWindowMap(window_seconds=window_seconds)
+        self._ip_window = _SlidingWindowMap(window_seconds=window_seconds)
 
     @property
     def max_ip_attempts(self) -> int:
@@ -279,55 +330,55 @@ class LoginRateLimiter:
             return self._max_ip_attempts_override
         return get_login_ip_limit()
 
-    def _prune(self, timestamps: List[float], now: float) -> List[float]:
-        cutoff = now - self.window_seconds
-        return [ts for ts in timestamps if ts > cutoff]
-
     def check_allowed(self, user_id: str, client_ip: str, now: Optional[float] = None) -> Tuple[bool, int]:
         """Return (allowed, retry_after_seconds)."""
         current = now if now is not None else time.monotonic()
-        with self._lock:
-            u_list = self._prune(self._user_failures.get(user_id, []), current)
-            if u_list:
-                self._user_failures[user_id] = u_list
-            else:
-                self._user_failures.pop(user_id, None)
-
-            ip_list = self._prune(self._ip_failures.get(client_ip, []), current)
-            if ip_list:
-                self._ip_failures[client_ip] = ip_list
-            else:
-                self._ip_failures.pop(client_ip, None)
-
-            retry_after = 0
-            if len(u_list) >= self.max_user_attempts:
-                retry_after = max(retry_after, int(self.window_seconds - (current - u_list[0])) + 1)
-            if len(ip_list) >= self.max_ip_attempts:
-                retry_after = max(retry_after, int(self.window_seconds - (current - ip_list[0])) + 1)
-
-            if retry_after > 0:
-                return False, retry_after
-            return True, 0
+        retry_after = max(
+            self._user_window.retry_after_if_limited(user_id, self.max_user_attempts, current),
+            self._ip_window.retry_after_if_limited(client_ip, self.max_ip_attempts, current),
+        )
+        if retry_after > 0:
+            return False, retry_after
+        return True, 0
 
     def record_failure(self, user_id: str, client_ip: str, now: Optional[float] = None) -> None:
         current = now if now is not None else time.monotonic()
-        with self._lock:
-            u_list = self._prune(self._user_failures.get(user_id, []), current)
-            u_list.append(current)
-            self._user_failures[user_id] = u_list
-
-            ip_list = self._prune(self._ip_failures.get(client_ip, []), current)
-            ip_list.append(current)
-            self._ip_failures[client_ip] = ip_list
+        self._user_window.record(user_id, current)
+        self._ip_window.record(client_ip, current)
 
     def record_success(self, user_id: str) -> None:
-        with self._lock:
-            self._user_failures.pop(user_id, None)
+        self._user_window.clear_key(user_id)
 
     def reset(self) -> None:
-        with self._lock:
-            self._user_failures.clear()
-            self._ip_failures.clear()
+        self._user_window.reset()
+        self._ip_window.reset()
+
+
+class PinRateLimiter:
+    """In-memory per-student failed PIN limiter (5 wrong attempts per 10 minutes)."""
+
+    def __init__(self, window_seconds: int = 600, max_attempts: int = 5) -> None:
+        self.window_seconds = window_seconds
+        self.max_attempts = max_attempts
+        self._window = _SlidingWindowMap(window_seconds=window_seconds)
+
+    def check_allowed(self, user_id: str, now: Optional[float] = None) -> Tuple[bool, int]:
+        current = now if now is not None else time.monotonic()
+        retry_after = self._window.retry_after_if_limited(user_id, self.max_attempts, current)
+        if retry_after > 0:
+            return False, retry_after
+        return True, 0
+
+    def record_failure(self, user_id: str, now: Optional[float] = None) -> None:
+        current = now if now is not None else time.monotonic()
+        self._window.record(user_id, current)
+
+    def record_success(self, user_id: str) -> None:
+        self._window.clear_key(user_id)
+
+    def reset(self) -> None:
+        self._window.reset()
 
 
 login_rate_limiter = LoginRateLimiter()
+pin_rate_limiter = PinRateLimiter()
