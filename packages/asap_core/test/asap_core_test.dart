@@ -129,7 +129,7 @@ void main() {
       'latitude': 10.0,
       'longitude': 10.0,
     });
-    expect(missingPhoneHaven.contactPhone, '+919999000112');
+    expect(missingPhoneHaven.contactPhone, '');
 
     expect(
       LocalGeoMath.resolveSmsRecipient(haven: haven),
@@ -137,18 +137,29 @@ void main() {
     );
     expect(
       LocalGeoMath.resolveSmsRecipient(haven: null),
-      '+919999000112',
+      isNull,
+    );
+    expect(
+      LocalGeoMath.resolveSmsRecipient(
+        haven: null,
+        fallbackPhone: '+000000000999',
+      ),
+      '+000000000999',
     );
 
     final smsUri = LocalGeoMath.buildOfflineSmsUri(
-      recipientPhone: '+919999000112',
+      recipientPhone: '+000000000999',
       smsBody: 'ASAP_SOS|STU_101|10.000000,10.000000|MoveTo:TEST_SANC_01 Help Now',
     );
     expect(smsUri.scheme, 'sms');
-    expect(smsUri.path, '+919999000112');
-    expect(smsUri.toString(), startsWith('sms:+919999000112?body='));
+    expect(smsUri.path, '+000000000999');
+    expect(smsUri.toString(), startsWith('sms:+000000000999?body='));
     expect(smsUri.query.contains('Help%20Now'), isTrue);
     expect(smsUri.query.contains('Help+Now'), isFalse);
+    expect(
+      () => LocalGeoMath.buildOfflineSmsUri(recipientPhone: '', smsBody: 'test'),
+      throwsArgumentError,
+    );
 
     final outOfRange = LocalGeoMath.findNearestHaven(
       28.0,
@@ -165,48 +176,206 @@ void main() {
     expect(dist, inInclusiveRange(106.0, 116.0));
   });
 
-  test('ApiService normalizes URLs and handles health & trigger responses',
+  test('ApiService normalizes URLs, attaches Bearer token, omits user_id, and handles 401/auth endpoints',
       () async {
     expect(
       ApiService.normalizeBaseUrl('  https://example.com/// '),
       'https://example.com',
     );
+    expect(CachedSanctuary.defaultSmsGatewayNumber, kFallbackSmsGatewayNumber);
+    expect(kFallbackSmsGatewayNumber, '');
 
-    final mockClient = MockClient((http.Request request) async {
-      if (request.url.path == '/health') {
-        return http.Response(
-          jsonEncode({'status': 'ASAP backend alive'}),
-          200,
-        );
-      }
-      if (request.url.path == '/api/v1/sos/trigger') {
-        return http.Response(
-          jsonEncode({
-            'incident_id': 'INC_CORE_1',
-            'status': 'ACTIVE',
-            'visual_otp_color': '#FFBF00',
-            'visual_otp_code': 'AMBER FALCON',
-          }),
-          201,
-        );
-      }
-      return http.Response('Not found', 404);
-    });
+    ApiService.tokenProvider = () async => 'jwt_test_token';
+    String? unauthorizedSource;
+    ApiService.onUnauthorized = (source) {
+      unauthorizedSource = source;
+    };
 
-    final health = await ApiService.checkHealth(
-      'https://example.com/',
-      client: mockClient,
-    );
-    expect(health, 'ASAP backend alive');
+    try {
+      Map<String, dynamic>? capturedTriggerBody;
+      Map<String, dynamic>? capturedCancelBody;
+      String? capturedAuthHeader;
 
-    final sos = await ApiService.triggerSos(
-      rawBaseUrl: 'https://example.com',
-      userId: 'STU_101',
-      latitude: 10.0,
-      longitude: 10.0,
-      client: mockClient,
-    );
-    expect(sos.incidentId, 'INC_CORE_1');
-    expect(sos.status, 'ACTIVE');
+      final mockClient = MockClient((http.Request request) async {
+        capturedAuthHeader = request.headers['Authorization'];
+
+        if (request.url.path == '/health') {
+          return http.Response(
+            jsonEncode({'status': 'ASAP backend alive'}),
+            200,
+          );
+        }
+        if (request.url.path == '/api/v1/auth/login') {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          if (body['password'] == 'bad') {
+            return http.Response(
+              jsonEncode({'detail': 'Invalid credentials'}),
+              401,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'access_token': 'fresh_jwt',
+              'role': 'student',
+              'user_id': body['user_id'],
+              'campus_id': 'test_campus',
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/api/v1/campus/config') {
+          return http.Response(
+            jsonEncode({
+              'campus_id': 'test_campus',
+              'name': 'Test Campus',
+              'center_lat': 10.0,
+              'center_lon': 10.0,
+              'radius_m': 600.0,
+              'min_radius_m': 0.0,
+              'sanctuaries': [
+                {
+                  'id': 'TEST_SANC_01',
+                  'name': 'Test Library Haven',
+                  'type': 'study_hub',
+                  'latitude': 10.0009,
+                  'longitude': 10.0006,
+                  'contact_phone': '+000000000001',
+                  'is_active': true,
+                }
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/api/v1/sos/trigger') {
+          capturedTriggerBody =
+              jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(
+            jsonEncode({
+              'incident_id': 'INC_CORE_1',
+              'status': 'ACTIVE',
+              'visual_otp_color': '#FFBF00',
+              'visual_otp_code': 'AMBER FALCON',
+            }),
+            201,
+          );
+        }
+        if (request.url.path == '/api/v1/auth/verify-pin') {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          if (body['pin'] == '1111') {
+            return http.Response(jsonEncode({'action': 'STOP_ALL'}), 200);
+          }
+          if (body['pin'] == 'locked') {
+            return http.Response(
+              jsonEncode({'detail': 'Too many failed PIN attempts. Please try again later.'}),
+              429,
+            );
+          }
+          return http.Response(jsonEncode({'detail': 'Invalid PIN'}), 403);
+        }
+        if (request.url.path == '/api/v1/sos/INC_CORE_1/cancel') {
+          capturedCancelBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(
+            jsonEncode({'action': 'STOP_ALL', 'status': 'RESOLVED'}),
+            200,
+          );
+        }
+        if (request.url.path == '/api/v1/sanctuaries') {
+          return http.Response(jsonEncode({'detail': 'Expired'}), 401);
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final health = await ApiService.checkHealth(
+        'https://example.com/',
+        client: mockClient,
+      );
+      expect(health, 'ASAP backend alive');
+
+      final session = await ApiService.login(
+        rawBaseUrl: 'https://example.com',
+        userId: 'STU_101',
+        password: 'good_password',
+        client: mockClient,
+      );
+      expect(session.accessToken, 'fresh_jwt');
+      expect(session.role, 'student');
+      expect(session.campusId, 'test_campus');
+
+      await expectLater(
+        () => ApiService.login(
+          rawBaseUrl: 'https://example.com',
+          userId: 'STU_101',
+          password: 'bad',
+          client: mockClient,
+        ),
+        throwsA(isA<ApiHttpException>()
+            .having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      expect(unauthorizedSource, isNull); // login 401 must not trigger session expiry hook
+
+      final campus = await ApiService.fetchCampusConfig(
+        'https://example.com',
+        client: mockClient,
+      );
+      expect(capturedAuthHeader, 'Bearer jwt_test_token');
+      expect(campus.campusId, 'test_campus');
+      expect(campus.name, 'Test Campus');
+      expect(campus.radiusM, 600.0);
+      expect(campus.sanctuaries.length, 1);
+
+      final sos = await ApiService.triggerSos(
+        rawBaseUrl: 'https://example.com',
+        latitude: 10.0,
+        longitude: 10.0,
+        batteryLevel: 63,
+        client: mockClient,
+      );
+      expect(sos.incidentId, 'INC_CORE_1');
+      expect(sos.status, 'ACTIVE');
+      expect(capturedAuthHeader, 'Bearer jwt_test_token');
+      expect(capturedTriggerBody, isNotNull);
+      expect(capturedTriggerBody!.containsKey('user_id'), isFalse);
+      expect(capturedTriggerBody!['battery_level'], 63);
+
+      final verifyOk = await ApiService.verifyPin(
+        rawBaseUrl: 'https://example.com',
+        pin: '1111',
+        client: mockClient,
+      );
+      expect(verifyOk.isStopAll, isTrue);
+
+      await expectLater(
+        () => ApiService.verifyPin(
+          rawBaseUrl: 'https://example.com',
+          pin: 'locked',
+          client: mockClient,
+        ),
+        throwsA(isA<ApiHttpException>()
+            .having((e) => e.statusCode, 'statusCode', 429)),
+      );
+
+      final cancelled = await ApiService.cancelSos(
+        baseUrl: 'https://example.com',
+        incidentId: 'INC_CORE_1',
+        pin: '1111',
+        client: mockClient,
+      );
+      expect(cancelled.isStopAll, isTrue);
+      expect(capturedCancelBody, {'pin': '1111'});
+      expect(capturedCancelBody!.containsKey('user_id'), isFalse);
+
+      await expectLater(
+        () => ApiService.fetchSanctuaries(
+          'https://example.com',
+          client: mockClient,
+        ),
+        throwsA(isA<ApiUnauthorizedException>()),
+      );
+      expect(unauthorizedSource, 'sanctuaries');
+    } finally {
+      ApiService.tokenProvider = null;
+      ApiService.onUnauthorized = null;
+    }
   });
 }

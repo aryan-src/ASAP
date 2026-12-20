@@ -3,30 +3,161 @@ import 'dart:io';
 import 'package:asap_core/asap_core.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
+import 'package:mobile_app/screens/login_screen.dart';
 import 'package:mobile_app/services/audio_evidence_service.dart';
+import 'package:mobile_app/services/auth_session_service.dart';
+import 'package:mobile_app/services/device_status_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
-import 'package:mobile_app/services/fcm_client_service.dart';
 import 'package:mobile_app/services/location_service.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await FcmClientService.initialize();
-  runApp(const AsapApp());
+  final authSession = AuthSessionService();
+  await authSession.load();
+  runApp(AsapApp(authSession: authSession));
 }
 
 enum SosScreenState { idle, countdown, sending, active }
 
-enum AppRoleMode { student, guard }
+class AsapApp extends StatefulWidget {
+  final AuthSessionService? authSession;
+  final DeviceStatusService? deviceStatus;
+  final OfflineQueueService? offlineQueue;
+  final AudioRecorderClient? audioRecorder;
+  final Future<Directory> Function()? audioDirectoryProvider;
+  final http.Client? httpClient;
+  final Future<Position> Function()? locationProvider;
+  final Future<bool> Function(Uri uri)? smsLauncher;
 
-class AsapApp extends StatelessWidget {
-  const AsapApp({super.key});
+  const AsapApp({
+    super.key,
+    this.authSession,
+    this.deviceStatus,
+    this.offlineQueue,
+    this.audioRecorder,
+    this.audioDirectoryProvider,
+    this.httpClient,
+    this.locationProvider,
+    this.smsLauncher,
+  });
+
+  @override
+  State<AsapApp> createState() => _AsapAppState();
+}
+
+class _AsapAppState extends State<AsapApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  late final AuthSessionService _authSession =
+      widget.authSession ?? AuthSessionService();
+  late final DeviceStatusService _deviceStatus =
+      widget.deviceStatus ?? DeviceStatusService();
+  late final OfflineQueueService _offlineQueue =
+      widget.offlineQueue ?? OfflineQueueService.instance;
+
+  bool _sessionLoaded = false;
+  bool _emergencyGuestMode = false;
+  bool _autoStartEmergencyCountdown = false;
+  bool _sessionExpiredNotice = false;
+  bool _isEmergencyFlowActive = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _sessionLoaded = _authSession.isLoaded;
+    ApiService.tokenProvider = () async => _authSession.accessToken;
+    ApiService.onUnauthorized = _handleUnauthorized;
+    unawaited(_bootstrap());
+  }
+
+  Future<void> _bootstrap() async {
+    if (!_authSession.isLoaded) {
+      await _authSession.load();
+    }
+    if (!mounted) return;
+    setState(() {
+      _sessionLoaded = true;
+    });
+    if (Platform.environment['FLUTTER_TEST'] != 'true' ||
+        widget.httpClient != null) {
+      unawaited(_warmBackend());
+    }
+  }
+
+  Future<void> _warmBackend() async {
+    try {
+      await ApiService.checkHealth(
+        _authSession.baseUrl,
+        client: widget.httpClient,
+      );
+    } catch (_) {
+      // Non-blocking warm-up ping only
+    }
+  }
+
+  void _handleUnauthorized(String source) {
+    unawaited(_authSession.clearActiveToken());
+    // Emergency trigger and audio upload stay in-place offline on 401.
+    if (source == 'sos_trigger' ||
+        source == 'audio_upload' ||
+        (_isEmergencyFlowActive &&
+            source != 'verify_pin' &&
+            source != 'cancel_sos')) {
+      return;
+    }
+    if (!mounted) return;
+    _navigatorKey.currentState?.popUntil((route) => route.isFirst);
+    setState(() {
+      _sessionExpiredNotice = true;
+      _emergencyGuestMode = false;
+      _autoStartEmergencyCountdown = false;
+      _isEmergencyFlowActive = false;
+    });
+  }
+
+  Future<void> _handleLoginSuccess(AuthSession session, String baseUrl) async {
+    await _authSession.saveSession(session, baseUrl: baseUrl);
+    if (!mounted) return;
+    setState(() {
+      _sessionExpiredNotice = false;
+      _emergencyGuestMode = false;
+      _autoStartEmergencyCountdown = false;
+    });
+  }
+
+  void _enterEmergencyGuestMode() {
+    setState(() {
+      _emergencyGuestMode = true;
+      _autoStartEmergencyCountdown = true;
+    });
+  }
+
+  Future<void> _handleLogout() async {
+    await _authSession.clearActiveToken();
+    if (!mounted) return;
+    setState(() {
+      _sessionExpiredNotice = false;
+      _emergencyGuestMode = false;
+      _autoStartEmergencyCountdown = false;
+      _isEmergencyFlowActive = false;
+    });
+  }
+
+  @override
+  void dispose() {
+    if (identical(ApiService.onUnauthorized, _handleUnauthorized)) {
+      ApiService.onUnauthorized = null;
+    }
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'ASAP Campus SOS',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true).copyWith(
@@ -36,30 +167,89 @@ class AsapApp extends StatelessWidget {
           surface: Color(0xFF161B22),
         ),
       ),
-      home: const SosHomeScreen(),
+      home: !_sessionLoaded
+          ? const Scaffold(
+              body: Center(
+                child: CircularProgressIndicator(color: Color(0xFFFF3B30)),
+              ),
+            )
+          : (_authSession.isAuthenticated || _emergencyGuestMode)
+              ? SosHomeScreen(
+                  authSession: _authSession,
+                  deviceStatus: _deviceStatus,
+                  offlineQueue: _offlineQueue,
+                  audioRecorder: widget.audioRecorder,
+                  audioDirectoryProvider: widget.audioDirectoryProvider,
+                  httpClient: widget.httpClient,
+                  locationProvider: widget.locationProvider,
+                  smsLauncher: widget.smsLauncher,
+                  autoStartCountdown: _autoStartEmergencyCountdown,
+                  onEmergencyStateChanged: (active) {
+                    _isEmergencyFlowActive = active;
+                  },
+                  onSignOutRequested: _handleLogout,
+                )
+              : ValueListenableBuilder<OfflineQueueStatus>(
+                  valueListenable: _offlineQueue.statusNotifier,
+                  builder: (context, queueStatus, _) {
+                    return LoginScreen(
+                      initialBaseUrl: _authSession.baseUrl,
+                      pendingQueueCount: queueStatus.pendingSosCount +
+                          queueStatus.pendingAudioCount,
+                      sessionExpiredNotice: _sessionExpiredNotice,
+                      httpClient: widget.httpClient,
+                      onLoginSuccess: _handleLoginSuccess,
+                      onEmergencyTriggerRequested: _enterEmergencyGuestMode,
+                    );
+                  },
+                ),
     );
   }
 }
 
 class SosHomeScreen extends StatefulWidget {
-  const SosHomeScreen({super.key});
+  final AuthSessionService authSession;
+  final DeviceStatusService deviceStatus;
+  final OfflineQueueService offlineQueue;
+  final AudioRecorderClient? audioRecorder;
+  final Future<Directory> Function()? audioDirectoryProvider;
+  final http.Client? httpClient;
+  final Future<Position> Function()? locationProvider;
+  final Future<bool> Function(Uri uri)? smsLauncher;
+  final bool autoStartCountdown;
+  final void Function(bool isActive)? onEmergencyStateChanged;
+  final Future<void> Function()? onSignOutRequested;
+
+  const SosHomeScreen({
+    super.key,
+    required this.authSession,
+    required this.deviceStatus,
+    required this.offlineQueue,
+    this.audioRecorder,
+    this.audioDirectoryProvider,
+    this.httpClient,
+    this.locationProvider,
+    this.smsLauncher,
+    this.autoStartCountdown = false,
+    this.onEmergencyStateChanged,
+    this.onSignOutRequested,
+  });
 
   @override
   State<SosHomeScreen> createState() => _SosHomeScreenState();
 }
 
 class _SosHomeScreenState extends State<SosHomeScreen> {
-  static const String _userId = 'STU_101';
-
-  // Default to live Render backend; editable in UI for local dev (e.g. http://10.0.2.2:8000)
-  final TextEditingController _urlController = TextEditingController(
-    text: 'https://asap-campus-sos.onrender.com',
+  // Configurable via --dart-define=ASAP_API_BASE_URL=... or saved on LoginScreen
+  late final TextEditingController _urlController = TextEditingController(
+    text: widget.authSession.baseUrl,
   );
 
-  // Health check state
+  // Health check & campus config state
   bool _isTesting = false;
   bool? _isConnected;
   String _statusText = 'Not tested yet';
+  String? _campusName;
 
   // SOS workflow state
   SosScreenState _screenState = SosScreenState.idle;
@@ -70,52 +260,76 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   // Active SOS response state
   SosTriggerResult? _activeResult;
   Position? _lastPosition;
-  final AudioEvidenceService _audioService = AudioEvidenceService();
+  late final AudioEvidenceService _audioService = AudioEvidenceService(
+    offlineQueue: widget.offlineQueue,
+    recorder: widget.audioRecorder,
+    directoryProvider: widget.audioDirectoryProvider,
+  );
   AudioEvidenceState _audioState = const AudioEvidenceState();
   bool _isFakeIdleStealth = false;
-  Timer? _devResetHoldTimer;
-
-  // Guard / Haven Mode & Lock-Screen Alarm state
-  AppRoleMode _roleMode = AppRoleMode.student;
-  IncomingGuardAlert? _activeGuardAlert;
-  bool _canUseFullScreenIntent = true;
-  Timer? _guardTestCountdownTimer;
-  int _guardTestSecondsLeft = 0;
-  bool _isRegisteringFcm = false;
-  bool _fcmRegistered = false;
-  String _fcmStatusText = 'FCM not registered yet';
+  String? _smsFallbackStatusMessage;
 
   @override
   void initState() {
     super.initState();
-    EmergencyPlatformService.listenForIncomingAlerts(_handleIncomingGuardAlert);
-    FcmClientService.listenForegroundMessages(_handleIncomingGuardAlert);
-    unawaited(_initPlatformAlertState());
-    if (Platform.environment['FLUTTER_TEST'] != 'true') {
+    _campusName = widget.authSession.campusName;
+    if (Platform.environment['FLUTTER_TEST'] != 'true' ||
+        widget.offlineQueue.dbPathOverride != null) {
       unawaited(_initOfflineQueue());
+    } else if (widget.authSession.isAuthenticated &&
+        widget.httpClient != null) {
+      unawaited(_syncCampusConfig());
+    }
+    if (widget.autoStartCountdown) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _screenState == SosScreenState.idle) {
+          _startCountdown();
+        }
+      });
     }
   }
 
   Future<void> _initOfflineQueue() async {
-    await OfflineQueueService.instance.startConnectivityMonitor(
+    await widget.offlineQueue.startConnectivityMonitor(
       getBaseUrl: () => _urlController.text,
+      getCurrentUserId: () => widget.authSession.userId,
+      hasActiveToken: () => widget.authSession.isAuthenticated,
       onSosSynced: _handleOfflineSosSynced,
     );
-    unawaited(_syncCachedSanctuaries());
-    unawaited(
-      OfflineQueueService.instance.flushPending(
-        baseUrl: _urlController.text,
-        onSosSynced: _handleOfflineSosSynced,
-      ),
-    );
+    if (widget.authSession.isAuthenticated) {
+      unawaited(_syncCampusConfig());
+      unawaited(
+        widget.offlineQueue.flushPending(
+          baseUrl: _urlController.text,
+          currentUserId: widget.authSession.userId,
+          hasActiveToken: widget.authSession.isAuthenticated,
+          client: widget.httpClient,
+          onSosSynced: _handleOfflineSosSynced,
+        ),
+      );
+    }
   }
 
-  Future<void> _syncCachedSanctuaries() async {
+  Future<void> _syncCampusConfig() async {
+    if (!widget.authSession.isAuthenticated) return;
     try {
-      final havens = await ApiService.fetchSanctuaries(_urlController.text);
-      await OfflineQueueService.instance.cacheSanctuaries(havens);
+      final config = await ApiService.fetchCampusConfig(
+        _urlController.text,
+        client: widget.httpClient,
+      );
+      await widget.authSession.saveCampusConfig(config);
+      if (mounted) {
+        setState(() {
+          _campusName = config.name;
+        });
+      }
+      try {
+        await widget.offlineQueue.cacheSanctuaries(config.sanctuaries);
+      } catch (_) {
+        // Ignore if SQLite is uninitialized in isolated widget tests
+      }
     } catch (_) {
-      // Keep local cached/seed sanctuaries when offline
+      // Keep cached campus name and sanctuaries when offline
     }
   }
 
@@ -141,8 +355,15 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   }
 
   Future<void> _manualRetrySync() async {
-    final synced = await OfflineQueueService.instance.flushPending(
+    if (!widget.authSession.isAuthenticated) {
+      await widget.onSignOutRequested?.call();
+      return;
+    }
+    final synced = await widget.offlineQueue.flushPending(
       baseUrl: _urlController.text,
+      currentUserId: widget.authSession.userId,
+      hasActiveToken: widget.authSession.isAuthenticated,
+      client: widget.httpClient,
       onSosSynced: _handleOfflineSosSynced,
     );
     if (!mounted) return;
@@ -160,78 +381,16 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     );
   }
 
-  Future<void> _refreshFullScreenPermission() async {
-    final allowed = await EmergencyPlatformService.canUseFullScreenIntent();
-    if (!mounted) return;
-    setState(() => _canUseFullScreenIntent = allowed);
-  }
-
-  Future<void> _initPlatformAlertState() async {
-    final canFullScreen =
-        await EmergencyPlatformService.canUseFullScreenIntent();
-    final pendingAlert =
-        await EmergencyPlatformService.consumePendingEmergencyAlert();
-    if (!mounted) return;
-    setState(() {
-      _canUseFullScreenIntent = canFullScreen;
-      if (pendingAlert != null) {
-        _roleMode = AppRoleMode.guard;
-        _activeGuardAlert = pendingAlert;
-      }
-    });
-  }
-
-  void _handleIncomingGuardAlert(IncomingGuardAlert alert) {
-    if (!mounted) return;
-    _guardTestCountdownTimer?.cancel();
-    setState(() {
-      _guardTestSecondsLeft = 0;
-      _roleMode = AppRoleMode.guard;
-      _activeGuardAlert = alert;
-    });
-  }
-
   @override
   void dispose() {
+    widget.onEmergencyStateChanged?.call(false);
     _countdownTimer?.cancel();
-    _devResetHoldTimer?.cancel();
-    _guardTestCountdownTimer?.cancel();
-    unawaited(FcmClientService.dispose());
-    unawaited(OfflineQueueService.instance.close());
+    if (identical(widget.offlineQueue, OfflineQueueService.instance)) {
+      unawaited(widget.offlineQueue.close());
+    }
     unawaited(_audioService.dispose());
     _urlController.dispose();
     super.dispose();
-  }
-
-  Future<void> _registerGuardFcmToken() async {
-    if (_isRegisteringFcm) return;
-    setState(() {
-      _isRegisteringFcm = true;
-      _fcmStatusText = 'Registering FCM token...';
-    });
-
-    try {
-      final tokenPreview = await FcmClientService.fetchAndRegisterToken(
-        baseUrl: _urlController.text,
-        campusRegId: 'GRD_01',
-        role: 'guard',
-      );
-      if (!mounted) return;
-      setState(() {
-        _fcmRegistered = true;
-        _fcmStatusText = 'FCM Ready • GRD_01 ($tokenPreview)';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _fcmRegistered = false;
-        _fcmStatusText = e.toString().replaceFirst('Exception: ', '');
-      });
-    } finally {
-      if (mounted) {
-        setState(() => _isRegisteringFcm = false);
-      }
-    }
   }
 
   Future<void> _testBackendConnection() async {
@@ -241,19 +400,28 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     });
 
     try {
-      final status = await ApiService.checkHealth(_urlController.text);
+      await widget.authSession.saveBaseUrl(_urlController.text);
+      final status = await ApiService.checkHealth(
+        _urlController.text,
+        client: widget.httpClient,
+      );
       if (!mounted) return;
       setState(() {
         _isConnected = true;
         _statusText = status;
       });
-      unawaited(_syncCachedSanctuaries());
-      unawaited(
-        OfflineQueueService.instance.flushPending(
-          baseUrl: _urlController.text,
-          onSosSynced: _handleOfflineSosSynced,
-        ),
-      );
+      if (widget.authSession.isAuthenticated) {
+        unawaited(_syncCampusConfig());
+        unawaited(
+          widget.offlineQueue.flushPending(
+            baseUrl: _urlController.text,
+            currentUserId: widget.authSession.userId,
+            hasActiveToken: widget.authSession.isAuthenticated,
+            client: widget.httpClient,
+            onSosSynced: _handleOfflineSosSynced,
+          ),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -270,9 +438,11 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   void _startCountdown() {
     _countdownTimer?.cancel();
     HapticFeedback.heavyImpact();
+    widget.onEmergencyStateChanged?.call(true);
 
     setState(() {
       _isFakeIdleStealth = false;
+      _smsFallbackStatusMessage = null;
       _screenState = SosScreenState.countdown;
       _secondsRemaining = 5;
       _cancelSlideValue = 0.0;
@@ -299,6 +469,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   void _abortCountdown() {
     _countdownTimer?.cancel();
     HapticFeedback.mediumImpact();
+    widget.onEmergencyStateChanged?.call(false);
 
     setState(() {
       _screenState = SosScreenState.idle;
@@ -316,15 +487,17 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   }
 
   Future<void> _executeSosTrigger() async {
+    widget.onEmergencyStateChanged?.call(true);
     setState(() {
       _screenState = SosScreenState.sending;
     });
 
     final Position pos;
     try {
-      pos = await LocationService.getCurrentLocation();
+      pos = await (widget.locationProvider ?? LocationService.getCurrentLocation)();
     } catch (e) {
       if (!mounted) return;
+      widget.onEmergencyStateChanged?.call(false);
       setState(() {
         _screenState = SosScreenState.idle;
       });
@@ -338,76 +511,102 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       return;
     }
 
+    final int? batteryLevel = await widget.deviceStatus.readBatteryLevel();
+    final String? queueOwnerId = widget.authSession.lastKnownUserId;
+
+    if (widget.authSession.isAuthenticated) {
+      try {
+        final SosTriggerResult result = await ApiService.triggerSos(
+          rawBaseUrl: _urlController.text,
+          latitude: pos.latitude,
+          longitude: pos.longitude,
+          batteryLevel: batteryLevel,
+          client: widget.httpClient,
+        );
+
+        if (!mounted) return;
+        HapticFeedback.vibrate();
+
+        setState(() {
+          _lastPosition = pos;
+          _activeResult = result;
+          _screenState = SosScreenState.active;
+        });
+
+        unawaited(
+          _startAudioAndForegroundService(
+            result.incidentId,
+            userId: widget.authSession.userId,
+          ),
+        );
+        return;
+      } catch (_) {
+        // Offline, server unreachable, or expired token (401):
+        // fall through cleanly to SQLite queue + local SMS routing.
+      }
+    }
+
+    List<CachedSanctuary> sanctuaries = const [];
     try {
-      final SosTriggerResult result = await ApiService.triggerSos(
-        rawBaseUrl: _urlController.text,
-        userId: _userId,
-        latitude: pos.latitude,
-        longitude: pos.longitude,
-      );
+      sanctuaries = await widget.offlineQueue.getCachedSanctuaries();
+    } catch (_) {}
 
-      if (!mounted) return;
-      HapticFeedback.vibrate();
+    final NearestHaven? localHaven = LocalGeoMath.findNearestHaven(
+      pos.latitude,
+      pos.longitude,
+      sanctuaries,
+      maxRadiusM: widget.authSession.campusRadiusM ?? 500.0,
+    );
+    final String localId = 'OFFLINE_${DateTime.now().millisecondsSinceEpoch}';
 
-      setState(() {
-        _lastPosition = pos;
-        _activeResult = result;
-        _screenState = SosScreenState.active;
-      });
-
-      unawaited(_startAudioAndForegroundService(result.incidentId));
-    } catch (_) {
-      // Network unreachable / Airplane Mode: queue in SQLite & route locally via Haversine
-      final sanctuaries =
-          await OfflineQueueService.instance.getCachedSanctuaries();
-      final NearestHaven? localHaven = LocalGeoMath.findNearestHaven(
-        pos.latitude,
-        pos.longitude,
-        sanctuaries,
-      );
-      final String localId = 'OFFLINE_${DateTime.now().millisecondsSinceEpoch}';
-
-      await OfflineQueueService.instance.enqueuePendingSos(
+    try {
+      await widget.offlineQueue.enqueuePendingSos(
         localId: localId,
-        userId: _userId,
+        userId: queueOwnerId,
         latitude: pos.latitude,
         longitude: pos.longitude,
-        batteryLevel: 85,
+        batteryLevel: batteryLevel,
         isDuress: false,
         createdAt: DateTime.now().toUtc().toIso8601String(),
       );
+    } catch (_) {}
 
-      if (!mounted) return;
-      HapticFeedback.vibrate();
+    if (!mounted) return;
+    HapticFeedback.vibrate();
 
-      final offlineResult = SosTriggerResult(
-        incidentId: localId,
-        status: 'QUEUED_OFFLINE',
-        visualOtpColor: '#D29922',
-        visualOtpCode: 'OFFLINE QUEUED',
-        nearestHaven: localHaven,
-      );
+    final offlineResult = SosTriggerResult(
+      incidentId: localId,
+      status: 'QUEUED_OFFLINE',
+      visualOtpColor: '#D29922',
+      visualOtpCode: 'OFFLINE QUEUED',
+      nearestHaven: localHaven,
+    );
 
-      setState(() {
-        _lastPosition = pos;
-        _activeResult = offlineResult;
-        _screenState = SosScreenState.active;
-      });
+    setState(() {
+      _lastPosition = pos;
+      _activeResult = offlineResult;
+      _screenState = SosScreenState.active;
+    });
 
-      unawaited(
-        _startAudioAndForegroundService(localId, localSosId: localId),
-      );
-    }
+    unawaited(
+      _startAudioAndForegroundService(
+        localId,
+        localSosId: localId,
+        userId: queueOwnerId,
+      ),
+    );
   }
 
   Future<void> _startAudioAndForegroundService(
     String incidentId, {
     String? localSosId,
+    String? userId,
   }) async {
     await _audioService.start(
       baseUrl: _urlController.text,
       incidentId: incidentId,
       localSosId: localSosId,
+      userId: userId,
       onStatusChanged: (state) {
         if (mounted) {
           setState(() => _audioState = state);
@@ -423,27 +622,51 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     final latStr = pos != null ? pos.latitude.toStringAsFixed(6) : '0.000000';
     final lonStr = pos != null ? pos.longitude.toStringAsFixed(6) : '0.000000';
     final moveTarget = haven?.id ?? 'DISPATCH';
-    final smsBody = 'ASAP_SOS|$_userId|$latStr,$lonStr|MoveTo:$moveTarget';
+    final smsOwner = widget.authSession.lastKnownUserId ?? 'DEVICE';
+    final smsBody = 'ASAP_SOS|$smsOwner|$latStr,$lonStr|MoveTo:$moveTarget';
 
     List<CachedSanctuary> sanctuaries = const [];
     if (haven != null && (haven.contactPhone == null || haven.contactPhone!.isEmpty)) {
-      sanctuaries = await OfflineQueueService.instance.getCachedSanctuaries();
+      try {
+        sanctuaries = await widget.offlineQueue.getCachedSanctuaries();
+      } catch (_) {}
     }
 
-    final recipientPhone = LocalGeoMath.resolveSmsRecipient(
+    final String? recipientPhone = LocalGeoMath.resolveSmsRecipient(
       haven: haven,
       sanctuaries: sanctuaries,
     );
+    if (recipientPhone == null || recipientPhone.isEmpty) {
+      if (!mounted) return;
+      setState(() {
+        _smsFallbackStatusMessage = 'No SMS contact configured';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No SMS contact configured'),
+          backgroundColor: Color(0xFF9A6700),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+
+    if (mounted && _smsFallbackStatusMessage != null) {
+      setState(() => _smsFallbackStatusMessage = null);
+    }
+
     final smsUri = LocalGeoMath.buildOfflineSmsUri(
       recipientPhone: recipientPhone,
       smsBody: smsBody,
     );
 
     try {
-      final launched = await launchUrl(
-        smsUri,
-        mode: LaunchMode.externalApplication,
-      );
+      final launched = widget.smsLauncher != null
+          ? await widget.smsLauncher!(smsUri)
+          : await launchUrl(
+              smsUri,
+              mode: LaunchMode.externalApplication,
+            );
       if (!launched) {
         await _copySmsFallbackAndNotify(recipientPhone, smsBody);
       }
@@ -470,43 +693,6 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     );
   }
 
-  void _startDevHoldTimer() {
-    _devResetHoldTimer?.cancel();
-    _devResetHoldTimer = Timer(const Duration(seconds: 2), () {
-      if (mounted) {
-        unawaited(_forceDevStopStealth());
-      }
-    });
-  }
-
-  void _cancelDevHoldTimer() {
-    _devResetHoldTimer?.cancel();
-    _devResetHoldTimer = null;
-  }
-
-  Future<void> _forceDevStopStealth() async {
-    _countdownTimer?.cancel();
-    await _audioService.stop();
-    await EmergencyPlatformService.stopForegroundService();
-    if (!mounted) return;
-    HapticFeedback.mediumImpact();
-    setState(() {
-      _screenState = SosScreenState.idle;
-      _isFakeIdleStealth = false;
-      _activeResult = null;
-      _lastPosition = null;
-      _audioState = const AudioEvidenceState();
-      _cancelSlideValue = 0.0;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Dev Escape Hatch: Background recording stopped.'),
-        backgroundColor: Color(0xFF21262D),
-        duration: Duration(seconds: 2),
-      ),
-    );
-  }
-
   Future<void> _showDeactivatePinDialog() async {
     final result = _activeResult;
     if (result == null) return;
@@ -517,7 +703,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       builder: (_) => _DeactivatePinDialog(
         baseUrl: _urlController.text,
         incidentId: result.incidentId,
-        userId: _userId,
+        httpClient: widget.httpClient,
       ),
     );
 
@@ -527,13 +713,17 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       await _audioService.stop();
       await EmergencyPlatformService.stopForegroundService();
       if (result.incidentId.startsWith('OFFLINE_')) {
-        await OfflineQueueService.instance
-            .discardPendingSosIfEmpty(result.incidentId);
+        try {
+          await widget.offlineQueue
+              .discardPendingSosIfEmpty(result.incidentId);
+        } catch (_) {}
       }
+      widget.onEmergencyStateChanged?.call(false);
       if (!mounted) return;
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = false;
+        _smsFallbackStatusMessage = null;
         _activeResult = null;
         _lastPosition = null;
         _audioState = const AudioEvidenceState();
@@ -548,8 +738,9 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       );
     } else if (cancelRes.isDuressStealth) {
       if (result.incidentId.startsWith('OFFLINE_')) {
-        await OfflineQueueService.instance
-            .markPendingSosDuress(result.incidentId);
+        try {
+          await widget.offlineQueue.markPendingSosDuress(result.incidentId);
+        } catch (_) {}
       }
       if (!mounted) return;
       // Duress PIN: Fake calm idle screen while covert audio & Foreground Service continue!
@@ -566,64 +757,6 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         ),
       );
     }
-  }
-
-  Future<void> _startLockScreenAlarmTest() async {
-    await EmergencyPlatformService.requestNotificationPermission();
-    final canFullScreen =
-        await EmergencyPlatformService.canUseFullScreenIntent();
-    if (!mounted) return;
-
-    setState(() {
-      _canUseFullScreenIntent = canFullScreen;
-      _guardTestSecondsLeft = 5;
-    });
-
-    const sampleAlert = IncomingGuardAlert(
-      incidentId: 'INC_LOCK_TEST',
-      studentId: 'STU_101',
-      havenName: '24/7 Library Desk',
-      distanceM: '116.4',
-      visualOtpColor: '#FFBF00',
-      visualOtpCode: 'AMBER FALCON',
-    );
-
-    await EmergencyPlatformService.scheduleLockScreenAlarm(
-      delay: const Duration(seconds: 5),
-      alert: sampleAlert,
-    );
-
-    _guardTestCountdownTimer?.cancel();
-    _guardTestCountdownTimer = Timer.periodic(
-      const Duration(seconds: 1),
-      (timer) {
-        if (!mounted) {
-          timer.cancel();
-          return;
-        }
-        if (_guardTestSecondsLeft > 1) {
-          setState(() => _guardTestSecondsLeft--);
-        } else {
-          timer.cancel();
-          setState(() => _guardTestSecondsLeft = 0);
-        }
-      },
-    );
-  }
-
-  Future<void> _acknowledgeAndSilenceAlert() async {
-    await EmergencyPlatformService.silenceEmergencyAlarm();
-    if (!mounted) return;
-    setState(() {
-      _activeGuardAlert = null;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Emergency alert acknowledged & silenced.'),
-        backgroundColor: Color(0xFF1F6F3D),
-        duration: Duration(seconds: 2),
-      ),
-    );
   }
 
   void _openFullScreenVisualOtp() {
@@ -652,24 +785,16 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final badgeText = _roleMode == AppRoleMode.student
-        ? 'STU_101 — Student'
-        : 'GRD_01 — Responder';
+    final badgeText = widget.authSession.isAuthenticated
+        ? '${widget.authSession.userId} — Student'
+        : 'Offline Emergency';
 
-    Widget bodyContent;
-    if (_activeGuardAlert != null) {
-      bodyContent = _buildGuardAlertBody(_activeGuardAlert!);
-    } else if (_screenState == SosScreenState.idle &&
-        _roleMode == AppRoleMode.guard) {
-      bodyContent = _buildGuardModeBody();
-    } else {
-      bodyContent = switch (_screenState) {
-        SosScreenState.idle => _buildIdleBody(),
-        SosScreenState.countdown => _buildCountdownBody(),
-        SosScreenState.sending => _buildSendingBody(),
-        SosScreenState.active => _buildActiveBody(),
-      };
-    }
+    final Widget bodyContent = switch (_screenState) {
+      SosScreenState.idle => _buildIdleBody(),
+      SosScreenState.countdown => _buildCountdownBody(),
+      SosScreenState.sending => _buildSendingBody(),
+      SosScreenState.active => _buildActiveBody(),
+    };
 
     return Scaffold(
       appBar: AppBar(
@@ -679,24 +804,32 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
           style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.5),
         ),
         actions: [
-          GestureDetector(
-            onTapDown: (_) => _startDevHoldTimer(),
-            onTapUp: (_) => _cancelDevHoldTimer(),
-            onTapCancel: _cancelDevHoldTimer,
-            child: Container(
-              margin: const EdgeInsets.only(right: 12),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: const Color(0xFF21262D),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: Colors.white24),
-              ),
-              child: Text(
-                badgeText,
-                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-              ),
+          Container(
+            margin: const EdgeInsets.only(right: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: const Color(0xFF21262D),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Colors.white24),
+            ),
+            child: Text(
+              badgeText,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
             ),
           ),
+          if (_screenState == SosScreenState.idle &&
+              !_isFakeIdleStealth &&
+              widget.onSignOutRequested != null)
+            IconButton(
+              key: const ValueKey('logout_button'),
+              tooltip: widget.authSession.isAuthenticated
+                  ? 'Sign out'
+                  : 'Back to Sign In',
+              icon: const Icon(Icons.logout, size: 18),
+              onPressed: () {
+                unawaited(widget.onSignOutRequested!.call());
+              },
+            ),
         ],
       ),
       body: SafeArea(
@@ -708,390 +841,10 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     );
   }
 
-  Widget _buildRoleToggle() {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 14),
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white12),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: _roleSegmentButton(
-              label: 'Student Mode',
-              icon: Icons.person_outline,
-              selected: _roleMode == AppRoleMode.student,
-              onTap: () => setState(() => _roleMode = AppRoleMode.student),
-            ),
-          ),
-          const SizedBox(width: 4),
-          Expanded(
-            child: _roleSegmentButton(
-              label: 'Guard / Haven Mode',
-              icon: Icons.shield_outlined,
-              selected: _roleMode == AppRoleMode.guard,
-              onTap: () {
-                setState(() => _roleMode = AppRoleMode.guard);
-                unawaited(_refreshFullScreenPermission());
-                if (!_fcmRegistered && !_isRegisteringFcm) {
-                  unawaited(_registerGuardFcmToken());
-                }
-              },
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _roleSegmentButton({
-    required String label,
-    required IconData icon,
-    required bool selected,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFF21262D) : Colors.transparent,
-          borderRadius: BorderRadius.circular(9),
-          border: selected ? Border.all(color: Colors.white24) : null,
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              icon,
-              size: 16,
-              color: selected ? Colors.white : Colors.white54,
-            ),
-            const SizedBox(width: 6),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: selected ? FontWeight.bold : FontWeight.w500,
-                  color: selected ? Colors.white : Colors.white60,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildGuardModeBody() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildRoleToggle(),
-        Container(
-          padding: const EdgeInsets.all(18),
-          decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFF388BFD), width: 1.5),
-          ),
-          child: const Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(Icons.security, color: Color(0xFF58A6FF)),
-                  SizedBox(width: 8),
-                  Text(
-                    'RESPONDER STANDBY ACTIVE',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.1,
-                      color: Color(0xFF58A6FF),
-                    ),
-                  ),
-                ],
-              ),
-              SizedBox(height: 10),
-              Text(
-                'Ready for High-Priority SOS Alerts',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
-                ),
-              ),
-              SizedBox(height: 6),
-              Text(
-                'Alerts route via Android STREAM_ALARM to ring over silent mode and wake the lock screen.',
-                style: TextStyle(color: Colors.white70, fontSize: 13),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: _fcmRegistered
-                  ? const Color(0xFF2EA043)
-                  : Colors.white24,
-            ),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                _fcmRegistered ? Icons.cloud_done : Icons.cloud_upload_outlined,
-                color: _fcmRegistered
-                    ? const Color(0xFF3FB950)
-                    : Colors.white60,
-                size: 20,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  _fcmStatusText,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.white,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              ElevatedButton(
-                onPressed: _isRegisteringFcm ? null : _registerGuardFcmToken,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF21262D),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                ),
-                child: _isRegisteringFcm
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Text('Sync FCM', style: TextStyle(fontSize: 12)),
-              ),
-            ],
-          ),
-        ),
-        if (!_canUseFullScreenIntent) ...[
-          const SizedBox(height: 14),
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: const Color(0xFF3A240B),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFFD29922)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  'Lock-screen wake permission disabled on this device.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFFFFD33D),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                ElevatedButton(
-                  onPressed:
-                      EmergencyPlatformService.openFullScreenIntentSettings,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFFD29922),
-                    foregroundColor: Colors.black,
-                  ),
-                  child: const Text('Allow Full-Screen Lock Display'),
-                ),
-              ],
-            ),
-          ),
-        ],
-        const Spacer(),
-        if (_guardTestSecondsLeft > 0) ...[
-          Container(
-            padding: const EdgeInsets.all(14),
-            margin: const EdgeInsets.only(bottom: 14),
-            decoration: BoxDecoration(
-              color: const Color(0xFF2B1215),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFFFF3B30)),
-            ),
-            child: Text(
-              'Lock your emulator screen now! Waking in ${_guardTestSecondsLeft}s...',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-              ),
-            ),
-          ),
-        ],
-        ElevatedButton.icon(
-          onPressed:
-              _guardTestSecondsLeft > 0 ? null : _startLockScreenAlarmTest,
-          icon: const Icon(Icons.notifications_active, size: 22),
-          label: const Text('Test Lock-Screen Alarm (5s Delay)'),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFFD32F2F),
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(vertical: 18),
-            textStyle: const TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        const Text(
-          'Tap the button, then press Power on your phone/emulator to test locked-screen alarm override.',
-          style: TextStyle(color: Colors.white54, fontSize: 12),
-          textAlign: TextAlign.center,
-        ),
-      ],
-    );
-  }
-
-  Widget _buildGuardAlertBody(IncomingGuardAlert alert) {
-    final otpColor = _parseHexColor(alert.visualOtpColor);
-    final otpTextColor =
-        otpColor.computeLuminance() > 0.5 ? Colors.black : Colors.white;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Container(
-          padding: const EdgeInsets.all(18),
-          decoration: BoxDecoration(
-            color: const Color(0xFF490B0E),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFFFF3B30), width: 2),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Row(
-                    children: [
-                      Icon(Icons.warning_amber_rounded,
-                          color: Colors.white, size: 24),
-                      SizedBox(width: 8),
-                      Text(
-                        'INCOMING CAMPUS SOS',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w900,
-                          letterSpacing: 1.2,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    alert.incidentId,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white70,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Text(
-                'Student ${alert.studentId} requires assistance',
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Nearest Safe Haven: ${alert.havenName} (${alert.distanceM}m away)',
-                style: const TextStyle(color: Colors.white70, fontSize: 14),
-              ),
-            ],
-          ),
-        ),
-        Container(
-          padding: const EdgeInsets.symmetric(vertical: 34, horizontal: 20),
-          decoration: BoxDecoration(
-            color: otpColor,
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Column(
-            children: [
-              Text(
-                'MATCH THIS VISUAL OTP WITH STUDENT',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: 1.3,
-                  color: otpTextColor.withValues(alpha: 0.85),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                alert.visualOtpCode,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 40,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: 2.5,
-                  color: otpTextColor,
-                ),
-              ),
-            ],
-          ),
-        ),
-        ElevatedButton.icon(
-          onPressed: _acknowledgeAndSilenceAlert,
-          icon: const Icon(Icons.volume_off, size: 24),
-          label: const Text('Acknowledge & Silence'),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF1F6F3D),
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(vertical: 18),
-            textStyle: const TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildOfflineQueueBanner() {
     if (_isFakeIdleStealth) return const SizedBox.shrink();
     return ValueListenableBuilder<OfflineQueueStatus>(
-      valueListenable: OfflineQueueService.instance.statusNotifier,
+      valueListenable: widget.offlineQueue.statusNotifier,
       builder: (context, status, _) {
         if (!status.hasPending) return const SizedBox.shrink();
         return Container(
@@ -1147,7 +900,41 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
     return Column(
       children: [
-        if (!_isFakeIdleStealth) _buildRoleToggle(),
+        if (!_isFakeIdleStealth && (_campusName?.isNotEmpty ?? false)) ...[
+          Container(
+            key: const ValueKey('campus_name_pill'),
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: const Color(0xFF161B22),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.white12),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.location_city_outlined,
+                  size: 15,
+                  color: Color(0xFF58A6FF),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _campusName!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.white70,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
@@ -1161,10 +948,10 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
               TextField(
                 controller: _urlController,
                 keyboardType: TextInputType.url,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Backend URL',
-                  hintText: 'https://asap-campus-sos.onrender.com',
-                  border: OutlineInputBorder(),
+                  hintText: ApiService.defaultBaseUrl,
+                  border: const OutlineInputBorder(),
                   isDense: true,
                 ),
               ),
@@ -1594,14 +1381,19 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
           // Live Audio Evidence Status Strip
           Container(
+            key: const ValueKey('audio_status_strip'),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             decoration: BoxDecoration(
-              color: const Color(0xFF161B22),
+              color: _audioState.hasRecordingFailure
+                  ? const Color(0xFF3A240B)
+                  : const Color(0xFF161B22),
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
                 color: _audioState.isRecording
                     ? const Color(0xFFFF3B30)
-                    : Colors.white24,
+                    : (_audioState.hasRecordingFailure
+                        ? const Color(0xFFD29922)
+                        : Colors.white24),
               ),
             ),
             child: Row(
@@ -1610,18 +1402,36 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
                   _audioState.isRecording ? Icons.mic : Icons.mic_off,
                   color: _audioState.isRecording
                       ? const Color(0xFFFF3B30)
-                      : Colors.white54,
+                      : (_audioState.hasRecordingFailure
+                          ? const Color(0xFFFFD33D)
+                          : Colors.white54),
                   size: 20,
                 ),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    _audioState.statusSummary,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                    ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_audioState.hasRecordingFailure)
+                        const Text(
+                          'Audio not recording',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFFFFD33D),
+                          ),
+                        ),
+                      Text(
+                        _audioState.statusSummary,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: _audioState.hasRecordingFailure
+                              ? Colors.white70
+                              : Colors.white,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -1646,6 +1456,19 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
                 ),
               ),
             ),
+            if (_smsFallbackStatusMessage != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _smsFallbackStatusMessage!,
+                key: const ValueKey('sms_fallback_status_message'),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFFFFD33D),
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
           ] else ...[
             const SizedBox(height: 6),
@@ -1764,12 +1587,12 @@ class FullScreenVisualOtpScreen extends StatelessWidget {
 class _DeactivatePinDialog extends StatefulWidget {
   final String baseUrl;
   final String incidentId;
-  final String userId;
+  final http.Client? httpClient;
 
   const _DeactivatePinDialog({
     required this.baseUrl,
     required this.incidentId,
-    required this.userId,
+    this.httpClient,
   });
 
   @override
@@ -1801,31 +1624,26 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
 
     try {
       if (widget.incidentId.startsWith('OFFLINE_')) {
-        if (enteredPin == '1234') {
-          if (!mounted) return;
-          Navigator.of(context).pop(
-            const SosCancelResult(action: 'STOP_ALL', status: 'RESOLVED'),
-          );
-          return;
-        }
-        if (enteredPin == '9999') {
-          if (!mounted) return;
-          Navigator.of(context).pop(
-            const SosCancelResult(
-              action: 'FAKE_CANCEL_CONTINUE_SILENTLY',
-              status: 'ACTIVE',
-            ),
-          );
-          return;
-        }
-        throw Exception('Invalid PIN');
+        final verifyRes = await ApiService.verifyPin(
+          rawBaseUrl: widget.baseUrl,
+          pin: enteredPin,
+          client: widget.httpClient,
+        );
+        if (!mounted) return;
+        Navigator.of(context).pop(
+          SosCancelResult(
+            action: verifyRes.action,
+            status: verifyRes.isStopAll ? 'RESOLVED' : 'ACTIVE',
+          ),
+        );
+        return;
       }
 
       final result = await ApiService.cancelSos(
         baseUrl: widget.baseUrl,
         incidentId: widget.incidentId,
         pin: enteredPin,
-        userId: widget.userId,
+        client: widget.httpClient,
       );
       if (!mounted) return;
       Navigator.of(context).pop(result);

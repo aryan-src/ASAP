@@ -9,6 +9,8 @@ import 'package:sqflite/sqflite.dart';
 
 import 'package:asap_core/asap_core.dart';
 
+const int _offlineDbVersion = 2;
+
 class OfflineQueueStatus {
   final int pendingSosCount;
   final int pendingAudioCount;
@@ -62,7 +64,7 @@ class OfflineQueueService {
 
     _db = await openDatabase(
       dbPath,
-      version: 1,
+      version: _offlineDbVersion,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE cached_sanctuaries (
@@ -79,10 +81,10 @@ class OfflineQueueService {
         await db.execute('''
           CREATE TABLE pending_sos (
             local_id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
+            user_id TEXT,
             latitude REAL NOT NULL,
             longitude REAL NOT NULL,
-            battery_level INTEGER NOT NULL,
+            battery_level INTEGER,
             is_duress INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             server_incident_id TEXT
@@ -94,12 +96,65 @@ class OfflineQueueService {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             local_sos_id TEXT,
             incident_id TEXT,
+            user_id TEXT,
             file_path TEXT NOT NULL,
             chunk_index INTEGER NOT NULL,
             sha256_hash TEXT NOT NULL,
             recorded_at TEXT NOT NULL
           )
         ''');
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          // Non-destructive v1 -> v2 migration: preserve every queued SOS and audio row
+          // while relaxing pending_sos.user_id and battery_level to nullable and adding
+          // pending_audio.user_id for per-user queue isolation.
+          await db.execute('''
+            CREATE TABLE pending_sos_v2 (
+              local_id TEXT PRIMARY KEY,
+              user_id TEXT,
+              latitude REAL NOT NULL,
+              longitude REAL NOT NULL,
+              battery_level INTEGER,
+              is_duress INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              server_incident_id TEXT
+            )
+          ''');
+          await db.execute('''
+            INSERT INTO pending_sos_v2 (
+              local_id, user_id, latitude, longitude, battery_level,
+              is_duress, created_at, server_incident_id
+            )
+            SELECT
+              local_id,
+              CASE WHEN TRIM(user_id) = '' THEN NULL ELSE user_id END,
+              latitude,
+              longitude,
+              battery_level,
+              is_duress,
+              created_at,
+              server_incident_id
+            FROM pending_sos
+          ''');
+          await db.execute('DROP TABLE pending_sos');
+          await db.execute('ALTER TABLE pending_sos_v2 RENAME TO pending_sos');
+
+          final audioCols = await db.rawQuery('PRAGMA table_info(pending_audio)');
+          final hasUserIdCol = audioCols.any((c) => c['name'] == 'user_id');
+          if (!hasUserIdCol) {
+            await db.execute('ALTER TABLE pending_audio ADD COLUMN user_id TEXT');
+          }
+          await db.execute('''
+            UPDATE pending_audio
+            SET user_id = (
+              SELECT pending_sos.user_id
+              FROM pending_sos
+              WHERE pending_sos.local_id = pending_audio.local_sos_id
+            )
+            WHERE user_id IS NULL AND local_sos_id IS NOT NULL
+          ''');
+        }
       },
     );
 
@@ -137,19 +192,21 @@ class OfflineQueueService {
 
   Future<void> enqueuePendingSos({
     required String localId,
-    required String userId,
+    String? userId,
     required double latitude,
     required double longitude,
-    int batteryLevel = 85,
+    int? batteryLevel,
     bool isDuress = false,
     required String createdAt,
   }) async {
+    final normalizedUserId =
+        (userId != null && userId.trim().isNotEmpty) ? userId.trim() : null;
     final db = await _database();
     await db.insert(
       'pending_sos',
       {
         'local_id': localId,
-        'user_id': userId,
+        'user_id': normalizedUserId,
         'latitude': latitude,
         'longitude': longitude,
         'battery_level': batteryLevel,
@@ -194,6 +251,7 @@ class OfflineQueueService {
   Future<void> enqueuePendingAudio({
     String? localSosId,
     String? incidentId,
+    String? userId,
     required String filePath,
     required int chunkIndex,
     required String sha256Hash,
@@ -202,9 +260,27 @@ class OfflineQueueService {
     final resolvedIncidentId = incidentId ??
         (localSosId != null ? _syncedLocalToServerIds[localSosId] : null);
     final db = await _database();
+
+    String? resolvedUserId =
+        (userId != null && userId.trim().isNotEmpty) ? userId.trim() : null;
+    if (resolvedUserId == null && localSosId != null) {
+      final matches = await db.query(
+        'pending_sos',
+        columns: ['user_id'],
+        where: 'local_id = ?',
+        whereArgs: [localSosId],
+        limit: 1,
+      );
+      if (matches.isNotEmpty) {
+        final raw = matches.first['user_id']?.toString().trim() ?? '';
+        if (raw.isNotEmpty) resolvedUserId = raw;
+      }
+    }
+
     await db.insert('pending_audio', {
       'local_sos_id': localSosId,
       'incident_id': resolvedIncidentId,
+      'user_id': resolvedUserId,
       'file_path': filePath,
       'chunk_index': chunkIndex,
       'sha256_hash': sha256Hash,
@@ -215,9 +291,14 @@ class OfflineQueueService {
 
   Future<void> startConnectivityMonitor({
     required String Function() getBaseUrl,
+    required String? Function() getCurrentUserId,
+    required bool Function() hasActiveToken,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
   }) async {
     await init();
+    if (Platform.environment['FLUTTER_TEST'] == 'true') {
+      return;
+    }
     try {
       final current = await Connectivity().checkConnectivity();
       _isOffline = current.every((r) => r == ConnectivityResult.none);
@@ -236,6 +317,8 @@ class OfflineQueueService {
         unawaited(
           flushPending(
             baseUrl: getBaseUrl(),
+            currentUserId: getCurrentUserId(),
+            hasActiveToken: hasActiveToken(),
             onSosSynced: onSosSynced,
           ),
         );
@@ -245,9 +328,16 @@ class OfflineQueueService {
 
   Future<int> flushPending({
     required String baseUrl,
+    String? currentUserId,
+    bool hasActiveToken = true,
     http.Client? client,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
   }) async {
+    final normalizedUserId = currentUserId?.trim() ?? '';
+    if (normalizedUserId.isEmpty || !hasActiveToken) {
+      await _refreshStatus();
+      return 0;
+    }
     if (_isFlushing) return 0;
     _isFlushing = true;
     int syncedCount = 0;
@@ -257,21 +347,24 @@ class OfflineQueueService {
     try {
       final db = await _database();
 
-      // 1. Flush queued SOS triggers first so queued audio clips get real incident_ids
+      // 1. Flush queued SOS triggers ONLY for the currently authenticated student.
+      // Rows with NULL user_id (triggered before any login) or belonging to a different
+      // student are left untouched in SQLite and never reassigned.
       final pendingSosRows = await db.query(
         'pending_sos',
-        where: 'server_incident_id IS NULL',
+        where: 'server_incident_id IS NULL AND user_id = ?',
+        whereArgs: [normalizedUserId],
       );
 
       for (final row in pendingSosRows) {
         final localId = row['local_id'] as String;
         try {
+          final rawBattery = row['battery_level'] as num?;
           final result = await ApiService.triggerSos(
             rawBaseUrl: baseUrl,
-            userId: row['user_id'] as String,
             latitude: (row['latitude'] as num).toDouble(),
             longitude: (row['longitude'] as num).toDouble(),
-            batteryLevel: (row['battery_level'] as num).toInt(),
+            batteryLevel: rawBattery?.toInt(),
             isDuress: ((row['is_duress'] as num?) ?? 0) == 1,
             client: client,
           );
@@ -282,28 +375,29 @@ class OfflineQueueService {
           batch.update(
             'pending_audio',
             {'incident_id': result.incidentId},
-            where: 'local_sos_id = ?',
-            whereArgs: [localId],
+            where: 'local_sos_id = ? AND user_id = ?',
+            whereArgs: [localId, normalizedUserId],
           );
           batch.delete(
             'pending_sos',
-            where: 'local_id = ?',
-            whereArgs: [localId],
+            where: 'local_id = ? AND user_id = ?',
+            whereArgs: [localId, normalizedUserId],
           );
           await batch.commit(noResult: true);
 
           syncedCount++;
           onSosSynced?.call(localId, result);
         } catch (_) {
-          // Stop flushing if backend is still unreachable
+          // Stop flushing on network error or 401 while keeping queued rows intact
           break;
         }
       }
 
-      // 2. Flush all pending audio chunks that now have a real server incident_id
+      // 2. Flush pending audio chunks ONLY for the currently authenticated student
       final pendingAudioRows = await db.query(
         'pending_audio',
-        where: 'incident_id IS NOT NULL',
+        where: 'incident_id IS NOT NULL AND user_id = ?',
+        whereArgs: [normalizedUserId],
         orderBy: 'id ASC',
       );
 
@@ -344,7 +438,7 @@ class OfflineQueueService {
             syncedCount++;
           }
         } catch (_) {
-          // Keep file & SQLite row intact for next reconnect retry
+          // Keep file & SQLite row intact for next reconnect/re-login retry
           break;
         }
       }
@@ -358,6 +452,18 @@ class OfflineQueueService {
     }
 
     return syncedCount;
+  }
+
+  @visibleForTesting
+  Future<List<Map<String, dynamic>>> debugDumpPendingSos() async {
+    final db = await _database();
+    return db.query('pending_sos', orderBy: 'created_at ASC');
+  }
+
+  @visibleForTesting
+  Future<List<Map<String, dynamic>>> debugDumpPendingAudio() async {
+    final db = await _database();
+    return db.query('pending_audio', orderBy: 'id ASC');
   }
 
   Future<void> _refreshStatus() async {

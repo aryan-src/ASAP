@@ -3,12 +3,84 @@ import 'package:asap_core/models.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
+class ApiHttpException implements Exception {
+  final int statusCode;
+  final String message;
+
+  const ApiHttpException(this.statusCode, this.message);
+
+  @override
+  String toString() => message;
+}
+
+class ApiUnauthorizedException extends ApiHttpException {
+  const ApiUnauthorizedException([String message = 'Session expired (401)'])
+      : super(401, message);
+}
+
 class ApiService {
+  static const String defaultBaseUrl = String.fromEnvironment(
+    'ASAP_API_BASE_URL',
+    defaultValue: 'https://asap-campus-sos.onrender.com',
+  );
+
+  /// Optional global Bearer token provider wired by the host application.
+  static Future<String?> Function()? tokenProvider;
+
+  /// Optional global callback invoked when any authenticated API endpoint returns 401.
+  /// [source] identifies the call site (e.g. `'sos_trigger'`, `'audio_upload'`,
+  /// `'campus_config'`) so callers can defer navigation during active emergencies.
+  static void Function(String source)? onUnauthorized;
+
   static String normalizeBaseUrl(String rawUrl) {
     return rawUrl.trim().replaceAll(RegExp(r'/+$'), '');
   }
 
-  /// Calls `GET <baseUrl>/health` to verify backend reachability.
+  static Future<Map<String, String>> _buildHeaders({
+    String? authToken,
+    Map<String, String>? extra,
+  }) async {
+    final headers = <String, String>{};
+    if (extra != null) {
+      headers.addAll(extra);
+    }
+    final resolvedToken =
+        (authToken ?? await tokenProvider?.call())?.trim() ?? '';
+    if (resolvedToken.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $resolvedToken';
+    }
+    return headers;
+  }
+
+  static String _extractDetail(String body, String fallback) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic> && decoded['detail'] != null) {
+        return decoded['detail'].toString();
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  static Never _throwForStatus(
+    int statusCode,
+    String body, {
+    required String source,
+    required String fallbackPrefix,
+  }) {
+    if (statusCode == 401) {
+      onUnauthorized?.call(source);
+      throw ApiUnauthorizedException(
+        _extractDetail(body, 'Session expired (401)'),
+      );
+    }
+    throw ApiHttpException(
+      statusCode,
+      _extractDetail(body, '$fallbackPrefix ($statusCode)'),
+    );
+  }
+
+  /// Calls `GET <baseUrl>/health` to verify backend reachability (public).
   static Future<String> checkHealth(
     String rawBaseUrl, {
     http.Client? client,
@@ -28,7 +100,139 @@ class ApiService {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         return data['status']?.toString() ?? 'Connected';
       }
-      throw Exception('HTTP ${response.statusCode}');
+      throw ApiHttpException(
+        response.statusCode,
+        'HTTP ${response.statusCode}',
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Calls `POST <baseUrl>/api/v1/auth/login` and returns an [AuthSession].
+  static Future<AuthSession> login({
+    required String rawBaseUrl,
+    required String userId,
+    required String password,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    if (baseUrl.isEmpty) {
+      throw Exception('Enter a backend URL first');
+    }
+
+    final httpClient = client ?? http.Client();
+    try {
+      final response = await httpClient
+          .post(
+            Uri.parse('$baseUrl/api/v1/auth/login'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'user_id': userId.trim(),
+              'password': password,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return AuthSession.fromJson(data);
+      }
+      throw ApiHttpException(
+        response.statusCode,
+        _extractDetail(
+          response.body,
+          'Login failed (${response.statusCode})',
+        ),
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Calls `POST <baseUrl>/api/v1/auth/verify-pin` (student only) to verify PIN
+  /// server-side without mutating an incident (used for offline/queued SOS cancel).
+  static Future<PinVerifyResult> verifyPin({
+    required String rawBaseUrl,
+    required String pin,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final headers = await _buildHeaders(
+        authToken: authToken,
+        extra: const {'Content-Type': 'application/json'},
+      );
+      final response = await httpClient
+          .post(
+            Uri.parse('$baseUrl/api/v1/auth/verify-pin'),
+            headers: headers,
+            body: jsonEncode({'pin': pin}),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return PinVerifyResult.fromJson(data);
+      }
+      if (response.statusCode == 403 || response.statusCode == 400) {
+        throw ApiHttpException(
+          response.statusCode,
+          _extractDetail(response.body, 'Invalid PIN'),
+        );
+      }
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'verify_pin',
+        fallbackPrefix: 'PIN verification failed',
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Fetches `GET <baseUrl>/api/v1/campus/config` for the authenticated user's campus.
+  static Future<CampusConfig> fetchCampusConfig(
+    String rawBaseUrl, {
+    String? campusId,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final query = (campusId != null && campusId.trim().isNotEmpty)
+          ? '?campus_id=${Uri.encodeQueryComponent(campusId.trim())}'
+          : '';
+      final headers = await _buildHeaders(authToken: authToken);
+      final response = await httpClient
+          .get(
+            Uri.parse('$baseUrl/api/v1/campus/config$query'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return CampusConfig.fromJson(data);
+      }
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'campus_config',
+        fallbackPrefix: 'Campus config fetch failed',
+      );
     } finally {
       if (client == null) {
         httpClient.close();
@@ -37,28 +241,33 @@ class ApiService {
   }
 
   /// Calls `POST <baseUrl>/api/v1/sos/trigger` matching API_CONTRACT.md.
+  /// Student identity comes from the Bearer JWT; `user_id` is not sent in the body.
   static Future<SosTriggerResult> triggerSos({
     required String rawBaseUrl,
-    required String userId,
     required double latitude,
     required double longitude,
-    int batteryLevel = 85,
+    int? batteryLevel,
     bool isDuress = false,
+    String? timestamp,
+    String? authToken,
     http.Client? client,
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final httpClient = client ?? http.Client();
 
     try {
+      final headers = await _buildHeaders(
+        authToken: authToken,
+        extra: const {'Content-Type': 'application/json'},
+      );
       final response = await httpClient
           .post(
             Uri.parse('$baseUrl/api/v1/sos/trigger'),
-            headers: {'Content-Type': 'application/json'},
+            headers: headers,
             body: jsonEncode({
-              'user_id': userId,
               'latitude': latitude,
               'longitude': longitude,
-              'timestamp': DateTime.now().toUtc().toIso8601String(),
+              'timestamp': timestamp ?? DateTime.now().toUtc().toIso8601String(),
               'battery_level': batteryLevel,
               'is_duress': isDuress,
             }),
@@ -69,7 +278,12 @@ class ApiService {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         return SosTriggerResult.fromJson(data);
       }
-      throw Exception('Server error (${response.statusCode}): ${response.body}');
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'sos_trigger',
+        fallbackPrefix: 'Server error',
+      );
     } finally {
       if (client == null) {
         httpClient.close();
@@ -85,11 +299,14 @@ class ApiService {
     required int chunkIndex,
     required String sha256Hash,
     required String recordedAt,
+    String? authToken,
     http.Client? client,
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final uri = Uri.parse('$baseUrl/api/v1/sos/$incidentId/audio');
+    final headers = await _buildHeaders(authToken: authToken);
     final request = http.MultipartRequest('POST', uri)
+      ..headers.addAll(headers)
       ..fields['chunk_index'] = chunkIndex.toString()
       ..fields['sha256_hash'] = sha256Hash
       ..fields['recorded_at'] = recordedAt
@@ -111,7 +328,12 @@ class ApiService {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         return AudioUploadResult.fromJson(data);
       }
-      throw Exception('Audio upload failed (${response.statusCode}): ${response.body}');
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'audio_upload',
+        fallbackPrefix: 'Audio upload failed',
+      );
     } finally {
       if (client == null) {
         httpClient.close();
@@ -119,24 +341,28 @@ class ApiService {
     }
   }
 
-  /// Calls `POST <baseUrl>/api/v1/sos/<incidentId>/cancel` with the user's PIN.
+  /// Calls `POST <baseUrl>/api/v1/sos/<incidentId>/cancel` with the student's PIN.
+  /// Student identity comes from the Bearer JWT; `user_id` is not sent in the body.
   static Future<SosCancelResult> cancelSos({
     required String baseUrl,
     required String incidentId,
     required String pin,
-    String userId = 'STU_101',
+    String? authToken,
     http.Client? client,
   }) async {
     final normalizedBase = normalizeBaseUrl(baseUrl);
     final httpClient = client ?? http.Client();
 
     try {
+      final headers = await _buildHeaders(
+        authToken: authToken,
+        extra: const {'Content-Type': 'application/json'},
+      );
       final response = await httpClient
           .post(
             Uri.parse('$normalizedBase/api/v1/sos/$incidentId/cancel'),
-            headers: {'Content-Type': 'application/json'},
+            headers: headers,
             body: jsonEncode({
-              'user_id': userId,
               'pin': pin,
             }),
           )
@@ -147,9 +373,17 @@ class ApiService {
         return SosCancelResult.fromJson(data);
       }
       if (response.statusCode == 403 || response.statusCode == 400) {
-        throw Exception('Invalid PIN');
+        throw ApiHttpException(
+          response.statusCode,
+          _extractDetail(response.body, 'Invalid PIN'),
+        );
       }
-      throw Exception('Cancel failed (${response.statusCode}): ${response.body}');
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'cancel_sos',
+        fallbackPrefix: 'Cancel failed',
+      );
     } finally {
       if (client == null) {
         httpClient.close();
@@ -163,16 +397,21 @@ class ApiService {
     required String campusRegId,
     required String fcmToken,
     String role = 'guard',
+    String? authToken,
     http.Client? client,
   }) async {
     final normalizedBase = normalizeBaseUrl(baseUrl);
     final httpClient = client ?? http.Client();
 
     try {
+      final headers = await _buildHeaders(
+        authToken: authToken,
+        extra: const {'Content-Type': 'application/json'},
+      );
       final response = await httpClient
           .post(
             Uri.parse('$normalizedBase/api/v1/users/fcm-token'),
-            headers: {'Content-Type': 'application/json'},
+            headers: headers,
             body: jsonEncode({
               'campus_reg_id': campusRegId,
               'fcm_token': fcmToken,
@@ -182,7 +421,12 @@ class ApiService {
           .timeout(const Duration(seconds: 8));
 
       if (response.statusCode != 200 && response.statusCode != 201) {
-        throw Exception('FCM register failed (${response.statusCode}): ${response.body}');
+        _throwForStatus(
+          response.statusCode,
+          response.body,
+          source: 'register_fcm',
+          fallbackPrefix: 'FCM register failed',
+        );
       }
     } finally {
       if (client == null) {
@@ -194,14 +438,23 @@ class ApiService {
   /// Fetches active Safe Havens from `GET <baseUrl>/api/v1/sanctuaries` for offline caching.
   static Future<List<CachedSanctuary>> fetchSanctuaries(
     String baseUrl, {
+    String? campusId,
+    String? authToken,
     http.Client? client,
   }) async {
     final normalizedBase = normalizeBaseUrl(baseUrl);
     final httpClient = client ?? http.Client();
 
     try {
+      final query = (campusId != null && campusId.trim().isNotEmpty)
+          ? '?campus_id=${Uri.encodeQueryComponent(campusId.trim())}'
+          : '';
+      final headers = await _buildHeaders(authToken: authToken);
       final response = await httpClient
-          .get(Uri.parse('$normalizedBase/api/v1/sanctuaries'))
+          .get(
+            Uri.parse('$normalizedBase/api/v1/sanctuaries$query'),
+            headers: headers,
+          )
           .timeout(const Duration(seconds: 6));
 
       if (response.statusCode == 200) {
@@ -210,7 +463,12 @@ class ApiService {
             .map((e) => CachedSanctuary.fromJson(e as Map<String, dynamic>))
             .toList();
       }
-      throw Exception('Sanctuaries fetch failed (${response.statusCode})');
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'sanctuaries',
+        fallbackPrefix: 'Sanctuaries fetch failed',
+      );
     } finally {
       if (client == null) {
         httpClient.close();

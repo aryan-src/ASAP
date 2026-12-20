@@ -1,12 +1,43 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:io';
 
+import 'package:asap_core/asap_core.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
+import 'package:mobile_app/services/offline_queue_service.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
-import 'package:asap_core/asap_core.dart';
-import 'package:mobile_app/services/offline_queue_service.dart';
+/// Injectable audio recorder abstraction so tests can supply a fake recorder
+/// while production uses the real `record` plugin with zero silent suppression.
+abstract class AudioRecorderClient {
+  Future<bool> hasPermission();
+  Future<void> start(RecordConfig config, {required String path});
+  Future<bool> isRecording();
+  Future<String?> stop();
+  Future<void> dispose();
+}
+
+class _RealAudioRecorderClient implements AudioRecorderClient {
+  final AudioRecorder _inner = AudioRecorder();
+
+  @override
+  Future<bool> hasPermission() => _inner.hasPermission();
+
+  @override
+  Future<void> start(RecordConfig config, {required String path}) =>
+      _inner.start(config, path: path);
+
+  @override
+  Future<bool> isRecording() => _inner.isRecording();
+
+  @override
+  Future<String?> stop() => _inner.stop();
+
+  @override
+  Future<void> dispose() => _inner.dispose();
+}
 
 class AudioEvidenceState {
   final bool isRecording;
@@ -28,6 +59,8 @@ class AudioEvidenceState {
     this.queuedOfflineCount = 0,
     this.errorMessage,
   });
+
+  bool get hasRecordingFailure => !isRecording && errorMessage != null;
 
   String get statusSummary {
     if (errorMessage != null && !isRecording) {
@@ -54,8 +87,9 @@ class AudioEvidenceService {
   static const int chunkSeconds = 30;
   static const int minStopUploadSeconds = 2;
 
-  final AudioRecorder _recorder = AudioRecorder();
+  final AudioRecorderClient _recorder;
   final OfflineQueueService _offlineQueue;
+  final Future<Directory> Function() _directoryProvider;
 
   Timer? _ticker;
   bool _active = false;
@@ -72,10 +106,24 @@ class AudioEvidenceService {
   String? _baseUrl;
   String? _incidentId;
   String? _localSosId;
+  String? _userId;
   void Function(AudioEvidenceState)? _onStatusChanged;
 
-  AudioEvidenceService({OfflineQueueService? offlineQueue})
-      : _offlineQueue = offlineQueue ?? OfflineQueueService.instance;
+  AudioEvidenceService({
+    OfflineQueueService? offlineQueue,
+    AudioRecorderClient? recorder,
+    Future<Directory> Function()? directoryProvider,
+  })  : _offlineQueue = offlineQueue ?? OfflineQueueService.instance,
+        _recorder = recorder ?? _RealAudioRecorderClient(),
+        _directoryProvider =
+            directoryProvider ?? getApplicationDocumentsDirectory;
+
+  void _logAudioFailure(String contextLabel, Object error) {
+    final errorSummary = error is PlatformException
+        ? '${error.runtimeType}(${error.code})'
+        : '${error.runtimeType}';
+    developer.log('$contextLabel: $errorSummary', name: 'asap.audio');
+  }
 
   AudioEvidenceState _snapshot() {
     return AudioEvidenceState(
@@ -106,15 +154,29 @@ class AudioEvidenceService {
     required String baseUrl,
     required String incidentId,
     String? localSosId,
+    String? userId,
     required void Function(AudioEvidenceState) onStatusChanged,
   }) async {
     await stop();
     _onStatusChanged = onStatusChanged;
 
-    final bool hasPermission = await _recorder.hasPermission();
-    if (!hasPermission) {
+    final bool hasPermission;
+    try {
+      hasPermission = await _recorder.hasPermission();
+    } catch (e) {
+      _logAudioFailure('Microphone permission check failed', e);
       _active = false;
-      _errorMessage = 'Mic permission denied — SOS active without audio';
+      _errorMessage = 'Audio not recording — Microphone permission error';
+      _emit();
+      return;
+    }
+    if (!hasPermission) {
+      developer.log(
+        'Microphone permission denied; SOS active without audio',
+        name: 'asap.audio',
+      );
+      _active = false;
+      _errorMessage = 'Audio not recording — Microphone permission denied';
       _emit();
       return;
     }
@@ -130,6 +192,7 @@ class AudioEvidenceService {
     _baseUrl = baseUrl;
     _incidentId = incidentId;
     _localSosId = localSosId;
+    _userId = userId;
 
     try {
       await _startChunk(_chunkIndex);
@@ -145,18 +208,18 @@ class AudioEvidenceService {
         }
       });
     } catch (e) {
+      _logAudioFailure('Audio recording failed to start', e);
       _active = false;
-      _errorMessage =
-          'Audio start failed: ${e.toString().replaceFirst('Exception: ', '')}';
+      _errorMessage = 'Audio not recording — Recorder unavailable';
       _emit();
     }
   }
 
   Future<void> _startChunk(int index) async {
-    final Directory docsDir = await getApplicationDocumentsDirectory();
+    final Directory docsDir = await _directoryProvider();
     final Directory audioDir = Directory('${docsDir.path}/asap_audio');
-    if (!await audioDir.exists()) {
-      await audioDir.create(recursive: true);
+    if (!audioDir.existsSync()) {
+      audioDir.createSync(recursive: true);
     }
 
     final String safePrefix =
@@ -214,7 +277,9 @@ class AudioEvidenceService {
         );
       }
     } catch (e) {
-      _errorMessage = 'Chunk rotate error: $e';
+      _logAudioFailure('Audio chunk rotation failed', e);
+      _active = false;
+      _errorMessage = 'Audio not recording — Recorder interrupted';
       _emit();
     } finally {
       _rotating = false;
@@ -239,8 +304,10 @@ class AudioEvidenceService {
       if (await _recorder.isRecording()) {
         stoppedPath = await _recorder.stop();
       }
-    } catch (_) {
+    } catch (e) {
+      _logAudioFailure('Audio recorder stop failed', e);
       stoppedPath = null;
+      _errorMessage ??= 'Audio not recording — Stop error';
     }
     _emit();
 
@@ -283,6 +350,7 @@ class AudioEvidenceService {
         await _offlineQueue.enqueuePendingAudio(
           localSosId: _localSosId ?? incidentId,
           incidentId: null,
+          userId: _userId,
           filePath: path,
           chunkIndex: chunkIndex,
           sha256Hash: sha256Hash,
@@ -317,6 +385,7 @@ class AudioEvidenceService {
         await _offlineQueue.enqueuePendingAudio(
           localSosId: _localSosId,
           incidentId: incidentId.startsWith('OFFLINE_') ? null : incidentId,
+          userId: _userId,
           filePath: path,
           chunkIndex: chunkIndex,
           sha256Hash: sha256Hash,
@@ -349,6 +418,11 @@ class AudioEvidenceService {
     _active = false;
     _ticker?.cancel();
     _ticker = null;
-    await _recorder.dispose();
+    try {
+      await _recorder.dispose();
+    } catch (e) {
+      _logAudioFailure('Audio recorder dispose failed', e);
+      rethrow;
+    }
   }
 }

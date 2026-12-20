@@ -1,3 +1,110 @@
+/// Fallback SMS gateway / dispatch number used ONLY when explicitly provided at
+/// build/run time via `--dart-define=ASAP_FALLBACK_SMS_NUMBER=+91...`.
+/// Defaults to empty so no personal or placeholder number ships in source.
+const String kFallbackSmsGatewayNumber = String.fromEnvironment(
+  'ASAP_FALLBACK_SMS_NUMBER',
+  defaultValue: '',
+);
+
+class AuthSession {
+  final String accessToken;
+  final String role;
+  final String userId;
+  final String? campusId;
+  final String? campusName;
+
+  const AuthSession({
+    required this.accessToken,
+    required this.role,
+    required this.userId,
+    this.campusId,
+    this.campusName,
+  });
+
+  factory AuthSession.fromJson(Map<String, dynamic> json) {
+    return AuthSession(
+      accessToken: json['access_token'] as String,
+      role: json['role'] as String,
+      userId: json['user_id'] as String,
+      campusId: json['campus_id'] as String?,
+      campusName: json['campus_name'] as String?,
+    );
+  }
+
+  AuthSession copyWith({
+    String? campusId,
+    String? campusName,
+  }) {
+    return AuthSession(
+      accessToken: accessToken,
+      role: role,
+      userId: userId,
+      campusId: campusId ?? this.campusId,
+      campusName: campusName ?? this.campusName,
+    );
+  }
+}
+
+class MapTileConfig {
+  final String? tileUrl;
+  final String attribution;
+  final int maxZoom;
+
+  const MapTileConfig({
+    this.tileUrl,
+    required this.attribution,
+    required this.maxZoom,
+  });
+
+  factory MapTileConfig.fromJson(Map<String, dynamic> json) {
+    return MapTileConfig(
+      tileUrl: json['tile_url'] as String?,
+      attribution: (json['attribution'] as String?) ?? '',
+      maxZoom: (json['maxZoom'] as num?)?.toInt() ?? 19,
+    );
+  }
+}
+
+class CampusConfig {
+  final String campusId;
+  final String name;
+  final double centerLat;
+  final double centerLon;
+  final double radiusM;
+  final double minRadiusM;
+  final List<CachedSanctuary> sanctuaries;
+  final MapTileConfig? map;
+
+  const CampusConfig({
+    required this.campusId,
+    required this.name,
+    required this.centerLat,
+    required this.centerLon,
+    required this.radiusM,
+    this.minRadiusM = 0.0,
+    required this.sanctuaries,
+    this.map,
+  });
+
+  factory CampusConfig.fromJson(Map<String, dynamic> json) {
+    final rawSanctuaries =
+        (json['sanctuaries'] as List<dynamic>?) ?? const <dynamic>[];
+    final rawMap = json['map'] as Map<String, dynamic>?;
+    return CampusConfig(
+      campusId: json['campus_id'] as String,
+      name: json['name'] as String,
+      centerLat: (json['center_lat'] as num).toDouble(),
+      centerLon: (json['center_lon'] as num).toDouble(),
+      radiusM: (json['radius_m'] as num).toDouble(),
+      minRadiusM: (json['min_radius_m'] as num?)?.toDouble() ?? 0.0,
+      sanctuaries: rawSanctuaries
+          .map((e) => CachedSanctuary.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      map: rawMap != null ? MapTileConfig.fromJson(rawMap) : null,
+    );
+  }
+}
+
 class NearestHaven {
   final String id;
   final String name;
@@ -30,7 +137,7 @@ class NearestHaven {
 }
 
 class CachedSanctuary {
-  static const String defaultSmsGatewayNumber = '+919999000112';
+  static const String defaultSmsGatewayNumber = kFallbackSmsGatewayNumber;
 
   final String id;
   final String name;
@@ -162,5 +269,18 @@ class SosCancelResult {
       action: json['action'] as String,
       status: json['status'] as String,
     );
+  }
+}
+
+class PinVerifyResult {
+  final String action;
+
+  const PinVerifyResult({required this.action});
+
+  bool get isStopAll => action == 'STOP_ALL';
+  bool get isDuressStealth => action == 'FAKE_CANCEL_CONTINUE_SILENTLY';
+
+  factory PinVerifyResult.fromJson(Map<String, dynamic> json) {
+    return PinVerifyResult(action: json['action'] as String);
   }
 }

@@ -56,10 +56,13 @@ class LocalGeoMath {
     return closest;
   }
 
-  /// Resolves a valid campus SMS recipient number with demo gateway fallback.
-  static String resolveSmsRecipient({
+  /// Resolves a valid campus SMS recipient number, returning `null` if neither
+  /// the nearest haven nor [fallbackPhone] (defaults to [kFallbackSmsGatewayNumber])
+  /// has a configured number.
+  static String? resolveSmsRecipient({
     NearestHaven? haven,
     List<CachedSanctuary> sanctuaries = const [],
+    String fallbackPhone = kFallbackSmsGatewayNumber,
   }) {
     final havenPhone = haven?.contactPhone?.trim();
     if (havenPhone != null && havenPhone.isNotEmpty) {
@@ -72,7 +75,8 @@ class LocalGeoMath {
         }
       }
     }
-    return CachedSanctuary.defaultSmsGatewayNumber;
+    final trimmedFallback = fallbackPhone.trim();
+    return trimmedFallback.isNotEmpty ? trimmedFallback : null;
   }
 
   /// Builds `sms:<phone>?body=...` using Uri.encodeComponent so Google Messages
@@ -81,8 +85,16 @@ class LocalGeoMath {
     required String recipientPhone,
     required String smsBody,
   }) {
+    final trimmedPhone = recipientPhone.trim();
+    if (trimmedPhone.isEmpty) {
+      throw ArgumentError.value(
+        recipientPhone,
+        'recipientPhone',
+        'SMS recipient phone number must not be empty',
+      );
+    }
     return Uri.parse(
-      'sms:$recipientPhone?body=${Uri.encodeComponent(smsBody)}',
+      'sms:$trimmedPhone?body=${Uri.encodeComponent(smsBody)}',
     );
   }
 }
