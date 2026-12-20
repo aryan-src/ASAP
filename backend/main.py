@@ -34,6 +34,7 @@ from backend.schemas import (
     IncidentActiveResponse,
     LoginRequest,
     LoginResponse,
+    MapTileConfigResponse,
     NearestHavenResponse,
     SOSCancelRequest,
     SOSCancelResponse,
@@ -614,6 +615,46 @@ def get_sanctuaries(
     return [SanctuaryResponse(**item) for item in sanctuaries_map.values()]
 
 
+DEFAULT_MAP_MAX_ZOOM = 19
+
+
+def get_map_tile_config() -> MapTileConfigResponse:
+    """
+    Build map tile layer config from MAP_TILE_URL, MAP_TILE_KEY, and MAP_TILE_ATTRIBUTION.
+    Never logs MAP_TILE_KEY or resolved URLs, and never falls back to tile.openstreetmap.org.
+    """
+    raw_url = os.getenv("MAP_TILE_URL", "").strip()
+    tile_key = os.getenv("MAP_TILE_KEY", "").strip()
+    attribution = os.getenv("MAP_TILE_ATTRIBUTION", "").strip()
+
+    raw_max_zoom = os.getenv("MAP_TILE_MAX_ZOOM", "").strip()
+    max_zoom = DEFAULT_MAP_MAX_ZOOM
+    if raw_max_zoom:
+        try:
+            parsed = int(raw_max_zoom)
+            if 1 <= parsed <= 22:
+                max_zoom = parsed
+        except ValueError:
+            pass
+
+    if not raw_url:
+        return MapTileConfigResponse(tile_url=None, attribution=attribution, maxZoom=max_zoom)
+
+    if "{key}" in raw_url:
+        if not tile_key:
+            logger.warning("MAP_TILE_URL expects {key} placeholder, but MAP_TILE_KEY is not configured.")
+            return MapTileConfigResponse(tile_url=None, attribution=attribution, maxZoom=max_zoom)
+        resolved_url = raw_url.replace("{key}", tile_key)
+    else:
+        resolved_url = raw_url
+
+    return MapTileConfigResponse(
+        tile_url=resolved_url,
+        attribution=attribution,
+        maxZoom=max_zoom,
+    )
+
+
 @app.get(
     "/api/v1/campus/config",
     response_model=CampusConfigResponse,
@@ -667,6 +708,7 @@ def get_campus_config(
         radius_m=campus_row.get("radius_m", 500.0),
         min_radius_m=campus_row.get("min_radius_m", 0.0),
         sanctuaries=[SanctuaryResponse(**item) for item in sanctuaries_map.values()],
+        map=get_map_tile_config(),
     )
 
 

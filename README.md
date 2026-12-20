@@ -66,6 +66,10 @@ All cloud integrations run cleanly against synthetic in-memory fixtures ONLY whe
 | `JWT_SECRET` | Yes | HS256 JWT signing key (**at least 32 characters**). App refuses to start without it outside mock test mode. |
 | `SEED_CAMPUS_ID` | Seeding only | Target `campus_id` assigned to seeded guards and students by `python -m backend.scripts.seed_users`. |
 | `ALLOWED_ORIGINS` | Optional | Comma-separated CORS allowlist (defaults to same-origin only when unset). |
+| `MAP_TILE_URL` | Recommended (Console) | Leaflet tile URL template for `/dashboard` (optional `{key}` placeholder filled from `MAP_TILE_KEY`). Console never falls back to `tile.openstreetmap.org`. |
+| `MAP_TILE_KEY` | If `{key}` used | Secret API key substituted into `MAP_TILE_URL` (restricted by allowed origin at provider). |
+| `MAP_TILE_ATTRIBUTION` | Recommended (Console) | Required tile provider attribution string rendered on `/dashboard`. |
+| `MAP_TILE_MAX_ZOOM` | Optional | Integer max zoom for Leaflet tile layer (`1`–`22`, defaults to `19`). |
 | `SENTRY_DSN` | Recommended | Sentry DSN for backend error tracking (disabled when blank). Strict `before_send` scrubbing removes auth headers, bodies, tokens, PINs, audio links/paths, and precise coordinates. |
 | `SENTRY_ENVIRONMENT` | Optional | Sentry environment tag (defaults to `production` on Render, `development` locally). |
 | `SENTRY_TRACES_SAMPLE_RATE` | Optional | Defaults to `0.0` (errors only, no performance tracing overhead). |
@@ -138,6 +142,14 @@ flutter build apk --debug
 > **Important on Switching Regions in Render:** Render does **not** move an existing web service between regions. If you currently run a service in Oregon/US or EU and move to Singapore, you must create a **new Render service** in Singapore, which gives you a **new `https://<service>.onrender.com` URL**. Whenever that URL changes, update:
 > 1. The backend URL setting in **`apps/student`** and **`apps/guard`** (rebuilding any hardcoded/default URL in the apps and updating the URL field during testing).
 > 2. `ALLOWED_ORIGINS` (if serving an external frontend) and any external keep-warm pinger / uptime monitor pointing to `/health`.
+
+### Choosing a Map Tile Provider
+
+Public `tile.openstreetmap.org` servers are not meant for production apps and block traffic that violates their tile usage policy. The console loads its tile URL, attribution, and zoom limit from `/api/v1/campus/config` and shows a non-blocking `"Map tiles not configured"` notice (with markers still active) when `MAP_TILE_URL` is unset:
+
+- **Demo:** Use a hosted map tile provider's free tier (for example MapTiler, Stadia Maps, Thunderforest, or Geoapify) and copy its XYZ/raster Leaflet template into `MAP_TILE_URL`, its API key into `MAP_TILE_KEY`, and its required credit line into `MAP_TILE_ATTRIBUTION`.
+- **Pilot:** Use a paid hosted plan with an explicit SLA or self-host static/PMTiles tiles for your campus bounds so external rate limits cannot blank out the guard map during an incident.
+- **Key restriction (important):** Because Leaflet fetches map tiles directly from the guard's browser, the resolved tile URL (including `MAP_TILE_KEY` when `{key}` is used) is visible in browser network requests after sign-in. Always lock your tile provider API key in the provider dashboard to your exact console origin(s) (e.g. `https://<your-app>.onrender.com/*` and `http://localhost:8000/*` during local testing).
 
 ---
 

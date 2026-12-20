@@ -103,6 +103,12 @@ class SanctuaryResponse(BaseModel):
     is_active: bool = True
 
 
+class MapTileConfigResponse(BaseModel):
+    tile_url: Optional[str] = None
+    attribution: str = ""
+    maxZoom: int = 19
+
+
 class CampusConfigResponse(BaseModel):
     campus_id: str
     name: str
@@ -111,6 +117,7 @@ class CampusConfigResponse(BaseModel):
     radius_m: float
     min_radius_m: float
     sanctuaries: List[SanctuaryResponse] = []
+    map: MapTileConfigResponse
 
 
 class FcmTokenRegisterRequest(BaseModel):

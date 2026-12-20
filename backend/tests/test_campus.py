@@ -592,7 +592,63 @@ def test_web_console_uses_dynamic_campus_config_with_no_hardcoded_coords():
     assert "26.5123" not in html
     assert "80.2329" not in html
     assert "CAMPUS_CENTER" not in html
+    assert "tile.openstreetmap.org" not in html
+    assert "Map tiles not configured" in html
     assert "L.circle(" not in html
+
+
+def test_campus_config_map_tile_resolution_and_key_scrubbing(monkeypatch, caplog, capsys):
+    _seed_two_campuses()
+    grd_a = _auth_headers("GRD_CA", "pass-grd-ca")
+
+    # 1. Unauthenticated caller cannot inspect map config or tile key
+    assert client.get("/api/v1/campus/config").status_code == 401
+
+    # 2. Unset MAP_TILE_URL returns tile_url=None (never falls back to tile.openstreetmap.org)
+    monkeypatch.delenv("MAP_TILE_URL", raising=False)
+    monkeypatch.delenv("MAP_TILE_KEY", raising=False)
+    monkeypatch.delenv("MAP_TILE_ATTRIBUTION", raising=False)
+    monkeypatch.delenv("MAP_TILE_MAX_ZOOM", raising=False)
+
+    empty_resp = client.get("/api/v1/campus/config", headers=grd_a)
+    assert empty_resp.status_code == 200
+    empty_map = empty_resp.json()["map"]
+    assert empty_map == {"tile_url": None, "attribution": "", "maxZoom": 19}
+
+    # 3. {key} placeholder without MAP_TILE_KEY returns tile_url=None rather than broken literal {key}
+    monkeypatch.setenv("MAP_TILE_URL", "https://tiles.example.com/v1/{z}/{x}/{y}.png?key={key}")
+    monkeypatch.delenv("MAP_TILE_KEY", raising=False)
+    missing_key_resp = client.get("/api/v1/campus/config", headers=grd_a)
+    assert missing_key_resp.status_code == 200
+    assert missing_key_resp.json()["map"]["tile_url"] is None
+
+    # 4. Configured MAP_TILE_URL + MAP_TILE_KEY + MAP_TILE_ATTRIBUTION resolves cleanly and never logs key
+    caplog.set_level(logging.DEBUG)
+    tile_secret = "super-secret-tile-provider-key-987"
+    monkeypatch.setenv("MAP_TILE_URL", "https://tiles.example.com/v1/{z}/{x}/{y}.png?key={key}")
+    monkeypatch.setenv("MAP_TILE_KEY", tile_secret)
+    monkeypatch.setenv("MAP_TILE_ATTRIBUTION", "© Example Map Tiles")
+    monkeypatch.setenv("MAP_TILE_MAX_ZOOM", "20")
+
+    ok_resp = client.get("/api/v1/campus/config", headers=grd_a)
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["map"] == {
+        "tile_url": f"https://tiles.example.com/v1/{{z}}/{{x}}/{{y}}.png?key={tile_secret}",
+        "attribution": "© Example Map Tiles",
+        "maxZoom": 20,
+    }
+
+    combined_logs = caplog.text + "\n" + capsys.readouterr().out
+    assert tile_secret not in combined_logs
+
+    # 5. Template without {key} resolves even when MAP_TILE_KEY is empty
+    monkeypatch.setenv("MAP_TILE_URL", "https://selfhosted.campus.edu/tiles/{z}/{x}/{y}.png")
+    monkeypatch.delenv("MAP_TILE_KEY", raising=False)
+    monkeypatch.delenv("MAP_TILE_MAX_ZOOM", raising=False)
+    no_placeholder_resp = client.get("/api/v1/campus/config", headers=grd_a)
+    assert no_placeholder_resp.status_code == 200
+    assert no_placeholder_resp.json()["map"]["tile_url"] == "https://selfhosted.campus.edu/tiles/{z}/{x}/{y}.png"
+    assert no_placeholder_resp.json()["map"]["maxZoom"] == 19
 
 
 def test_dev_mock_user_seeding_startup_and_real_mode_refusal(monkeypatch, capsys):

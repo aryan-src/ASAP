@@ -25,6 +25,12 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         sync: false
+      - key: MAP_TILE_URL
+        sync: false
+      - key: MAP_TILE_KEY
+        sync: false
+      - key: MAP_TILE_ATTRIBUTION
+        sync: false
       - key: LOGIN_IP_LIMIT
         value: "100"
       - key: SENTRY_DSN

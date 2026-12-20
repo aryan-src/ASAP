@@ -218,8 +218,16 @@
   <!-- Main Workspace: Map Left + Active Incidents Right -->
   <main id="mainWorkspace" class="hidden flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
     <!-- Map Panel -->
-    <section class="lg:col-span-7 xl:col-span-8 relative min-h-[420px] lg:min-h-0 border-b lg:border-b-0 lg:border-r border-slate-800">
-      <div id="map" class="w-full h-full min-h-[420px] lg:min-h-[calc(100vh-64px)] z-0"></div>
+    <section class="lg:col-span-7 xl:col-span-8 relative min-h-[420px] lg:min-h-0 border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#0d1117]">
+      <div id="map" class="w-full h-full min-h-[420px] lg:min-h-[calc(100vh-64px)] z-0 bg-[#0d1117]"></div>
+
+      <div
+        id="mapTileNotice"
+        role="status"
+        class="hidden absolute top-4 left-1/2 -translate-x-1/2 z-[400] max-w-md rounded-xl border border-amber-500/60 bg-[#161b22]/95 px-4 py-2 text-xs font-semibold text-amber-200 shadow-xl text-center"
+      >
+        Map tiles not configured — set MAP_TILE_URL (and MAP_TILE_KEY if required). Safe Haven and SOS markers remain active.
+      </div>
 
       <!-- Map Legend -->
       <div class="absolute bottom-4 left-4 z-[400] bg-[#161b22]/95 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs space-y-1.5 shadow-xl">
@@ -268,6 +276,7 @@
 
       // DOM elements
       const consoleSubtitle = document.getElementById('consoleSubtitle');
+      const mapTileNotice = document.getElementById('mapTileNotice');
       const headerControls = document.getElementById('headerControls');
       const loginSection = document.getElementById('loginSection');
       const mainWorkspace = document.getElementById('mainWorkspace');
@@ -285,12 +294,9 @@
       const refreshBtn = document.getElementById('refreshBtn');
       const logoutBtn = document.getElementById('logoutBtn');
 
-      // Initialize Leaflet Map neutrally until campus config loads from API
+      // Initialize Leaflet Map neutrally until campus & tile config load from API
       const map = L.map('map').setView([0, 0], 2);
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: 19,
-        attribution: '&copy; OpenStreetMap contributors',
-      }).addTo(map);
+      let activeTileLayer = null;
 
       const sanctuaryLayer = L.layerGroup().addTo(map);
       const incidentLayer = L.layerGroup().addTo(map);
@@ -331,6 +337,12 @@
         return null;
       }
 
+      function safeHttpTileTemplate(rawTemplate) {
+        if (!rawTemplate || typeof rawTemplate !== 'string') return null;
+        const probe = rawTemplate.replace(/\{[a-zA-Z0-9_]+\}/g, '0');
+        return safeHttpUrl(probe) ? rawTemplate.trim() : null;
+      }
+
       function computeContrastText(hexColor) {
         const cleaned = String(hexColor || '').replace('#', '').trim();
         if (cleaned.length !== 6) return '#000000';
@@ -368,6 +380,11 @@
         }
         hasCenteredOnCampus = false;
         consoleSubtitle.textContent = DEFAULT_SUBTITLE;
+        if (activeTileLayer) {
+          map.removeLayer(activeTileLayer);
+          activeTileLayer = null;
+        }
+        mapTileNotice.classList.add('hidden');
         sanctuaryLayer.clearLayers();
         incidentLayer.clearLayers();
         renderedCards.clear();
@@ -484,6 +501,24 @@
           }
 
           consoleSubtitle.textContent = `${config.name} (${config.campus_id}) • Authenticated Console & Private SHA-256 Audio`;
+
+          const mapCfg = config.map || {};
+          const validTileTemplate = safeHttpTileTemplate(mapCfg.tile_url);
+          if (activeTileLayer) {
+            map.removeLayer(activeTileLayer);
+            activeTileLayer = null;
+          }
+          if (validTileTemplate) {
+            const parsedMaxZoom = Number(mapCfg.maxZoom);
+            const maxZoom = Number.isFinite(parsedMaxZoom) && parsedMaxZoom > 0 ? parsedMaxZoom : 19;
+            activeTileLayer = L.tileLayer(validTileTemplate, {
+              maxZoom,
+              attribution: escapeHtml(mapCfg.attribution || ''),
+            }).addTo(map);
+            mapTileNotice.classList.add('hidden');
+          } else {
+            mapTileNotice.classList.remove('hidden');
+          }
 
           sanctuaryLayer.clearLayers();
           const sanctuaries = Array.isArray(config.sanctuaries) ? config.sanctuaries : [];

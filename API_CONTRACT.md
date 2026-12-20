@@ -219,7 +219,7 @@ Returns active verified Safe Havens.
 
 ## 7. GET /api/v1/campus/config
 **Allowed roles:** `student`, `guard` (returns JWT `campus_id` config; `403` on unassigned account or mismatched `?campus_id=`), `admin` (accepts optional `?campus_id=<id>`, or returns the admin's `campus_id` / first active campus).  
-Returns campus map center, perimeter radius, `min_radius_m` (`0.0` while donut geofence is disabled), and active sanctuaries for that campus. Returns `404 Not Found` if no campus has been seeded yet.
+Returns campus map center, perimeter radius, `min_radius_m` (`0.0` while donut geofence is disabled), active sanctuaries for that campus, and the resolved Web Console `map` tile config (`tile_url` resolved from `MAP_TILE_URL` + `MAP_TILE_KEY`, `attribution` from `MAP_TILE_ATTRIBUTION`, and `maxZoom` from `MAP_TILE_MAX_ZOOM` default `19`). `tile_url` is `null` if `MAP_TILE_URL` is unset or expects a missing `MAP_TILE_KEY` (never defaults to `tile.openstreetmap.org`). Returns `404 Not Found` if no campus has been seeded yet.
 
 ### Response Body (JSON) — Status 200 OK
 ```json
@@ -241,7 +241,12 @@ Returns campus map center, perimeter radius, `min_radius_m` (`0.0` while donut g
       "contact_phone": "+000000000001",
       "is_active": true
     }
-  ]
+  ],
+  "map": {
+    "tile_url": "https://tiles.example.com/styles/dark/{z}/{x}/{y}.png?key=<resolved_key>",
+    "attribution": "© Tile Provider © OpenStreetMap contributors",
+    "maxZoom": 19
+  }
 }
 ```
 

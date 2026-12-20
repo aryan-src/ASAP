@@ -47,6 +47,8 @@ _SENSITIVE_EXACT_KEYS = frozenset(
         "jwt",
         "secret",
         "jwt_secret",
+        "map_tile_key",
+        "tile_url",
         "service_role_key",
         "supabase_service_role_key",
         "upstash_redis_url",
