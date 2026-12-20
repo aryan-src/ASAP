@@ -220,7 +220,8 @@ Polled by Campus Security Web Console.
 ---
 
 ## 5. POST /api/v1/users/fcm-token
-**Allowed roles:** `guard` (own `campus_reg_id` only), `admin` (any existing user; `404` if target user does not exist).
+**Allowed roles:** `guard` (own `campus_reg_id` only), `admin` (any existing user; `404` if target user does not exist).  
+Registering an FCM token clears that same token from any other user row so each device token belongs to at most one user at a time.
 
 ### Request Body (JSON)
 ```json
@@ -234,6 +235,21 @@ Polled by Campus Security Web Console.
 ```json
 {
   "status": "registered",
+  "campus_reg_id": "<guard_or_user_id>",
+  "role": "guard"
+}
+```
+
+---
+
+## 5b. DELETE /api/v1/users/fcm-token
+**Allowed roles:** `guard` (own `campus_reg_id` only; omitting `?campus_reg_id=` clears the authenticated user's token), `admin` (own or `?campus_reg_id=<user_id>` for any existing user; `404` if target user does not exist).  
+Clears the stored `fcm_token` (`NULL` in database) on logout so that former devices immediately stop receiving emergency alerts. Idempotent if already cleared.
+
+### Response Body (JSON) — Status 200 OK
+```json
+{
+  "status": "unregistered",
   "campus_reg_id": "<guard_or_user_id>",
   "role": "guard"
 }

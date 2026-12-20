@@ -121,6 +121,7 @@ def test_missing_token_returns_401_everywhere():
         ).status_code
         == 401
     )
+    assert client.delete("/api/v1/users/fcm-token").status_code == 401
     assert client.get("/api/v1/sanctuaries").status_code == 401
 
 
@@ -228,6 +229,10 @@ def test_rbac_student_forbidden_on_guard_admin_and_vice_versa():
             json={"campus_reg_id": "STU_A", "fcm_token": "tok"},
             headers=stu_hdr,
         ).status_code
+        == 403
+    )
+    assert (
+        client.delete("/api/v1/users/fcm-token", headers=stu_hdr).status_code
         == 403
     )
 
@@ -374,6 +379,49 @@ def test_guard_vs_admin_fcm_registration_rules():
             headers=adm_hdr,
         ).status_code
         == 404
+    )
+
+    # Guard cannot unregister another guard's token (403)
+    assert (
+        client.delete(
+            "/api/v1/users/fcm-token?campus_reg_id=GRD_B",
+            headers=grd_a_hdr,
+        ).status_code
+        == 403
+    )
+
+    # Guard can unregister own token cleanly (and call is idempotent)
+    unreg_self = client.delete("/api/v1/users/fcm-token", headers=grd_a_hdr)
+    assert unreg_self.status_code == 200
+    assert unreg_self.json() == {
+        "status": "unregistered",
+        "campus_reg_id": "GRD_A",
+        "role": "guard",
+    }
+    assert db.get_user_by_reg_id("GRD_A")["fcm_token"] is None
+    assert client.delete("/api/v1/users/fcm-token", headers=grd_a_hdr).status_code == 200
+
+    # Admin can unregister any existing user's token; 404 if missing; 400 on blank id
+    unreg_adm = client.delete(
+        "/api/v1/users/fcm-token?campus_reg_id=GRD_B",
+        headers=adm_hdr,
+    )
+    assert unreg_adm.status_code == 200
+    assert unreg_adm.json()["campus_reg_id"] == "GRD_B"
+    assert db.get_user_by_reg_id("GRD_B")["fcm_token"] is None
+    assert (
+        client.delete(
+            "/api/v1/users/fcm-token?campus_reg_id=NO_SUCH_USER",
+            headers=adm_hdr,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.delete(
+            "/api/v1/users/fcm-token?campus_reg_id=",
+            headers=adm_hdr,
+        ).status_code
+        == 400
     )
 
 

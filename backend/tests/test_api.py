@@ -374,6 +374,152 @@ def test_register_fcm_token_and_dispatch_on_sos(monkeypatch):
     assert dispatched[0][0] == ["fake-guard-token-abc"]
     assert dispatched[0][1] == incident_id
 
+    # Guard unregisters their own FCM token -> future SOS receives no push for GRD_TEST
+    unreg_resp = client.delete("/api/v1/users/fcm-token", headers=guard_headers)
+    assert unreg_resp.status_code == 200
+    assert unreg_resp.json() == {
+        "status": "unregistered",
+        "campus_reg_id": "GRD_TEST",
+        "role": "guard",
+    }
+
+    sos_after = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 10.0, "longitude": 10.0},
+        headers=stu_headers,
+    )
+    assert sos_after.status_code == 201
+    assert len(dispatched) == 1  # No push dispatched after token cleared
+
+
+def test_registering_same_fcm_token_moves_ownership_from_previous_guard(monkeypatch):
+    dispatched = []
+
+    def fake_send_push(tokens, incident_data):
+        dispatched.append((list(tokens), incident_data["incident_id"]))
+        return len(tokens)
+
+    monkeypatch.setattr(fcm_service, "send_emergency_push", fake_send_push)
+
+    db.upsert_campus(
+        {
+            "id": "campus_one",
+            "name": "Campus One",
+            "center_lat": 11.0,
+            "center_lon": 21.0,
+            "radius_m": 500.0,
+            "min_radius_m": 0.0,
+            "is_active": True,
+        }
+    )
+    db.upsert_campus(
+        {
+            "id": "campus_two",
+            "name": "Campus Two",
+            "center_lat": 12.0,
+            "center_lon": 22.0,
+            "radius_m": 500.0,
+            "min_radius_m": 0.0,
+            "is_active": True,
+        }
+    )
+    create_test_user("STU_C1", "student", "stu-c1-pass!", campus_id="campus_one")
+    create_test_user("GRD_01", "guard", "grd-01-pass!", campus_id="campus_one")
+    create_test_user("GRD_02", "guard", "grd-02-pass!", campus_id="campus_one")
+    create_test_user("GRD_03", "guard", "grd-03-pass!", campus_id="campus_two")
+    create_test_user("STU_C2", "student", "stu-c2-pass!", campus_id="campus_two")
+
+    stu_headers = login_headers(client, "STU_C1", "stu-c1-pass!")
+    grd1_headers = login_headers(client, "GRD_01", "grd-01-pass!")
+    grd2_headers = login_headers(client, "GRD_02", "grd-02-pass!")
+    grd3_headers = login_headers(client, "GRD_03", "grd-03-pass!")
+    stu2_headers = login_headers(client, "STU_C2", "stu-c2-pass!")
+
+    shared_token = "shared-device-fcm-token-999"
+
+    # GRD_01 registers token first on campus_one
+    assert (
+        client.post(
+            "/api/v1/users/fcm-token",
+            json={"fcm_token": shared_token},
+            headers=grd1_headers,
+        ).status_code
+        == 200
+    )
+    assert db.get_user_by_reg_id("GRD_01")["fcm_token"] == shared_token
+
+    # GRD_02 logs in on the same device and registers the same token -> clears GRD_01
+    assert (
+        client.post(
+            "/api/v1/users/fcm-token",
+            json={"fcm_token": shared_token},
+            headers=grd2_headers,
+        ).status_code
+        == 200
+    )
+    assert db.get_user_by_reg_id("GRD_01")["fcm_token"] is None
+    assert db.get_user_by_reg_id("GRD_02")["fcm_token"] == shared_token
+    assert [
+        u["campus_reg_id"]
+        for u in (
+            db.get_user_by_reg_id("GRD_01"),
+            db.get_user_by_reg_id("GRD_02"),
+            db.get_user_by_reg_id("GRD_03"),
+        )
+        if u["fcm_token"] == shared_token
+    ] == ["GRD_02"]
+
+    # SOS on campus_one dispatches once (for GRD_02 only)
+    sos_c1_first = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 11.0, "longitude": 21.0},
+        headers=stu_headers,
+    )
+    assert sos_c1_first.status_code == 201
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == [shared_token]
+
+    # Same token moves to GRD_03 on campus_two -> clears GRD_02; campus_one gets 0 pushes
+    assert (
+        client.post(
+            "/api/v1/users/fcm-token",
+            json={"fcm_token": shared_token},
+            headers=grd3_headers,
+        ).status_code
+        == 200
+    )
+    assert db.get_user_by_reg_id("GRD_01")["fcm_token"] is None
+    assert db.get_user_by_reg_id("GRD_02")["fcm_token"] is None
+    assert db.get_user_by_reg_id("GRD_03")["fcm_token"] == shared_token
+
+    sos_c1_after = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 11.0, "longitude": 21.0},
+        headers=stu_headers,
+    )
+    assert sos_c1_after.status_code == 201
+    assert len(dispatched) == 1  # No push to campus_one (GRD_01/GRD_02)
+
+    sos_c2 = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 12.0, "longitude": 22.0},
+        headers=stu2_headers,
+    )
+    assert sos_c2.status_code == 201
+    assert len(dispatched) == 2
+    assert dispatched[1][0] == [shared_token]
+
+    # Guard logout clears GRD_03's token -> future campus_two SOS sends 0 pushes
+    assert client.delete("/api/v1/users/fcm-token", headers=grd3_headers).status_code == 200
+    assert db.get_user_by_reg_id("GRD_03")["fcm_token"] is None
+    sos_c2_after = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 12.0, "longitude": 22.0},
+        headers=stu2_headers,
+    )
+    assert sos_c2_after.status_code == 201
+    assert len(dispatched) == 2
+
 
 def test_fcm_parse_credentials_json_raw_and_base64():
     sample_sa = {

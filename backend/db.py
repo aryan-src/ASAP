@@ -482,8 +482,9 @@ def upsert_user_fcm_token(
     fcm_token: str,
 ) -> Optional[Dict[str, Any]]:
     """
-    Update an existing user's FCM push token in Supabase users (or local mock).
-    Returns None if the user does not exist; never creates passwordless users or changes role.
+    Update an existing user's FCM push token in Supabase users (or local mock),
+    clearing the same token from any other user row so one token belongs to at
+    most one user. Returns None if the user does not exist.
     """
     client = get_supabase_client()
     if client is None:
@@ -492,6 +493,15 @@ def upsert_user_fcm_token(
         user = local_users_db.get(campus_reg_id)
         if user is None:
             return None
+        for other_id, other_user in local_users_db.items():
+            if other_id != campus_reg_id and other_user.get("fcm_token") == fcm_token:
+                other_user["fcm_token"] = None
+        for other_id in list(local_fcm_tokens.keys()):
+            if (
+                other_id != campus_reg_id
+                and local_fcm_tokens[other_id].get("fcm_token") == fcm_token
+            ):
+                del local_fcm_tokens[other_id]
         user["fcm_token"] = fcm_token
         record = {
             "campus_reg_id": campus_reg_id,
@@ -515,6 +525,9 @@ def upsert_user_fcm_token(
             return None
 
         user_row = existing.data[0]
+        client.table("users").update({"fcm_token": None}).eq(
+            "fcm_token", fcm_token
+        ).neq("campus_reg_id", campus_reg_id).execute()
         client.table("users").update({"fcm_token": fcm_token}).eq(
             "campus_reg_id", campus_reg_id
         ).execute()
@@ -527,6 +540,52 @@ def upsert_user_fcm_token(
         }
     except Exception as exc:
         logger.error("Failed to save FCM token for %s: %s", campus_reg_id, exc, exc_info=True)
+        raise
+
+
+def clear_user_fcm_token(campus_reg_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Clear an existing user's FCM token (users.fcm_token = NULL / None).
+    Returns None if the user does not exist; idempotent if already cleared.
+    """
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return None
+        user = local_users_db.get(campus_reg_id)
+        if user is None:
+            return None
+        user["fcm_token"] = None
+        local_fcm_tokens.pop(campus_reg_id, None)
+        return {
+            "campus_reg_id": campus_reg_id,
+            "role": user["role"],
+            "campus_id": user.get("campus_id"),
+        }
+
+    try:
+        existing = (
+            client.table("users")
+            .select("campus_reg_id, role, campus_id")
+            .eq("campus_reg_id", campus_reg_id)
+            .limit(1)
+            .execute()
+        )
+        if not existing.data:
+            return None
+
+        user_row = existing.data[0]
+        client.table("users").update({"fcm_token": None}).eq(
+            "campus_reg_id", campus_reg_id
+        ).execute()
+        logger.info("Cleared FCM token for %s (%s)", campus_reg_id, user_row["role"])
+        return {
+            "campus_reg_id": campus_reg_id,
+            "role": user_row["role"],
+            "campus_id": user_row.get("campus_id"),
+        }
+    except Exception as exc:
+        logger.error("Failed to clear FCM token for %s: %s", campus_reg_id, exc, exc_info=True)
         raise
 
 

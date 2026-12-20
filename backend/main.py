@@ -323,6 +323,30 @@ def verify_pin(
     return PinVerifyResponse(action="FAKE_CANCEL_CONTINUE_SILENTLY")
 
 
+def _resolve_fcm_target_id(
+    current_user: Dict[str, Any],
+    requested_id: Optional[str],
+    action: str,
+) -> str:
+    """Resolve and authorize the target campus_reg_id for FCM register/unregister."""
+    caller_id = current_user["sub"]
+    caller_role = current_user["role"]
+    target_id = requested_id.strip() if requested_id is not None else caller_id
+
+    if not target_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid campus_reg_id",
+        )
+
+    if caller_role == "guard" and target_id != caller_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Guards can only {action} their own FCM token",
+        )
+    return target_id
+
+
 @app.post(
     "/api/v1/users/fcm-token",
     response_model=FcmTokenRegisterResponse,
@@ -332,31 +356,13 @@ def register_fcm_token(
     payload: FcmTokenRegisterRequest,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
-    caller_id = current_user["sub"]
-    caller_role = current_user["role"]
-    target_id = (
-        payload.campus_reg_id.strip()
-        if payload.campus_reg_id is not None
-        else caller_id
-    )
+    target_id = _resolve_fcm_target_id(current_user, payload.campus_reg_id, "register")
 
-    if not target_id:
+    if current_user["role"] == "guard" and payload.role is not None and payload.role != "guard":
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid campus_reg_id",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guards cannot specify another role",
         )
-
-    if caller_role == "guard":
-        if target_id != caller_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Guards can only register their own FCM token",
-            )
-        if payload.role is not None and payload.role != "guard":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Guards cannot specify another role",
-            )
 
     updated = db.upsert_user_fcm_token(
         campus_reg_id=target_id,
@@ -372,6 +378,31 @@ def register_fcm_token(
         status="registered",
         campus_reg_id=updated["campus_reg_id"],
         role=updated["role"],
+    )
+
+
+@app.delete(
+    "/api/v1/users/fcm-token",
+    response_model=FcmTokenRegisterResponse,
+    tags=["Users"],
+)
+def unregister_fcm_token(
+    campus_reg_id: Optional[str] = None,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
+    target_id = _resolve_fcm_target_id(current_user, campus_reg_id, "unregister")
+
+    cleared = db.clear_user_fcm_token(target_id)
+    if cleared is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {target_id} not found",
+        )
+
+    return FcmTokenRegisterResponse(
+        status="unregistered",
+        campus_reg_id=cleared["campus_reg_id"],
+        role=cleared["role"],
     )
 
 
