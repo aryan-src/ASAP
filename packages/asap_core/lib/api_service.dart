@@ -244,8 +244,11 @@ class ApiService {
   /// Student identity comes from the Bearer JWT; `user_id` is not sent in the body.
   static Future<SosTriggerResult> triggerSos({
     required String rawBaseUrl,
-    required double latitude,
-    required double longitude,
+    double? latitude,
+    double? longitude,
+    String locationSource = SosLocationFix.sourceLive,
+    double? locationAccuracyM,
+    int? locationAgeSeconds,
     int? batteryLevel,
     bool isDuress = false,
     String? timestamp,
@@ -260,17 +263,36 @@ class ApiService {
         authToken: authToken,
         extra: const {'Content-Type': 'application/json'},
       );
+      final bool hasCoords = latitude != null &&
+          longitude != null &&
+          latitude.isFinite &&
+          longitude.isFinite &&
+          !(latitude == 0.0 && longitude == 0.0);
+      final String resolvedSource =
+          hasCoords ? locationSource : SosLocationFix.sourceUnavailable;
+
+      final payload = <String, dynamic>{
+        'location_source': resolvedSource,
+        'timestamp': timestamp ?? DateTime.now().toUtc().toIso8601String(),
+        'battery_level': batteryLevel,
+        'is_duress': isDuress,
+      };
+      if (hasCoords) {
+        payload['latitude'] = latitude;
+        payload['longitude'] = longitude;
+        if (locationAccuracyM != null) {
+          payload['location_accuracy_m'] = locationAccuracyM;
+        }
+        if (locationAgeSeconds != null) {
+          payload['location_age_seconds'] = locationAgeSeconds;
+        }
+      }
+
       final response = await httpClient
           .post(
             Uri.parse('$baseUrl/api/v1/sos/trigger'),
             headers: headers,
-            body: jsonEncode({
-              'latitude': latitude,
-              'longitude': longitude,
-              'timestamp': timestamp ?? DateTime.now().toUtc().toIso8601String(),
-              'battery_level': batteryLevel,
-              'is_duress': isDuress,
-            }),
+            body: jsonEncode(payload),
           )
           .timeout(const Duration(seconds: 10));
 

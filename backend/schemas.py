@@ -1,5 +1,8 @@
-from typing import List, Optional
-from pydantic import BaseModel, Field
+import math
+from typing import List, Literal, Optional
+from pydantic import BaseModel, Field, model_validator
+
+LocationSource = Literal["live", "last_known", "unavailable"]
 
 
 class LoginRequest(BaseModel):
@@ -24,11 +27,41 @@ class NearestHavenResponse(BaseModel):
 
 class SOSTriggerRequest(BaseModel):
     user_id: Optional[str] = None
-    latitude: float
-    longitude: float
+    latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    location_source: Optional[LocationSource] = None
+    location_accuracy_m: Optional[float] = Field(default=None, ge=0.0, le=50000.0)
+    location_age_seconds: Optional[int] = Field(default=None, ge=0, le=2592000)
     timestamp: Optional[str] = None
     battery_level: Optional[int] = Field(default=None, ge=0, le=100)
     is_duress: bool = False
+
+    @model_validator(mode="after")
+    def validate_location_fields(self) -> "SOSTriggerRequest":
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError(
+                "latitude and longitude must both be provided or both omitted"
+            )
+        if self.latitude is not None and self.longitude is not None:
+            if not (math.isfinite(self.latitude) and math.isfinite(self.longitude)):
+                raise ValueError("latitude and longitude must be finite numbers")
+            if self.latitude == 0.0 and self.longitude == 0.0:
+                raise ValueError("Null Island (0, 0) is not a valid SOS coordinate")
+        if self.location_accuracy_m is not None and not math.isfinite(self.location_accuracy_m):
+            raise ValueError("location_accuracy_m must be finite")
+        if self.location_source == "unavailable" and (
+            self.latitude is not None or self.longitude is not None
+        ):
+            raise ValueError(
+                "latitude and longitude must be null when location_source is unavailable"
+            )
+        if self.location_source in ("live", "last_known") and (
+            self.latitude is None or self.longitude is None
+        ):
+            raise ValueError(
+                "latitude and longitude are required when location_source is live or last_known"
+            )
+        return self
 
 
 class SOSTriggerResponse(BaseModel):
@@ -37,6 +70,8 @@ class SOSTriggerResponse(BaseModel):
     visual_otp_color: str
     visual_otp_code: str
     nearest_haven: Optional[NearestHavenResponse] = None
+    location_status: str = "live"
+    location_age_seconds: Optional[int] = None
 
 
 class AudioUploadResponse(BaseModel):
@@ -88,8 +123,12 @@ class IncidentActiveResponse(BaseModel):
     user_id: str
     user_name: Optional[str] = None
     campus_id: Optional[str] = None
-    latitude: float
-    longitude: float
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    location_status: str = "live"
+    location_source: Optional[str] = None
+    location_age_seconds: Optional[int] = None
+    location_accuracy_m: Optional[float] = None
     battery_level: Optional[int] = None
     status: str
     is_duress: bool

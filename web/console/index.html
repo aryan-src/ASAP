@@ -237,6 +237,10 @@
           <span>Active SOS / Duress Beacon</span>
         </div>
         <div class="flex items-center gap-2">
+          <span class="w-3 h-3 rounded-full border-2 border-amber-400 bg-amber-400/20 inline-block"></span>
+          <span>Stale GPS (Cached / Aged &gt;60s)</span>
+        </div>
+        <div class="flex items-center gap-2">
           <span class="w-3 h-3 rounded-full bg-emerald-400 border border-emerald-900 inline-block"></span>
           <span>Stationary Safe Haven (500m Mesh)</span>
         </div>
@@ -360,8 +364,31 @@
       }
 
       function formatCoord(val) {
+        if (val === null || val === undefined || val === '') return '--';
         const num = Number(val);
         return Number.isFinite(num) ? num.toFixed(4) : '--';
+      }
+
+      function resolveLocationStatus(inc) {
+        const raw = String(inc && inc.location_status ? inc.location_status : '').toLowerCase();
+        if (raw === 'unavailable' || raw === 'stale' || raw === 'live') {
+          return raw;
+        }
+        return inc && inc.latitude !== null && inc.latitude !== undefined &&
+          inc.longitude !== null && inc.longitude !== undefined
+          ? 'live'
+          : 'unavailable';
+      }
+
+      function formatStalePillLabel(inc) {
+        const rawAge = inc ? inc.location_age_seconds : null;
+        if (rawAge === null || rawAge === undefined) return 'Stale GPS';
+        const ageNum = Number(rawAge);
+        if (!Number.isFinite(ageNum) || ageNum < 0) return 'Stale GPS';
+        if (ageNum >= 60) {
+          return `Stale GPS (${Math.max(1, Math.round(ageNum / 60))}m old)`;
+        }
+        return `Stale GPS (${Math.round(ageNum)}s old)`;
       }
 
       function clearAudioKeysFor(incidentId) {
@@ -573,9 +600,10 @@
 
         const body = createEl('div', 'p-4 space-y-3');
 
-        // Header Row: Incident ID + Status Badge + Time
+        // Header Row: Incident ID + Status Badge + Location Freshness Pill + Time
+        const locStatus = resolveLocationStatus(inc);
         const headerRow = createEl('div', 'flex items-center justify-between gap-2');
-        const leftGroup = createEl('div', 'flex items-center gap-2');
+        const leftGroup = createEl('div', 'flex flex-wrap items-center gap-2');
         const statusBadge = createEl(
           'span',
           `px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase ${
@@ -585,6 +613,24 @@
         );
         const idLabel = createEl('span', 'font-mono text-sm font-bold text-white', inc.incident_id);
         leftGroup.append(statusBadge, idLabel);
+
+        if (locStatus === 'unavailable') {
+          leftGroup.append(
+            createEl(
+              'span',
+              'px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/50',
+              'GPS unavailable',
+            ),
+          );
+        } else if (locStatus === 'stale') {
+          leftGroup.append(
+            createEl(
+              'span',
+              'px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/50',
+              formatStalePillLabel(inc),
+            ),
+          );
+        }
 
         const timeEl = createEl('span', 'text-xs text-slate-400', formatTime(inc.created_at));
         headerRow.append(leftGroup, timeEl);
@@ -598,13 +644,18 @@
           createEl('div', 'font-semibold text-slate-100', `${inc.user_name || 'Student'} (${inc.user_id})`),
         );
 
+        const gpsSummary = locStatus === 'unavailable'
+          ? 'GPS unavailable'
+          : (locStatus === 'stale'
+              ? `${formatCoord(inc.latitude)}, ${formatCoord(inc.longitude)} (${formatStalePillLabel(inc)})`
+              : `${formatCoord(inc.latitude)}, ${formatCoord(inc.longitude)}`);
         const batteryCol = createEl('div');
         batteryCol.append(
           createEl('div', 'text-slate-400', 'Battery & GPS'),
           createEl(
             'div',
-            'font-semibold text-slate-100',
-            `${inc.battery_level ?? '--'}% • ${formatCoord(inc.latitude)}, ${formatCoord(inc.longitude)}`,
+            locStatus === 'live' ? 'font-semibold text-slate-100' : 'font-semibold text-amber-300',
+            `${inc.battery_level ?? '--'}% • ${gpsSummary}`,
           ),
         );
         metaGrid.append(studentCol, batteryCol);
@@ -612,7 +663,12 @@
 
         // Matched Nearest Safe Haven
         const havenBox = createEl('div', 'rounded-lg bg-emerald-950/30 border border-emerald-700/50 px-3 py-2 text-xs');
-        if (inc.nearest_haven) {
+        if (locStatus === 'unavailable') {
+          havenBox.className = 'rounded-lg bg-amber-950/30 border border-amber-700/50 px-3 py-2 text-xs';
+          havenBox.append(
+            createEl('div', 'text-amber-300 font-semibold', 'GPS unavailable — Dispatch patrol using student profile / audio'),
+          );
+        } else if (inc.nearest_haven) {
           havenBox.append(
             createEl('div', 'text-emerald-400 font-bold uppercase tracking-wider text-[10px]', 'Matched Safe Haven'),
             createEl(
@@ -662,6 +718,7 @@
         card._audioList = audioList;
         card._audioCount = audioCount;
         card._isDuress = Boolean(inc.is_duress);
+        card._locStatus = locStatus;
         return card;
       }
 
@@ -799,24 +856,55 @@
       function renderMapMarkers(incidents) {
         incidentLayer.clearLayers();
         for (const inc of incidents) {
+          const locStatus = resolveLocationStatus(inc);
+          if (
+            locStatus === 'unavailable' ||
+            inc.latitude === null ||
+            inc.latitude === undefined ||
+            inc.longitude === null ||
+            inc.longitude === undefined
+          ) {
+            continue;
+          }
           const lat = Number(inc.latitude);
           const lon = Number(inc.longitude);
-          if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+          if (!Number.isFinite(lat) || !Number.isFinite(lon) || (lat === 0 && lon === 0)) {
+            continue;
+          }
 
-          const pulseIcon = L.divIcon({
-            className: '',
-            html: '<div class="sos-pulse-marker"><div class="sos-pulse-ring"></div><div class="sos-pulse-dot"></div></div>',
-            iconSize: [28, 28],
-            iconAnchor: [14, 14],
-          });
-
-          const marker = L.marker([lat, lon], { icon: pulseIcon });
           const popupNode = createEl('div', 'text-xs text-slate-900 space-y-1');
           popupNode.append(
             createEl('div', 'font-bold text-sm text-red-600', `${inc.incident_id} (${inc.status})`),
             createEl('div', 'font-semibold', `${inc.user_name || 'Student'} (${inc.user_id})`),
+          );
+          if (locStatus === 'stale') {
+            popupNode.append(
+              createEl('div', 'font-semibold text-amber-700', formatStalePillLabel(inc)),
+            );
+          }
+          popupNode.append(
             createEl('div', '', `Visual OTP: ${inc.visual_otp_code}`),
           );
+
+          let marker;
+          if (locStatus === 'stale') {
+            marker = L.circleMarker([lat, lon], {
+              radius: 13,
+              color: '#f59e0b',
+              weight: 3,
+              fillColor: '#fbbf24',
+              fillOpacity: 0.18,
+            });
+          } else {
+            const pulseIcon = L.divIcon({
+              className: '',
+              html: '<div class="sos-pulse-marker"><div class="sos-pulse-ring"></div><div class="sos-pulse-dot"></div></div>',
+              iconSize: [28, 28],
+              iconAnchor: [14, 14],
+            });
+            marker = L.marker([lat, lon], { icon: pulseIcon });
+          }
+
           marker.bindPopup(popupNode);
           marker.on('click', () => {
             const card = renderedCards.get(inc.incident_id);
@@ -878,8 +966,12 @@
 
           for (const inc of incidents) {
             let card = renderedCards.get(inc.incident_id);
-            // Rebuild card if Duress state flipped dynamically
-            if (card && card._isDuress !== Boolean(inc.is_duress)) {
+            const locStatus = resolveLocationStatus(inc);
+            // Rebuild card if Duress or location freshness state flipped dynamically
+            if (
+              card &&
+              (card._isDuress !== Boolean(inc.is_duress) || card._locStatus !== locStatus)
+            ) {
               clearAudioKeysFor(inc.incident_id);
               card.remove();
               renderedCards.delete(inc.incident_id);

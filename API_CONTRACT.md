@@ -67,13 +67,16 @@ Verifies the student's deactivation/duress PIN in constant time against hashed `
 
 ## 1. POST /api/v1/sos/trigger
 **Allowed role:** `student` only (`403` for `guard`, `admin`, or an unassigned student without `campus_id`).  
-Student identity (`sub`) and campus (`campus_id`) come from the JWT. Searches `sanctuaries:<campus_id>` using the campus's `radius_m` and `min_radius_m` config, and dispatches FCM push alerts only to `guard`/`sanctuary_hub` responders of that campus. If `user_id` is included in the body and does not match the token, the request is rejected with `403 Forbidden`.
+Student identity (`sub`) and campus (`campus_id`) come from the JWT. Searches `sanctuaries:<campus_id>` using the campus's `radius_m` and `min_radius_m` config when coordinates are available (skips sanctuary matching when `location_status` is `"unavailable"`), and dispatches FCM push alerts only to `guard`/`sanctuary_hub` responders of that campus. Server authoritatively classifies `location_status` as `"unavailable"` (coordinates omitted or `location_source == "unavailable"`), `"stale"` (`location_source == "last_known"` or `location_age_seconds > 60`), or `"live"`. Coordinates `(0, 0)` (Null Island), partial coordinates, and out-of-range coordinates are rejected with `422 Unprocessable Entity`. If `user_id` is included in the body and does not match the token, the request is rejected with `403 Forbidden`.
 
 ### Request Body (JSON)
 ```json
 {
   "latitude": 10.000000,
   "longitude": 10.000000,
+  "location_source": "live",
+  "location_accuracy_m": 6.5,
+  "location_age_seconds": 0,
   "timestamp": "2026-11-25T22:15:00Z",
   "battery_level": 74,
   "is_duress": false
@@ -85,6 +88,8 @@ Student identity (`sub`) and campus (`campus_id`) come from the JWT. Searches `s
 {
   "incident_id": "INC_42",
   "status": "ACTIVE",
+  "location_status": "live",
+  "location_age_seconds": 0,
   "visual_otp_color": "#FFBF00",
   "visual_otp_code": "AMBER FALCON",
   "nearest_haven": {
@@ -182,6 +187,10 @@ Polled by Campus Security Web Console.
     "campus_id": "<campus_id>",
     "latitude": 10.000000,
     "longitude": 10.000000,
+    "location_status": "live",
+    "location_source": "live",
+    "location_age_seconds": 0,
+    "location_accuracy_m": 6.5,
     "battery_level": 74,
     "status": "ACTIVE",
     "is_duress": false,

@@ -156,6 +156,26 @@ def _log_batch_failures(incident_id: str, batch_response: Any) -> int:
     return failures
 
 
+def build_fcm_location_summary(incident_data: Dict[str, Any]) -> str:
+    """Format explicit location freshness/availability text for guard FCM pushes."""
+    loc_status = str(incident_data.get("location_status") or "").strip().lower()
+    lat = incident_data.get("latitude")
+    lon = incident_data.get("longitude")
+    if loc_status == "unavailable" or lat is None or lon is None:
+        return "location unavailable"
+
+    if loc_status == "stale":
+        age = incident_data.get("location_age_seconds")
+        if age is None:
+            return "stale location"
+        age_int = max(0, int(age))
+        if age_int >= 60:
+            return f"stale location ({max(1, round(age_int / 60))}m old)"
+        return f"stale location ({age_int}s old)"
+
+    return "live"
+
+
 def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int:
     """
     Send a high-priority data-only FCM message to responder devices so locked
@@ -181,16 +201,35 @@ def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int
         return 0
 
     nearest = incident_data.get("nearest_haven") or {}
+    loc_status = str(incident_data.get("location_status") or "").strip().lower()
+    lat = incident_data.get("latitude")
+    lon = incident_data.get("longitude")
+    if not loc_status:
+        loc_status = "unavailable" if (lat is None or lon is None) else "live"
+
+    location_summary = build_fcm_location_summary(incident_data)
+    base_haven_name = str(nearest.get("name") or "Campus Security Dispatch")
+    if loc_status == "unavailable":
+        display_haven = f"Campus Security Dispatch ({location_summary})"
+    elif loc_status == "stale":
+        display_haven = f"{base_haven_name} ({location_summary})"
+    else:
+        display_haven = base_haven_name
+
+    raw_age = incident_data.get("location_age_seconds")
     data_payload = {
         "type": "ASAP_SOS",
         "incident_id": incident_id,
         "student_id": str(incident_data.get("user_id", "")),
         "visual_otp_code": str(incident_data.get("visual_otp_code", "")),
         "visual_otp_color": str(incident_data.get("visual_otp_color", "#FFBF00")),
-        "nearest_haven_name": str(nearest.get("name", "Campus Security Dispatch")),
-        "distance_m": str(nearest.get("distance_m", "0")),
-        "latitude": str(incident_data.get("latitude", "")),
-        "longitude": str(incident_data.get("longitude", "")),
+        "nearest_haven_name": display_haven,
+        "distance_m": str(nearest.get("distance_m", "0")) if loc_status != "unavailable" else "0",
+        "latitude": "" if (loc_status == "unavailable" or lat is None) else str(lat),
+        "longitude": "" if (loc_status == "unavailable" or lon is None) else str(lon),
+        "location_status": loc_status,
+        "location_age_seconds": "" if raw_age is None else str(raw_age),
+        "location_summary": location_summary,
         "is_duress": "true" if incident_data.get("is_duress") else "false",
     }
 

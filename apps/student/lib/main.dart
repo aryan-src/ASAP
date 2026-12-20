@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:asap_core/asap_core.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_app/screens/login_screen.dart';
@@ -33,8 +32,9 @@ class AsapApp extends StatefulWidget {
   final Future<List<int>?> Function(String path)? audioFileReader;
   final Future<void> Function(String path)? audioFileDeleter;
   final http.Client? httpClient;
-  final Future<Position> Function()? locationProvider;
+  final Future<SosLocationFix> Function()? locationProvider;
   final Future<bool> Function(Uri uri)? smsLauncher;
+  final String? smsFallbackPhone;
 
   const AsapApp({
     super.key,
@@ -48,6 +48,7 @@ class AsapApp extends StatefulWidget {
     this.httpClient,
     this.locationProvider,
     this.smsLauncher,
+    this.smsFallbackPhone,
   });
 
   @override
@@ -189,6 +190,7 @@ class _AsapAppState extends State<AsapApp> {
                   httpClient: widget.httpClient,
                   locationProvider: widget.locationProvider,
                   smsLauncher: widget.smsLauncher,
+                  smsFallbackPhone: widget.smsFallbackPhone,
                   autoStartCountdown: _autoStartEmergencyCountdown,
                   onEmergencyStateChanged: (active) {
                     _isEmergencyFlowActive = active;
@@ -222,8 +224,9 @@ class SosHomeScreen extends StatefulWidget {
   final Future<List<int>?> Function(String path)? audioFileReader;
   final Future<void> Function(String path)? audioFileDeleter;
   final http.Client? httpClient;
-  final Future<Position> Function()? locationProvider;
+  final Future<SosLocationFix> Function()? locationProvider;
   final Future<bool> Function(Uri uri)? smsLauncher;
+  final String? smsFallbackPhone;
   final bool autoStartCountdown;
   final void Function(bool isActive)? onEmergencyStateChanged;
   final Future<void> Function()? onSignOutRequested;
@@ -240,6 +243,7 @@ class SosHomeScreen extends StatefulWidget {
     this.httpClient,
     this.locationProvider,
     this.smsLauncher,
+    this.smsFallbackPhone,
     this.autoStartCountdown = false,
     this.onEmergencyStateChanged,
     this.onSignOutRequested,
@@ -269,7 +273,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
   // Active SOS response state
   SosTriggerResult? _activeResult;
-  Position? _lastPosition;
+  SosLocationFix? _lastLocation;
   late final AudioEvidenceService _audioService = AudioEvidenceService(
     offlineQueue: widget.offlineQueue,
     recorder: widget.audioRecorder,
@@ -515,23 +519,16 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       _screenState = SosScreenState.sending;
     });
 
-    final Position pos;
+    SosLocationFix loc;
     try {
-      pos = await (widget.locationProvider ?? LocationService.getCurrentLocation)();
-    } catch (e) {
-      if (!mounted) return;
-      widget.onEmergencyStateChanged?.call(false);
-      setState(() {
-        _screenState = SosScreenState.idle;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(e.toString().replaceFirst('Exception: ', '')),
-          backgroundColor: const Color(0xFF8E2222),
-          duration: const Duration(seconds: 4),
-        ),
+      loc = await (widget.locationProvider ?? LocationService.getCurrentLocation)();
+    } catch (_) {
+      loc = SosLocationFix(
+        latitude: null,
+        longitude: null,
+        source: SosLocationFix.sourceUnavailable,
+        capturedAt: DateTime.now().toUtc().toIso8601String(),
       );
-      return;
     }
 
     final int? batteryLevel = await widget.deviceStatus.readBatteryLevel();
@@ -541,8 +538,11 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       try {
         final SosTriggerResult result = await ApiService.triggerSos(
           rawBaseUrl: _urlController.text,
-          latitude: pos.latitude,
-          longitude: pos.longitude,
+          latitude: loc.hasCoordinates ? loc.latitude : null,
+          longitude: loc.hasCoordinates ? loc.longitude : null,
+          locationSource: loc.source,
+          locationAccuracyM: loc.accuracyM,
+          locationAgeSeconds: loc.ageSeconds,
           batteryLevel: batteryLevel,
           client: widget.httpClient,
         );
@@ -551,7 +551,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         HapticFeedback.vibrate();
 
         setState(() {
-          _lastPosition = pos;
+          _lastLocation = loc;
           _activeResult = result;
           _screenState = SosScreenState.active;
         });
@@ -569,25 +569,32 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       }
     }
 
-    List<CachedSanctuary> sanctuaries = const [];
-    try {
-      sanctuaries = await widget.offlineQueue.getCachedSanctuaries();
-    } catch (_) {}
+    NearestHaven? localHaven;
+    if (loc.hasCoordinates) {
+      List<CachedSanctuary> sanctuaries = const [];
+      try {
+        sanctuaries = await widget.offlineQueue.getCachedSanctuaries();
+      } catch (_) {}
 
-    final NearestHaven? localHaven = LocalGeoMath.findNearestHaven(
-      pos.latitude,
-      pos.longitude,
-      sanctuaries,
-      maxRadiusM: widget.authSession.campusRadiusM ?? 500.0,
-    );
+      localHaven = LocalGeoMath.findNearestHaven(
+        loc.latitude!,
+        loc.longitude!,
+        sanctuaries,
+        maxRadiusM: widget.authSession.campusRadiusM ?? 500.0,
+      );
+    }
     final String localId = 'OFFLINE_${DateTime.now().millisecondsSinceEpoch}';
 
     try {
       await widget.offlineQueue.enqueuePendingSos(
         localId: localId,
         userId: queueOwnerId,
-        latitude: pos.latitude,
-        longitude: pos.longitude,
+        latitude: loc.hasCoordinates ? loc.latitude : null,
+        longitude: loc.hasCoordinates ? loc.longitude : null,
+        locationSource: loc.source,
+        locationAgeSeconds: loc.ageSeconds,
+        locationAccuracyM: loc.accuracyM,
+        locationCapturedAt: loc.capturedAt,
         batteryLevel: batteryLevel,
         isDuress: false,
         createdAt: DateTime.now().toUtc().toIso8601String(),
@@ -597,16 +604,25 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     if (!mounted) return;
     HapticFeedback.vibrate();
 
+    final String offlineLocStatus = loc.isUnavailable
+        ? 'unavailable'
+        : (loc.source == SosLocationFix.sourceLastKnown ||
+                (loc.ageSeconds != null && loc.ageSeconds! > 60)
+            ? 'stale'
+            : 'live');
+
     final offlineResult = SosTriggerResult(
       incidentId: localId,
       status: 'QUEUED_OFFLINE',
       visualOtpColor: '#D29922',
       visualOtpCode: 'OFFLINE QUEUED',
       nearestHaven: localHaven,
+      locationStatus: offlineLocStatus,
+      locationAgeSeconds: loc.ageSeconds,
     );
 
     setState(() {
-      _lastPosition = pos;
+      _lastLocation = loc;
       _activeResult = offlineResult;
       _screenState = SosScreenState.active;
     });
@@ -640,13 +656,20 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   }
 
   Future<void> _sendOfflineSmsFallback() async {
-    final pos = _lastPosition;
-    final haven = _activeResult?.nearestHaven;
-    final latStr = pos != null ? pos.latitude.toStringAsFixed(6) : '0.000000';
-    final lonStr = pos != null ? pos.longitude.toStringAsFixed(6) : '0.000000';
-    final moveTarget = haven?.id ?? 'DISPATCH';
+    final loc = _lastLocation ??
+        SosLocationFix(
+          latitude: null,
+          longitude: null,
+          source: SosLocationFix.sourceUnavailable,
+          capturedAt: DateTime.now().toUtc().toIso8601String(),
+        );
+    final haven = loc.hasCoordinates ? _activeResult?.nearestHaven : null;
     final smsOwner = widget.authSession.lastKnownUserId ?? 'DEVICE';
-    final smsBody = 'ASAP_SOS|$smsOwner|$latStr,$lonStr|MoveTo:$moveTarget';
+    final smsBody = LocalGeoMath.buildOfflineSmsBody(
+      studentLabel: smsOwner,
+      location: loc,
+      haven: haven,
+    );
 
     List<CachedSanctuary> sanctuaries = const [];
     if (haven != null && (haven.contactPhone == null || haven.contactPhone!.isEmpty)) {
@@ -658,6 +681,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     final String? recipientPhone = LocalGeoMath.resolveSmsRecipient(
       haven: haven,
       sanctuaries: sanctuaries,
+      fallbackPhone: widget.smsFallbackPhone ?? kFallbackSmsGatewayNumber,
     );
     if (recipientPhone == null || recipientPhone.isEmpty) {
       if (!mounted) return;
@@ -768,7 +792,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         _isFakeIdleStealth = false;
         _smsFallbackStatusMessage = null;
         _activeResult = null;
-        _lastPosition = null;
+        _lastLocation = null;
         _audioState = const AudioEvidenceState();
         _cancelSlideValue = 0.0;
       });
@@ -1233,6 +1257,24 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     );
   }
 
+  String _formatActiveLocationLine(
+    SosTriggerResult result,
+    SosLocationFix loc,
+  ) {
+    if (loc.isUnavailable || result.locationStatus == 'unavailable') {
+      return 'Location unavailable — Audio & alert dispatched';
+    }
+    final coords =
+        '${loc.latitude!.toStringAsFixed(6)}, ${loc.longitude!.toStringAsFixed(6)}';
+    final int? age = result.locationAgeSeconds ?? loc.ageSeconds;
+    if (result.locationStatus == 'stale' ||
+        loc.source == SosLocationFix.sourceLastKnown) {
+      final ageLabel = age != null ? ' (${age}s old)' : '';
+      return 'Last-known GPS$ageLabel: $coords';
+    }
+    return 'Live GPS: $coords';
+  }
+
   Widget _buildActiveBody() {
     final result = _activeResult!;
     final haven = result.nearestHaven;
@@ -1308,14 +1350,20 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
                         ),
                       ],
                     ),
-                    if (_lastPosition != null) ...[
+                    if (_lastLocation != null) ...[
                       const SizedBox(height: 8),
                       Text(
-                        'GPS Sent: ${_lastPosition!.latitude.toStringAsFixed(6)}, '
-                        '${_lastPosition!.longitude.toStringAsFixed(6)}',
-                        style: const TextStyle(
-                          color: Colors.white70,
+                        _formatActiveLocationLine(result, _lastLocation!),
+                        style: TextStyle(
+                          color: _lastLocation!.isUnavailable ||
+                                  result.locationStatus == 'stale'
+                              ? const Color(0xFFFFD33D)
+                              : Colors.white70,
                           fontSize: 12,
+                          fontWeight: _lastLocation!.isUnavailable ||
+                                  result.locationStatus == 'stale'
+                              ? FontWeight.w600
+                              : FontWeight.normal,
                         ),
                       ),
                     ],
@@ -1373,6 +1421,21 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
                       color: Colors.white70,
                     ),
                   ),
+                ] else if (result.locationStatus == 'unavailable' ||
+                    (_lastLocation?.isUnavailable ?? false)) ...[
+                  const Text(
+                    'Location unavailable',
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFFFFD33D),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Campus Security Dispatch received your SOS and audio without GPS.',
+                    style: TextStyle(color: Colors.white70),
+                  ),
                 ] else ...[
                   const Text(
                     'No Safe Haven within 500m',
@@ -1384,7 +1447,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
                   ),
                   const SizedBox(height: 4),
                   const Text(
-                    'Campus Security Dispatch has your live GPS.',
+                    'Campus Security Dispatch has your location.',
                     style: TextStyle(color: Colors.white70),
                   ),
                 ],

@@ -197,12 +197,46 @@ class CachedSanctuary {
       };
 }
 
+class SosLocationFix {
+  static const String sourceLive = 'live';
+  static const String sourceLastKnown = 'last_known';
+  static const String sourceUnavailable = 'unavailable';
+
+  final double? latitude;
+  final double? longitude;
+  final String source;
+  final int? ageSeconds;
+  final double? accuracyM;
+  final String capturedAt;
+
+  const SosLocationFix({
+    this.latitude,
+    this.longitude,
+    required this.source,
+    this.ageSeconds,
+    this.accuracyM,
+    required this.capturedAt,
+  });
+
+  bool get hasCoordinates =>
+      latitude != null &&
+      longitude != null &&
+      latitude!.isFinite &&
+      longitude!.isFinite &&
+      !(latitude == 0.0 && longitude == 0.0);
+
+  bool get isUnavailable =>
+      source == sourceUnavailable || !hasCoordinates;
+}
+
 class SosTriggerResult {
   final String incidentId;
   final String status;
   final String visualOtpColor;
   final String visualOtpCode;
   final NearestHaven? nearestHaven;
+  final String locationStatus;
+  final int? locationAgeSeconds;
 
   const SosTriggerResult({
     required this.incidentId,
@@ -210,6 +244,8 @@ class SosTriggerResult {
     required this.visualOtpColor,
     required this.visualOtpCode,
     this.nearestHaven,
+    this.locationStatus = 'live',
+    this.locationAgeSeconds,
   });
 
   factory SosTriggerResult.fromJson(Map<String, dynamic> json) {
@@ -221,6 +257,8 @@ class SosTriggerResult {
       visualOtpCode: json['visual_otp_code'] as String,
       nearestHaven:
           havenJson != null ? NearestHaven.fromJson(havenJson) : null,
+      locationStatus: (json['location_status'] as String?) ?? 'live',
+      locationAgeSeconds: (json['location_age_seconds'] as num?)?.toInt(),
     );
   }
 }

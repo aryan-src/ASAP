@@ -378,4 +378,101 @@ void main() {
       ApiService.onUnauthorized = null;
     }
   });
+
+  test('LocalGeoMath.buildOfflineSmsBody formats unavailable and last_known honestly without 0.000000', () {
+    const unavailableFix = SosLocationFix(
+      latitude: null,
+      longitude: null,
+      source: SosLocationFix.sourceUnavailable,
+      capturedAt: '2026-12-20T05:00:00Z',
+    );
+    final unavailableSms = LocalGeoMath.buildOfflineSmsBody(
+      studentLabel: 'STU_101',
+      location: unavailableFix,
+    );
+    expect(unavailableSms, contains('location unavailable'));
+    expect(unavailableSms, isNot(contains('0.000000')));
+
+    const lastKnownFix = SosLocationFix(
+      latitude: 26.784114,
+      longitude: 80.992029,
+      source: SosLocationFix.sourceLastKnown,
+      ageSeconds: 95,
+      accuracyM: 22.5,
+      capturedAt: '2026-12-20T04:58:25Z',
+    );
+    final staleSms = LocalGeoMath.buildOfflineSmsBody(
+      studentLabel: 'STU_101',
+      location: lastKnownFix,
+      haven: const NearestHaven(
+        id: 'SANC_01',
+        name: 'Gate',
+        distanceM: 50.0,
+        latitude: 26.7842,
+        longitude: 80.9921,
+      ),
+    );
+    expect(staleSms, contains('95s old'));
+    expect(staleSms, contains('last-known'));
+    expect(staleSms, contains('MoveTo:SANC_01'));
+  });
+
+  test('ApiService.triggerSos sends location metadata and never sends (0,0) or fabricated coords when unavailable',
+      () async {
+    final sentBodies = <Map<String, dynamic>>[];
+    final mockClient = MockClient((request) async {
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      sentBodies.add(body);
+      final hasCoords = body.containsKey('latitude');
+      return http.Response(
+        jsonEncode({
+          'incident_id': hasCoords ? 'INC_META' : 'INC_UNAVAIL',
+          'status': 'ACTIVE',
+          'location_status': hasCoords ? 'stale' : 'unavailable',
+          'location_age_seconds': hasCoords ? 120 : null,
+          'visual_otp_color': '#FFBF00',
+          'visual_otp_code': 'AMBER FALCON',
+        }),
+        201,
+      );
+    });
+
+    final unavailRes = await ApiService.triggerSos(
+      rawBaseUrl: 'https://example.com',
+      latitude: null,
+      longitude: null,
+      locationSource: SosLocationFix.sourceUnavailable,
+      client: mockClient,
+    );
+    expect(unavailRes.locationStatus, 'unavailable');
+    expect(sentBodies[0]['location_source'], 'unavailable');
+    expect(sentBodies[0].containsKey('latitude'), isFalse);
+    expect(sentBodies[0].containsKey('longitude'), isFalse);
+
+    // Null Island (0, 0) must also be downgraded to unavailable (no (0, 0) sent)
+    await ApiService.triggerSos(
+      rawBaseUrl: 'https://example.com',
+      latitude: 0.0,
+      longitude: 0.0,
+      locationSource: SosLocationFix.sourceLive,
+      client: mockClient,
+    );
+    expect(sentBodies[1]['location_source'], 'unavailable');
+    expect(sentBodies[1].containsKey('latitude'), isFalse);
+
+    final staleRes = await ApiService.triggerSos(
+      rawBaseUrl: 'https://example.com',
+      latitude: 10.0,
+      longitude: 10.0,
+      locationSource: SosLocationFix.sourceLastKnown,
+      locationAccuracyM: 34.5,
+      locationAgeSeconds: 120,
+      client: mockClient,
+    );
+    expect(staleRes.locationStatus, 'stale');
+    expect(staleRes.locationAgeSeconds, 120);
+    expect(sentBodies[2]['location_source'], 'last_known');
+    expect(sentBodies[2]['location_accuracy_m'], 34.5);
+    expect(sentBodies[2]['location_age_seconds'], 120);
+  });
 }

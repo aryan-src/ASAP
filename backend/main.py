@@ -375,6 +375,38 @@ def register_fcm_token(
     )
 
 
+STALE_LOCATION_AGE_THRESHOLD_SECONDS = 60
+
+
+def classify_location_status(
+    *,
+    latitude: Optional[float],
+    longitude: Optional[float],
+    location_source: Optional[str],
+    location_age_seconds: Optional[int],
+) -> Tuple[str, Optional[int], Optional[str]]:
+    """
+    Server-authoritative location classification.
+    - 'unavailable' when coordinates are omitted or source == 'unavailable'
+    - 'stale' when source == 'last_known' or age > 60 seconds
+    - 'live' otherwise
+    """
+    if latitude is None or longitude is None or location_source == "unavailable":
+        return "unavailable", None, "unavailable"
+
+    resolved_source = location_source or "live"
+    if (
+        resolved_source == "last_known"
+        or (
+            location_age_seconds is not None
+            and location_age_seconds > STALE_LOCATION_AGE_THRESHOLD_SECONDS
+        )
+    ):
+        return "stale", location_age_seconds, resolved_source
+
+    return "live", location_age_seconds, resolved_source
+
+
 @app.post(
     "/api/v1/sos/trigger",
     response_model=SOSTriggerResponse,
@@ -403,30 +435,38 @@ def trigger_sos(
 
     incident_id = f"INC_{uuid.uuid4().hex[:8].upper()}"
 
-    # Load sanctuary metadata for this campus only and query sanctuaries:{campus_id}
-    sanctuary_lookup = db.get_sanctuaries_map(campus_id=campus_id)
-    nearby_havens = redis_geo.find_nearby_sanctuaries_redis(
-        lat=payload.latitude,
-        lon=payload.longitude,
-        campus_id=campus_id,
-        max_radius_m=float(campus.get("radius_m", 500.0)),
-        min_radius_m=float(campus.get("min_radius_m", 0.0)),
-        sanctuary_lookup=sanctuary_lookup,
+    location_status, resolved_age_seconds, resolved_source = classify_location_status(
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        location_source=payload.location_source,
+        location_age_seconds=payload.location_age_seconds,
     )
 
     nearest_haven_obj: Optional[NearestHavenResponse] = None
     nearest_haven_dict: Optional[dict] = None
 
-    if nearby_havens:
-        best = nearby_havens[0]
-        nearest_haven_dict = {
-            "id": best["id"],
-            "name": best["name"],
-            "distance_m": best["distance_m"],
-            "latitude": best["latitude"],
-            "longitude": best["longitude"],
-        }
-        nearest_haven_obj = NearestHavenResponse(**nearest_haven_dict)
+    if location_status != "unavailable" and payload.latitude is not None and payload.longitude is not None:
+        # Load sanctuary metadata for this campus only and query sanctuaries:{campus_id}
+        sanctuary_lookup = db.get_sanctuaries_map(campus_id=campus_id)
+        nearby_havens = redis_geo.find_nearby_sanctuaries_redis(
+            lat=payload.latitude,
+            lon=payload.longitude,
+            campus_id=campus_id,
+            max_radius_m=float(campus.get("radius_m", 500.0)),
+            min_radius_m=float(campus.get("min_radius_m", 0.0)),
+            sanctuary_lookup=sanctuary_lookup,
+        )
+
+        if nearby_havens:
+            best = nearby_havens[0]
+            nearest_haven_dict = {
+                "id": best["id"],
+                "name": best["name"],
+                "distance_m": best["distance_m"],
+                "latitude": best["latitude"],
+                "longitude": best["longitude"],
+            }
+            nearest_haven_obj = NearestHavenResponse(**nearest_haven_dict)
 
     otp_color, otp_code = generate_visual_otp()
     created_at = payload.timestamp or datetime.now(timezone.utc).isoformat()
@@ -438,8 +478,14 @@ def trigger_sos(
         "user_id": student_id,
         "user_name": user_info.get("full_name", "Campus Student"),
         "campus_id": campus_id,
-        "latitude": payload.latitude,
-        "longitude": payload.longitude,
+        "latitude": payload.latitude if location_status != "unavailable" else None,
+        "longitude": payload.longitude if location_status != "unavailable" else None,
+        "location_status": location_status,
+        "location_source": resolved_source,
+        "location_age_seconds": resolved_age_seconds,
+        "location_accuracy_m": (
+            payload.location_accuracy_m if location_status != "unavailable" else None
+        ),
         "battery_level": payload.battery_level,
         "status": initial_status,
         "is_duress": payload.is_duress,
@@ -485,6 +531,8 @@ def trigger_sos(
         visual_otp_color=otp_color,
         visual_otp_code=otp_code,
         nearest_haven=nearest_haven_obj,
+        location_status=location_status,
+        location_age_seconds=resolved_age_seconds,
     )
 
 

@@ -606,8 +606,12 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
         "id": incident_record["incident_id"],
         "user_id": incident_record["user_id"],
         "campus_id": incident_record.get("campus_id"),
-        "latitude": incident_record["latitude"],
-        "longitude": incident_record["longitude"],
+        "latitude": incident_record.get("latitude"),
+        "longitude": incident_record.get("longitude"),
+        "location_status": incident_record.get("location_status", "live"),
+        "location_source": incident_record.get("location_source"),
+        "location_age_seconds": incident_record.get("location_age_seconds"),
+        "location_accuracy_m": incident_record.get("location_accuracy_m"),
         "battery_level": incident_record.get("battery_level"),
         "is_duress": incident_record.get("is_duress", False),
         "status": incident_record["status"],
@@ -887,11 +891,13 @@ def list_active_incidents(
 
     result: List[Dict[str, Any]] = []
     for row in rows:
+        lat = row.get("latitude")
+        lon = row.get("longitude")
         sanc_id = row.get("nearest_sanctuary_id")
         nearest_haven = None
-        if sanc_id and sanc_id in sanc_map:
+        if sanc_id and sanc_id in sanc_map and lat is not None and lon is not None:
             s = sanc_map[sanc_id]
-            dist = haversine_meters(row["latitude"], row["longitude"], s["latitude"], s["longitude"])
+            dist = haversine_meters(lat, lon, s["latitude"], s["longitude"])
             nearest_haven = {
                 "id": s["id"],
                 "name": s["name"],
@@ -900,14 +906,21 @@ def list_active_incidents(
                 "longitude": s["longitude"],
             }
 
+        loc_status = row.get("location_status") or (
+            "unavailable" if (lat is None or lon is None) else "live"
+        )
         result.append(
             {
                 "incident_id": row["id"],
                 "user_id": row["user_id"],
                 "user_name": user_names.get(row["user_id"], "Campus Student"),
                 "campus_id": row.get("campus_id"),
-                "latitude": row["latitude"],
-                "longitude": row["longitude"],
+                "latitude": lat,
+                "longitude": lon,
+                "location_status": loc_status,
+                "location_source": row.get("location_source"),
+                "location_age_seconds": row.get("location_age_seconds"),
+                "location_accuracy_m": row.get("location_accuracy_m"),
                 "battery_level": row.get("battery_level"),
                 "status": row["status"],
                 "is_duress": row.get("is_duress", False),

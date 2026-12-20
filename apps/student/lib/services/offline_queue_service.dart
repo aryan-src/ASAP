@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -9,7 +10,7 @@ import 'package:sqflite/sqflite.dart';
 
 import 'package:asap_core/asap_core.dart';
 
-const int _offlineDbVersion = 2;
+const int _offlineDbVersion = 3;
 
 class OfflineQueueStatus {
   final int pendingSosCount;
@@ -42,6 +43,7 @@ class OfflineQueueService {
   static final OfflineQueueService instance = OfflineQueueService();
 
   final String? dbPathOverride;
+  final DateTime Function() _nowProvider;
   Database? _db;
   bool _isFlushing = false;
   bool _isOffline = false;
@@ -56,7 +58,8 @@ class OfflineQueueService {
   final ValueNotifier<OfflineQueueStatus> statusNotifier =
       ValueNotifier(const OfflineQueueStatus());
 
-  OfflineQueueService({this.dbPathOverride});
+  OfflineQueueService({this.dbPathOverride, DateTime Function()? nowProvider})
+      : _nowProvider = nowProvider ?? (() => DateTime.now().toUtc());
 
   Future<Database> _database() async {
     if (_db != null && _db!.isOpen) {
@@ -86,8 +89,12 @@ class OfflineQueueService {
           CREATE TABLE pending_sos (
             local_id TEXT PRIMARY KEY,
             user_id TEXT,
-            latitude REAL NOT NULL,
-            longitude REAL NOT NULL,
+            latitude REAL,
+            longitude REAL,
+            location_source TEXT NOT NULL DEFAULT 'unavailable',
+            location_age_seconds INTEGER,
+            location_accuracy_m REAL,
+            location_captured_at TEXT,
             battery_level INTEGER,
             is_duress INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
@@ -159,6 +166,59 @@ class OfflineQueueService {
             WHERE user_id IS NULL AND local_sos_id IS NOT NULL
           ''');
         }
+        if (oldVersion < 3) {
+          // Non-destructive v2 -> v3 migration: preserve every queued SOS row, relax
+          // latitude/longitude to nullable (never invent coords), and add honest location metadata.
+          await db.execute('''
+            CREATE TABLE pending_sos_v3 (
+              local_id TEXT PRIMARY KEY,
+              user_id TEXT,
+              latitude REAL,
+              longitude REAL,
+              location_source TEXT NOT NULL DEFAULT 'unavailable',
+              location_age_seconds INTEGER,
+              location_accuracy_m REAL,
+              location_captured_at TEXT,
+              battery_level INTEGER,
+              is_duress INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              server_incident_id TEXT
+            )
+          ''');
+          await db.execute('''
+            INSERT INTO pending_sos_v3 (
+              local_id, user_id, latitude, longitude, location_source,
+              location_age_seconds, location_accuracy_m, location_captured_at,
+              battery_level, is_duress, created_at, server_incident_id
+            )
+            SELECT
+              local_id,
+              user_id,
+              CASE WHEN latitude = 0.0 AND longitude = 0.0 THEN NULL ELSE latitude END,
+              CASE WHEN latitude = 0.0 AND longitude = 0.0 THEN NULL ELSE longitude END,
+              CASE
+                WHEN latitude IS NOT NULL AND longitude IS NOT NULL
+                  AND NOT (latitude = 0.0 AND longitude = 0.0)
+                THEN 'last_known'
+                ELSE 'unavailable'
+              END,
+              NULL,
+              NULL,
+              CASE
+                WHEN latitude IS NOT NULL AND longitude IS NOT NULL
+                  AND NOT (latitude = 0.0 AND longitude = 0.0)
+                THEN created_at
+                ELSE NULL
+              END,
+              battery_level,
+              is_duress,
+              created_at,
+              server_incident_id
+            FROM pending_sos
+          ''');
+          await db.execute('DROP TABLE pending_sos');
+          await db.execute('ALTER TABLE pending_sos_v3 RENAME TO pending_sos');
+        }
       },
     );
 
@@ -197,22 +257,44 @@ class OfflineQueueService {
   Future<void> enqueuePendingSos({
     required String localId,
     String? userId,
-    required double latitude,
-    required double longitude,
+    double? latitude,
+    double? longitude,
+    String locationSource = SosLocationFix.sourceLive,
+    int? locationAgeSeconds,
+    double? locationAccuracyM,
+    String? locationCapturedAt,
     int? batteryLevel,
     bool isDuress = false,
     required String createdAt,
   }) async {
     final normalizedUserId =
         (userId != null && userId.trim().isNotEmpty) ? userId.trim() : null;
+    final bool hasCoords = latitude != null &&
+        longitude != null &&
+        latitude.isFinite &&
+        longitude.isFinite &&
+        !(latitude == 0.0 && longitude == 0.0) &&
+        locationSource != SosLocationFix.sourceUnavailable;
+
+    final double? storedLat = hasCoords ? latitude : null;
+    final double? storedLon = hasCoords ? longitude : null;
+    final String storedSource =
+        hasCoords ? locationSource : SosLocationFix.sourceUnavailable;
+    final int? storedAge = hasCoords ? locationAgeSeconds : null;
+    final double? storedAcc = hasCoords ? locationAccuracyM : null;
+
     final db = await _database();
     await db.insert(
       'pending_sos',
       {
         'local_id': localId,
         'user_id': normalizedUserId,
-        'latitude': latitude,
-        'longitude': longitude,
+        'latitude': storedLat,
+        'longitude': storedLon,
+        'location_source': storedSource,
+        'location_age_seconds': storedAge,
+        'location_accuracy_m': storedAcc,
+        'location_captured_at': locationCapturedAt,
         'battery_level': batteryLevel,
         'is_duress': isDuress ? 1 : 0,
         'created_at': createdAt,
@@ -452,11 +534,36 @@ class OfflineQueueService {
         _inFlightTriggerCompleter = triggerCompleter;
         try {
           final rawBattery = row['battery_level'] as num?;
+          final rawLat = row['latitude'] as num?;
+          final rawLon = row['longitude'] as num?;
+          final bool rowHasCoords = rawLat != null &&
+              rawLon != null &&
+              !(rawLat.toDouble() == 0.0 && rawLon.toDouble() == 0.0);
+          final String rowSource = rowHasCoords
+              ? ((row['location_source'] as String?) ?? SosLocationFix.sourceLastKnown)
+              : SosLocationFix.sourceUnavailable;
+
+          int? resolvedAge = (row['location_age_seconds'] as num?)?.toInt();
+          final rawCaptured = row['location_captured_at'] as String?;
+          if (rowHasCoords && rawCaptured != null) {
+            final parsedCapture = DateTime.tryParse(rawCaptured);
+            if (parsedCapture != null) {
+              resolvedAge = math.max(
+                resolvedAge ?? 0,
+                math.max(0, _nowProvider().difference(parsedCapture.toUtc()).inSeconds),
+              );
+            }
+          }
+
           final result = await ApiService.triggerSos(
             rawBaseUrl: baseUrl,
-            latitude: (row['latitude'] as num).toDouble(),
-            longitude: (row['longitude'] as num).toDouble(),
+            latitude: rowHasCoords ? rawLat.toDouble() : null,
+            longitude: rowHasCoords ? rawLon.toDouble() : null,
+            locationSource: rowSource,
+            locationAccuracyM: (row['location_accuracy_m'] as num?)?.toDouble(),
+            locationAgeSeconds: rowHasCoords ? resolvedAge : null,
             batteryLevel: rawBattery?.toInt(),
+            timestamp: row['created_at'] as String?,
             isDuress: ((row['is_duress'] as num?) ?? 0) == 1,
             client: client,
           );

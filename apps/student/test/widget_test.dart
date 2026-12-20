@@ -16,6 +16,7 @@ import 'package:mobile_app/services/audio_evidence_service.dart';
 import 'package:mobile_app/services/auth_session_service.dart';
 import 'package:mobile_app/services/device_status_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
+import 'package:mobile_app/services/location_service.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
 import 'package:record/record.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -158,20 +159,33 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   Future<void> enqueuePendingSos({
     required String localId,
     String? userId,
-    required double latitude,
-    required double longitude,
+    double? latitude,
+    double? longitude,
+    String locationSource = SosLocationFix.sourceLive,
+    int? locationAgeSeconds,
+    double? locationAccuracyM,
+    String? locationCapturedAt,
     int? batteryLevel,
     bool isDuress = false,
     required String createdAt,
   }) async {
     final normalizedUser =
         (userId != null && userId.trim().isNotEmpty) ? userId.trim() : null;
+    final bool hasCoords = latitude != null &&
+        longitude != null &&
+        !(latitude == 0.0 && longitude == 0.0) &&
+        locationSource != SosLocationFix.sourceUnavailable;
     _pendingSos.removeWhere((row) => row['local_id'] == localId);
     _pendingSos.add({
       'local_id': localId,
       'user_id': normalizedUser,
-      'latitude': latitude,
-      'longitude': longitude,
+      'latitude': hasCoords ? latitude : null,
+      'longitude': hasCoords ? longitude : null,
+      'location_source':
+          hasCoords ? locationSource : SosLocationFix.sourceUnavailable,
+      'location_age_seconds': hasCoords ? locationAgeSeconds : null,
+      'location_accuracy_m': hasCoords ? locationAccuracyM : null,
+      'location_captured_at': locationCapturedAt,
       'battery_level': batteryLevel,
       'is_duress': isDuress ? 1 : 0,
       'created_at': createdAt,
@@ -278,18 +292,14 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   }
 }
 
-Position _fixturePosition([double lat = 10.0, double lon = 10.0]) {
-  return Position(
-    longitude: lon,
+SosLocationFix _fixtureLocationFix([double lat = 10.0, double lon = 10.0]) {
+  return SosLocationFix(
     latitude: lat,
-    timestamp: DateTime.utc(2026, 11, 26),
-    accuracy: 1.0,
-    altitude: 0.0,
-    altitudeAccuracy: 0.0,
-    heading: 0.0,
-    headingAccuracy: 0.0,
-    speed: 0.0,
-    speedAccuracy: 0.0,
+    longitude: lon,
+    source: SosLocationFix.sourceLive,
+    ageSeconds: 0,
+    accuracyM: 4.5,
+    capturedAt: '2026-11-26T00:00:00Z',
   );
 }
 
@@ -643,7 +653,7 @@ void main() {
         offlineQueue: queue,
         audioRecorder: _FakeAudioRecorderClient(),
         httpClient: mockClient,
-        locationProvider: () async => _fixturePosition(10.0, 10.0),
+        locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
       ),
     );
     await tester.pumpAndSettle();
@@ -671,7 +681,7 @@ void main() {
         offlineQueue: queue,
         audioRecorder: _FakeAudioRecorderClient(),
         httpClient: mockClient,
-        locationProvider: () async => _fixturePosition(10.0, 10.0),
+        locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
       ),
     );
     await tester.pumpAndSettle();
@@ -797,7 +807,7 @@ void main() {
           offlineQueue: queue,
           audioRecorder: _FakeAudioRecorderClient(),
           httpClient: mockClient,
-          locationProvider: () async => _fixturePosition(10.0, 10.0),
+          locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
         ),
       );
       await tester.pumpAndSettle();
@@ -994,7 +1004,7 @@ void main() {
             if (f.existsSync()) f.deleteSync();
           },
           httpClient: mockClient,
-          locationProvider: () async => _fixturePosition(10.0, 10.0),
+          locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
         ),
       );
       await tester.pumpAndSettle();
@@ -1153,7 +1163,7 @@ void main() {
         offlineQueue: queue,
         audioRecorder: _FakeAudioRecorderClient(),
         httpClient: mockClient,
-        locationProvider: () async => _fixturePosition(10.0, 10.0),
+        locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
       ),
     );
     await tester.pumpAndSettle();
@@ -1196,7 +1206,7 @@ void main() {
         offlineQueue: freshQueue,
         audioRecorder: _FakeAudioRecorderClient(),
         httpClient: mockClient,
-        locationProvider: () async => _fixturePosition(10.0, 10.0),
+        locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
       ),
     );
     await tester.pumpAndSettle();
@@ -1259,7 +1269,7 @@ void main() {
           audioRecorder: workingRecorder,
           audioDirectoryProvider: () async => tempAudioDir,
           httpClient: offlineClient,
-          locationProvider: () async => _fixturePosition(10.0, 10.0),
+          locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
           smsLauncher: (uri) async {
             smsComposerOpened = true;
             return true;
@@ -1304,7 +1314,7 @@ void main() {
           audioRecorder: deniedRecorder,
           audioDirectoryProvider: () async => tempAudioDir,
           httpClient: offlineClient,
-          locationProvider: () async => _fixturePosition(10.0, 10.0),
+          locationProvider: () async => _fixtureLocationFix(10.0, 10.0),
         ),
       );
       await tester.pumpAndSettle();
@@ -1866,6 +1876,473 @@ void main() {
       final resolvedServerId = await pinFuture;
       await flushFuture;
       expect(resolvedServerId, 'INC_INFLIGHT_77');
+    } finally {
+      await queue.close();
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  });
+
+  test(
+      'LocationService uses 5s live timeout, falls back to last_known with real age, and returns unavailable without inventing coords',
+      () async {
+    final nowUtc = DateTime.utc(2026, 12, 20, 6, 0, 0);
+    Position makePos(double lat, double lon, DateTime ts, [double acc = 12.0]) =>
+        Position(
+          longitude: lon,
+          latitude: lat,
+          timestamp: ts,
+          accuracy: acc,
+          altitude: 0.0,
+          altitudeAccuracy: 0.0,
+          heading: 0.0,
+          headingAccuracy: 0.0,
+          speed: 0.0,
+          speedAccuracy: 0.0,
+        );
+
+    expect(LocationService.liveTimeout, const Duration(seconds: 5));
+
+    // 1. Live GPS within timeout
+    LocationSettings? capturedSettings;
+    final liveFix = await LocationService.getCurrentLocation(
+      isLocationServiceEnabled: () async => true,
+      checkPermission: () async => LocationPermission.whileInUse,
+      getCurrentPosition: (settings) async {
+        capturedSettings = settings;
+        return makePos(
+          26.7841,
+          80.9920,
+          nowUtc.subtract(const Duration(seconds: 2)),
+          5.2,
+        );
+      },
+      nowProvider: () => nowUtc,
+    );
+    expect(capturedSettings?.timeLimit, const Duration(seconds: 5));
+    expect(liveFix.source, SosLocationFix.sourceLive);
+    expect(liveFix.latitude, 26.7841);
+    expect(liveFix.longitude, 80.9920);
+    expect(liveFix.ageSeconds, 2);
+    expect(liveFix.accuracyM, 5.2);
+
+    // 2. Timeout -> falls back to last_known with real age
+    final lastKnownFix = await LocationService.getCurrentLocation(
+      isLocationServiceEnabled: () async => true,
+      checkPermission: () async => LocationPermission.whileInUse,
+      getCurrentPosition: (_) => Future<Position>.error(TimeoutException('slow gps')),
+      getLastKnownPosition: () async => makePos(
+        26.7840,
+        80.9919,
+        nowUtc.subtract(const Duration(seconds: 185)),
+        28.4,
+      ),
+      nowProvider: () => nowUtc,
+    );
+    expect(lastKnownFix.source, SosLocationFix.sourceLastKnown);
+    expect(lastKnownFix.latitude, 26.7840);
+    expect(lastKnownFix.longitude, 80.9919);
+    expect(lastKnownFix.ageSeconds, 185);
+    expect(lastKnownFix.accuracyM, 28.4);
+
+    // 3. Disabled GPS -> unavailable without calling lastKnown or throwing
+    bool lastKnownCalledWhenDisabled = false;
+    final disabledFix = await LocationService.getCurrentLocation(
+      isLocationServiceEnabled: () async => false,
+      getLastKnownPosition: () async {
+        lastKnownCalledWhenDisabled = true;
+        return makePos(26.7840, 80.9919, nowUtc);
+      },
+      nowProvider: () => nowUtc,
+    );
+    expect(lastKnownCalledWhenDisabled, isFalse);
+    expect(disabledFix.isUnavailable, isTrue);
+    expect(disabledFix.source, SosLocationFix.sourceUnavailable);
+    expect(disabledFix.latitude, isNull);
+    expect(disabledFix.longitude, isNull);
+
+    // 4. Denied permission -> unavailable
+    final deniedFix = await LocationService.getCurrentLocation(
+      isLocationServiceEnabled: () async => true,
+      checkPermission: () async => LocationPermission.denied,
+      requestPermission: () async => LocationPermission.denied,
+      nowProvider: () => nowUtc,
+    );
+    expect(deniedFix.isUnavailable, isTrue);
+    expect(deniedFix.latitude, isNull);
+
+    // 5. Timeout + null or (0,0) lastKnown -> unavailable (never (0, 0))
+    final nullIslandFix = await LocationService.getCurrentLocation(
+      isLocationServiceEnabled: () async => true,
+      checkPermission: () async => LocationPermission.always,
+      getCurrentPosition: (_) => Future<Position>.error(TimeoutException('timeout')),
+      getLastKnownPosition: () async => makePos(0.0, 0.0, nowUtc),
+      nowProvider: () => nowUtc,
+    );
+    expect(nullIslandFix.isUnavailable, isTrue);
+    expect(nullIslandFix.latitude, isNull);
+    expect(nullIslandFix.longitude, isNull);
+  });
+
+  testWidgets(
+      'Unavailable GPS STILL triggers SOS, keeps recording audio, omits (0,0) in API/SMS, and displays honest unavailable status',
+      (WidgetTester tester) async {
+    final session = await _seedSignedInSession(
+      userId: 'STU_101',
+      token: 'tok_unavail_loc',
+    );
+    final queue = _InMemoryOfflineQueueService();
+    final tempDir = Directory.systemTemp.createTempSync('asap_unavail_ui_');
+    final recorder = _FakeAudioRecorderClient(permissionGranted: true);
+    final smsUris = <Uri>[];
+    final sentApiBodies = <Map<String, dynamic>>[];
+    bool offlineTriggerMode = false;
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({
+            'campus_id': 'test_campus',
+            'name': 'Test Safety Campus',
+            'center_lat': 10.0,
+            'center_lon': 10.0,
+            'radius_m': 500.0,
+            'sanctuaries': [
+              {
+                'id': 'SANC_01',
+                'name': 'Gate 1',
+                'type': 'security_post',
+                'latitude': 10.0005,
+                'longitude': 10.0005,
+                'contact_phone': '+000000000001',
+                'is_active': true,
+              }
+            ],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/trigger') {
+        sentApiBodies.add(jsonDecode(request.body) as Map<String, dynamic>);
+        if (offlineTriggerMode) {
+          throw const SocketException('Offline sim');
+        }
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_UNAVAIL_1',
+            'status': 'ACTIVE',
+            'location_status': 'unavailable',
+            'location_age_seconds': null,
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+            'nearest_haven': null,
+          }),
+          201,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_UNAVAIL_1/cancel') {
+        return http.Response(
+          jsonEncode({'action': 'STOP_ALL', 'status': 'RESOLVED'}),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: session,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 58),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempDir,
+          audioFileReader: (path) async {
+            final f = File(path);
+            return f.existsSync() ? f.readAsBytesSync() : null;
+          },
+          audioFileDeleter: (path) async {
+            final f = File(path);
+            if (f.existsSync()) f.deleteSync();
+          },
+          httpClient: mockClient,
+          locationProvider: () async => const SosLocationFix(
+            latitude: null,
+            longitude: null,
+            source: SosLocationFix.sourceUnavailable,
+            capturedAt: '2026-12-20T06:00:00Z',
+          ),
+          smsLauncher: (uri) async {
+            smsUris.add(uri);
+            return true;
+          },
+          smsFallbackPhone: '+000000000999',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Cached sanctuary should still NOT produce a nearest haven when GPS is unavailable
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      expect(sentApiBodies.length, 1);
+      expect(sentApiBodies.first['location_source'], 'unavailable');
+      expect(sentApiBodies.first.containsKey('latitude'), isFalse);
+      expect(sentApiBodies.first.containsKey('longitude'), isFalse);
+      expect(find.text('INC_UNAVAIL_1'), findsOneWidget);
+      expect(find.text('Location unavailable'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+
+      // Cancel live alert cleanly via 3s hold, then trigger OFFLINE with unavailable GPS
+      final statusCard =
+          find.byKey(const ValueKey('active_incident_status_card'));
+      await tester.ensureVisible(statusCard);
+      await tester.pumpAndSettle();
+      final hold = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await hold.up();
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '8241');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+
+      offlineTriggerMode = true;
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Location unavailable'), findsOneWidget);
+      expect(find.textContaining('Recording Clip #1'), findsOneWidget);
+      final pending = await queue.debugDumpPendingSos();
+      expect(pending.length, 1);
+      expect(pending.first['latitude'], isNull);
+      expect(pending.first['longitude'], isNull);
+      expect(pending.first['location_source'], 'unavailable');
+
+      // Tapping SMS fallback with unavailable GPS opens SMS saying "location unavailable" (never 0.000000)
+      final smsBtn = find.text('Send Offline SOS via SMS');
+      await tester.ensureVisible(smsBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(smsBtn);
+      await tester.pumpAndSettle();
+      expect(smsUris.length, 1);
+      expect(smsUris.first.path, '+000000000999');
+      expect(smsUris.first.queryParameters['body'], contains('location unavailable'));
+      expect(smsUris.first.queryParameters['body'], isNot(contains('0.000000')));
+
+      // Also verify last_known offline SMS formatting & UI display
+      await tester.pumpWidget(
+        AsapApp(
+          key: const ValueKey('last_known_offline_app'),
+          authSession: session,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 52),
+          offlineQueue: _InMemoryOfflineQueueService(),
+          audioRecorder: _FakeAudioRecorderClient(permissionGranted: true),
+          audioDirectoryProvider: () async => tempDir,
+          audioFileReader: (path) async {
+            final f = File(path);
+            return f.existsSync() ? f.readAsBytesSync() : null;
+          },
+          audioFileDeleter: (path) async {
+            final f = File(path);
+            if (f.existsSync()) f.deleteSync();
+          },
+          httpClient: mockClient,
+          locationProvider: () async => const SosLocationFix(
+            latitude: 26.784114,
+            longitude: 80.992029,
+            source: SosLocationFix.sourceLastKnown,
+            ageSeconds: 95,
+            accuracyM: 22.0,
+            capturedAt: '2026-12-20T05:58:25Z',
+          ),
+          smsLauncher: (uri) async {
+            smsUris.add(uri);
+            return true;
+          },
+          smsFallbackPhone: '+000000000999',
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Last-known GPS (95s old)'), findsOneWidget);
+      final smsBtnLast = find.text('Send Offline SOS via SMS');
+      await tester.ensureVisible(smsBtnLast);
+      await tester.pumpAndSettle();
+      await tester.tap(smsBtnLast);
+      await tester.pumpAndSettle();
+      expect(smsUris.length, 2);
+      expect(smsUris.last.queryParameters['body'], contains('last-known, 95s old'));
+      expect(smsUris.last.queryParameters['body'], contains('26.784114,80.992029'));
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  }, timeout: const Timeout(Duration(seconds: 15)));
+
+  test(
+      'Real SQLite OfflineQueueService v2 -> v3 migration preserves queued rows, rejects (0,0), stores source/age/accuracy/capturedAt, and flushes nullable unavailable SOS',
+      () async {
+    final tempDir = Directory.systemTemp.createTempSync('asap_mig3_test_');
+    final dbPath = '${tempDir.path}/legacy_v2.db';
+
+    // Create a v2 database with existing rows (one real coord, one bad 0,0)
+    final v2Db = await openDatabase(
+      dbPath,
+      version: 2,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE cached_sanctuaries (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            type TEXT NOT NULL,
+            latitude REAL NOT NULL,
+            longitude REAL NOT NULL,
+            contact_phone TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE pending_sos (
+            local_id TEXT PRIMARY KEY,
+            user_id TEXT,
+            latitude REAL NOT NULL,
+            longitude REAL NOT NULL,
+            battery_level INTEGER,
+            is_duress INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            server_incident_id TEXT
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE pending_audio (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            local_sos_id TEXT,
+            incident_id TEXT,
+            user_id TEXT,
+            file_path TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            sha256_hash TEXT NOT NULL,
+            recorded_at TEXT NOT NULL
+          )
+        ''');
+      },
+    );
+
+    await v2Db.insert('pending_sos', {
+      'local_id': 'V2_KEEP',
+      'user_id': 'STU_101',
+      'latitude': 26.7841,
+      'longitude': 80.9920,
+      'battery_level': 65,
+      'is_duress': 0,
+      'created_at': '2026-12-19T09:00:00Z',
+      'server_incident_id': null,
+    });
+    await v2Db.insert('pending_sos', {
+      'local_id': 'V2_ZERO',
+      'user_id': 'STU_101',
+      'latitude': 0.0,
+      'longitude': 0.0,
+      'battery_level': 55,
+      'is_duress': 0,
+      'created_at': '2026-12-19T09:01:00Z',
+      'server_incident_id': null,
+    });
+    await v2Db.close();
+
+    final fixedFlushClock = DateTime.utc(2026, 12, 20, 6, 3, 0);
+    final queue = OfflineQueueService(
+      dbPathOverride: dbPath,
+      nowProvider: () => fixedFlushClock,
+    );
+
+    try {
+      await queue.init();
+      final migratedRows = await queue.debugDumpPendingSos();
+      expect(migratedRows.length, 2);
+      final keepRow = migratedRows.firstWhere((r) => r['local_id'] == 'V2_KEEP');
+      expect(keepRow['latitude'], 26.7841);
+      expect(keepRow['location_source'], 'last_known');
+      expect(keepRow['location_captured_at'], '2026-12-19T09:00:00Z');
+      final zeroRow = migratedRows.firstWhere((r) => r['local_id'] == 'V2_ZERO');
+      expect(zeroRow['latitude'], isNull);
+      expect(zeroRow['longitude'], isNull);
+      expect(zeroRow['location_source'], 'unavailable');
+      expect(zeroRow['location_captured_at'], isNull);
+
+      // Enqueue new v3 unavailable SOS and live SOS captured 120s before fixedFlushClock
+      await queue.enqueuePendingSos(
+        localId: 'V3_UNAVAIL',
+        userId: 'STU_202',
+        latitude: null,
+        longitude: null,
+        locationSource: SosLocationFix.sourceUnavailable,
+        batteryLevel: 30,
+        createdAt: '2026-12-20T06:00:00Z',
+      );
+      await queue.enqueuePendingSos(
+        localId: 'V3_AGED_LIVE',
+        userId: 'STU_202',
+        latitude: 26.7850,
+        longitude: 80.9925,
+        locationSource: SosLocationFix.sourceLive,
+        locationAgeSeconds: 0,
+        locationAccuracyM: 8.5,
+        locationCapturedAt: '2026-12-20T06:01:00Z',
+        batteryLevel: 72,
+        createdAt: '2026-12-20T06:01:00Z',
+      );
+
+      final flushedPayloads = <Map<String, dynamic>>[];
+      final mockClient = MockClient((req) async {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        flushedPayloads.add(body);
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_FLUSH_${flushedPayloads.length}',
+            'status': 'ACTIVE',
+            'location_status': body.containsKey('latitude') ? 'stale' : 'unavailable',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+          }),
+          201,
+        );
+      });
+
+      final count = await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_202',
+        hasActiveToken: true,
+        client: mockClient,
+      );
+      expect(count, 2);
+      expect(flushedPayloads.length, 2);
+
+      final unavailSent = flushedPayloads
+          .firstWhere((b) => b['location_source'] == 'unavailable');
+      expect(unavailSent.containsKey('latitude'), isFalse);
+      expect(unavailSent.containsKey('longitude'), isFalse);
+
+      final liveTurnedAgedSent =
+          flushedPayloads.firstWhere((b) => b['location_source'] == 'live');
+      expect(liveTurnedAgedSent['latitude'], 26.7850);
+      expect(liveTurnedAgedSent['location_accuracy_m'], 8.5);
+      // Captured 120s before fixedFlushClock -> reports real 120s elapsed age on flush!
+      expect(liveTurnedAgedSent['location_age_seconds'], 120);
     } finally {
       await queue.close();
       if (tempDir.existsSync()) {

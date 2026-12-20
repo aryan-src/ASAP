@@ -79,6 +79,28 @@ class LocalGeoMath {
     return trimmedFallback.isNotEmpty ? trimmedFallback : null;
   }
 
+  /// Formats offline SMS text honestly: says `location unavailable` (never `0.000000`)
+  /// when coordinates are missing, and includes age when `last_known`.
+  static String buildOfflineSmsBody({
+    required String studentLabel,
+    required SosLocationFix location,
+    NearestHaven? haven,
+  }) {
+    if (location.isUnavailable) {
+      return 'ASAP_SOS|$studentLabel|location unavailable|MoveTo:DISPATCH';
+    }
+    final latStr = location.latitude!.toStringAsFixed(6);
+    final lonStr = location.longitude!.toStringAsFixed(6);
+    final moveTarget = haven?.id ?? 'DISPATCH';
+    if (location.source == SosLocationFix.sourceLastKnown) {
+      final ageSuffix = location.ageSeconds != null
+          ? ' (last-known, ${location.ageSeconds}s old)'
+          : ' (last-known)';
+      return 'ASAP_SOS|$studentLabel|$latStr,$lonStr$ageSuffix|MoveTo:$moveTarget';
+    }
+    return 'ASAP_SOS|$studentLabel|$latStr,$lonStr|MoveTo:$moveTarget';
+  }
+
   /// Builds `sms:<phone>?body=...` using Uri.encodeComponent so Google Messages
   /// populates the recipient directly and renders spaces cleanly without `+`.
   static Uri buildOfflineSmsUri({
