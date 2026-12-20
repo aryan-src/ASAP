@@ -90,6 +90,8 @@ class AudioEvidenceService {
   final AudioRecorderClient _recorder;
   final OfflineQueueService _offlineQueue;
   final Future<Directory> Function() _directoryProvider;
+  final Future<List<int>?> Function(String path) _fileReader;
+  final Future<void> Function(String path) _fileDeleter;
 
   Timer? _ticker;
   bool _active = false;
@@ -113,10 +115,27 @@ class AudioEvidenceService {
     OfflineQueueService? offlineQueue,
     AudioRecorderClient? recorder,
     Future<Directory> Function()? directoryProvider,
+    Future<List<int>?> Function(String path)? fileReader,
+    Future<void> Function(String path)? fileDeleter,
   })  : _offlineQueue = offlineQueue ?? OfflineQueueService.instance,
         _recorder = recorder ?? _RealAudioRecorderClient(),
         _directoryProvider =
-            directoryProvider ?? getApplicationDocumentsDirectory;
+            directoryProvider ?? getApplicationDocumentsDirectory,
+        _fileReader = fileReader ?? _defaultFileReader,
+        _fileDeleter = fileDeleter ?? _defaultFileDeleter;
+
+  static Future<List<int>?> _defaultFileReader(String path) async {
+    final File file = File(path);
+    if (!await file.exists()) return null;
+    return file.readAsBytes();
+  }
+
+  static Future<void> _defaultFileDeleter(String path) async {
+    final File file = File(path);
+    if (await file.exists()) {
+      await file.delete();
+    }
+  }
 
   void _logAudioFailure(String contextLabel, Object error) {
     final errorSummary = error is PlatformException
@@ -307,7 +326,7 @@ class AudioEvidenceService {
     } catch (e) {
       _logAudioFailure('Audio recorder stop failed', e);
       stoppedPath = null;
-      _errorMessage ??= 'Audio not recording — Stop error';
+      _errorMessage ??= 'Audio not recording — Recorder halted';
     }
     _emit();
 
@@ -335,10 +354,8 @@ class AudioEvidenceService {
 
     String? sha256Hash;
     try {
-      final File file = File(path);
-      if (!await file.exists()) return;
-
-      final List<int> bytes = await file.readAsBytes();
+      final List<int>? bytes = await _fileReader(path);
+      if (bytes == null) return;
       if (bytes.isEmpty) {
         await _deleteFileQuietly(path);
         return;
@@ -404,10 +421,7 @@ class AudioEvidenceService {
   Future<void> _deleteFileQuietly(String? path) async {
     if (path == null) return;
     try {
-      final File file = File(path);
-      if (await file.exists()) {
-        await file.delete();
-      }
+      await _fileDeleter(path);
     } catch (_) {
       // Ignore cleanup errors on files
     }

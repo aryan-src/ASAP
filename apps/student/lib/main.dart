@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:asap_core/asap_core.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
@@ -29,6 +30,8 @@ class AsapApp extends StatefulWidget {
   final OfflineQueueService? offlineQueue;
   final AudioRecorderClient? audioRecorder;
   final Future<Directory> Function()? audioDirectoryProvider;
+  final Future<List<int>?> Function(String path)? audioFileReader;
+  final Future<void> Function(String path)? audioFileDeleter;
   final http.Client? httpClient;
   final Future<Position> Function()? locationProvider;
   final Future<bool> Function(Uri uri)? smsLauncher;
@@ -40,6 +43,8 @@ class AsapApp extends StatefulWidget {
     this.offlineQueue,
     this.audioRecorder,
     this.audioDirectoryProvider,
+    this.audioFileReader,
+    this.audioFileDeleter,
     this.httpClient,
     this.locationProvider,
     this.smsLauncher,
@@ -100,12 +105,11 @@ class _AsapAppState extends State<AsapApp> {
 
   void _handleUnauthorized(String source) {
     unawaited(_authSession.clearActiveToken());
-    // Emergency trigger and audio upload stay in-place offline on 401.
+    // Emergency trigger, audio upload, and any active emergency flow stay in-place on 401
+    // so an active SOS or recording can never be aborted without PIN verification.
     if (source == 'sos_trigger' ||
         source == 'audio_upload' ||
-        (_isEmergencyFlowActive &&
-            source != 'verify_pin' &&
-            source != 'cancel_sos')) {
+        _isEmergencyFlowActive) {
       return;
     }
     if (!mounted) return;
@@ -180,6 +184,8 @@ class _AsapAppState extends State<AsapApp> {
                   offlineQueue: _offlineQueue,
                   audioRecorder: widget.audioRecorder,
                   audioDirectoryProvider: widget.audioDirectoryProvider,
+                  audioFileReader: widget.audioFileReader,
+                  audioFileDeleter: widget.audioFileDeleter,
                   httpClient: widget.httpClient,
                   locationProvider: widget.locationProvider,
                   smsLauncher: widget.smsLauncher,
@@ -213,6 +219,8 @@ class SosHomeScreen extends StatefulWidget {
   final OfflineQueueService offlineQueue;
   final AudioRecorderClient? audioRecorder;
   final Future<Directory> Function()? audioDirectoryProvider;
+  final Future<List<int>?> Function(String path)? audioFileReader;
+  final Future<void> Function(String path)? audioFileDeleter;
   final http.Client? httpClient;
   final Future<Position> Function()? locationProvider;
   final Future<bool> Function(Uri uri)? smsLauncher;
@@ -227,6 +235,8 @@ class SosHomeScreen extends StatefulWidget {
     required this.offlineQueue,
     this.audioRecorder,
     this.audioDirectoryProvider,
+    this.audioFileReader,
+    this.audioFileDeleter,
     this.httpClient,
     this.locationProvider,
     this.smsLauncher,
@@ -264,9 +274,12 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     offlineQueue: widget.offlineQueue,
     recorder: widget.audioRecorder,
     directoryProvider: widget.audioDirectoryProvider,
+    fileReader: widget.audioFileReader,
+    fileDeleter: widget.audioFileDeleter,
   );
   AudioEvidenceState _audioState = const AudioEvidenceState();
   bool _isFakeIdleStealth = false;
+  bool _isPinDialogOpen = false;
   String? _smsFallbackStatusMessage;
 
   @override
@@ -356,7 +369,17 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
   Future<void> _manualRetrySync() async {
     if (!widget.authSession.isAuthenticated) {
-      await widget.onSignOutRequested?.call();
+      if (_screenState == SosScreenState.idle && !_isFakeIdleStealth) {
+        await widget.onSignOutRequested?.call();
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Queued locally — sign in later when safe to sync.'),
+            backgroundColor: Color(0xFF9A6700),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
       return;
     }
     final synced = await widget.offlineQueue.flushPending(
@@ -693,29 +716,49 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     );
   }
 
+  void _handleActiveStatusLongPress() {
+    if (_isPinDialogOpen || _screenState != SosScreenState.active) return;
+    unawaited(HapticFeedback.selectionClick());
+    unawaited(_showDeactivatePinDialog());
+  }
+
   Future<void> _showDeactivatePinDialog() async {
     final result = _activeResult;
-    if (result == null) return;
+    if (result == null || _isPinDialogOpen) return;
 
-    final cancelRes = await showDialog<SosCancelResult>(
-      context: context,
-      barrierDismissible: true,
-      builder: (_) => _DeactivatePinDialog(
-        baseUrl: _urlController.text,
-        incidentId: result.incidentId,
-        httpClient: widget.httpClient,
-      ),
-    );
+    _isPinDialogOpen = true;
+    SosCancelResult? cancelRes;
+    try {
+      cancelRes = await showDialog<SosCancelResult>(
+        context: context,
+        barrierDismissible: true,
+        builder: (_) => _DeactivatePinDialog(
+          baseUrl: _urlController.text,
+          incidentId: result.incidentId,
+          offlineQueue: widget.offlineQueue,
+          httpClient: widget.httpClient,
+        ),
+      );
+    } finally {
+      _isPinDialogOpen = false;
+    }
 
     if (!mounted || cancelRes == null) return;
 
+    final String? syncedServerId = result.incidentId.startsWith('OFFLINE_')
+        ? widget.offlineQueue.resolveSyncedIncidentId(result.incidentId)
+        : null;
+
     if (cancelRes.isStopAll) {
+      if (result.incidentId.startsWith('OFFLINE_') && syncedServerId == null) {
+        widget.offlineQueue.markLocalSosCancelled(result.incidentId);
+      }
       await _audioService.stop();
       await EmergencyPlatformService.stopForegroundService();
-      if (result.incidentId.startsWith('OFFLINE_')) {
+      if (result.incidentId.startsWith('OFFLINE_') && syncedServerId == null) {
         try {
           await widget.offlineQueue
-              .discardPendingSosIfEmpty(result.incidentId);
+              .cancelPendingSosAndDeleteAudio(result.incidentId);
         } catch (_) {}
       }
       widget.onEmergencyStateChanged?.call(false);
@@ -737,7 +780,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         ),
       );
     } else if (cancelRes.isDuressStealth) {
-      if (result.incidentId.startsWith('OFFLINE_')) {
+      if (result.incidentId.startsWith('OFFLINE_') && syncedServerId == null) {
         try {
           await widget.offlineQueue.markPendingSosDuress(result.incidentId);
         } catch (_) {}
@@ -796,8 +839,10 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       SosScreenState.active => _buildActiveBody(),
     };
 
-    return Scaffold(
-      appBar: AppBar(
+    return PopScope(
+      canPop: _screenState == SosScreenState.idle && !_isFakeIdleStealth,
+      child: Scaffold(
+        appBar: AppBar(
         backgroundColor: const Color(0xFF161B22),
         title: const Text(
           'PROJECT ASAP',
@@ -832,10 +877,11 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
             ),
         ],
       ),
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: bodyContent,
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: bodyContent,
+          ),
         ),
       ),
     );
@@ -1198,57 +1244,84 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Active Incident Header
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: const Color(0xFF331114),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFFF3B30), width: 1.5),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          // Active Incident Header (neutral long-press target — 3s hold opens verification dialog)
+          Semantics(
+            label: 'Incident Status Details',
+            container: true,
+            excludeSemantics: false,
+            child: RawGestureDetector(
+              behavior: HitTestBehavior.opaque,
+              gestures: <Type, GestureRecognizerFactory>{
+                LongPressGestureRecognizer:
+                    GestureRecognizerFactoryWithHandlers<
+                        LongPressGestureRecognizer>(
+                  () => LongPressGestureRecognizer(
+                    duration: const Duration(seconds: 3),
+                  ),
+                  (LongPressGestureRecognizer instance) {
+                    instance.onLongPress = _handleActiveStatusLongPress;
+                  },
+                ),
+              },
+              child: Container(
+                key: const ValueKey('active_incident_status_card'),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF331114),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: const Color(0xFFFF3B30),
+                    width: 1.5,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFFF3B30),
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        'SOS ${result.status}',
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFF3B30),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            'SOS ${result.status}',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w900,
+                              fontSize: 12,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          result.incidentId,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 15,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (_lastPosition != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'GPS Sent: ${_lastPosition!.latitude.toStringAsFixed(6)}, '
+                        '${_lastPosition!.longitude.toStringAsFixed(6)}',
                         style: const TextStyle(
-                          fontWeight: FontWeight.w900,
+                          color: Colors.white70,
                           fontSize: 12,
-                          color: Colors.white,
                         ),
                       ),
-                    ),
-                    Text(
-                      result.incidentId,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 15,
-                        color: Colors.white,
-                      ),
-                    ),
+                    ],
                   ],
                 ),
-                if (_lastPosition != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    'GPS Sent: ${_lastPosition!.latitude.toStringAsFixed(6)}, '
-                    '${_lastPosition!.longitude.toStringAsFixed(6)}',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
-                ],
-              ],
+              ),
             ),
           ),
           _buildOfflineQueueBanner(),
@@ -1470,22 +1543,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
               ),
             ],
             const SizedBox(height: 12),
-          ] else ...[
-            const SizedBox(height: 6),
           ],
-
-          // Deactivate SOS via Real or Duress PIN
-          ElevatedButton.icon(
-            onPressed: _showDeactivatePinDialog,
-            icon: const Icon(Icons.lock_outline),
-            label: const Text('Deactivate SOS (Enter PIN)'),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF21262D),
-              foregroundColor: Colors.white,
-              side: const BorderSide(color: Colors.white24),
-              padding: const EdgeInsets.symmetric(vertical: 15),
-            ),
-          ),
         ],
       ),
     );
@@ -1587,11 +1645,13 @@ class FullScreenVisualOtpScreen extends StatelessWidget {
 class _DeactivatePinDialog extends StatefulWidget {
   final String baseUrl;
   final String incidentId;
+  final OfflineQueueService offlineQueue;
   final http.Client? httpClient;
 
   const _DeactivatePinDialog({
     required this.baseUrl,
     required this.incidentId,
+    required this.offlineQueue,
     this.httpClient,
   });
 
@@ -1622,13 +1682,34 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
       _inlineError = null;
     });
 
+    String targetIncidentId = widget.incidentId;
+    String? heldOfflineId;
+
     try {
-      if (widget.incidentId.startsWith('OFFLINE_')) {
+      if (targetIncidentId.startsWith('OFFLINE_')) {
+        final syncedId =
+            await widget.offlineQueue.beginPinVerification(targetIncidentId);
+        if (syncedId != null) {
+          widget.offlineQueue.endPinVerification(targetIncidentId);
+          targetIncidentId = syncedId;
+        } else {
+          heldOfflineId = targetIncidentId;
+        }
+      }
+
+      if (targetIncidentId.startsWith('OFFLINE_')) {
         final verifyRes = await ApiService.verifyPin(
           rawBaseUrl: widget.baseUrl,
           pin: enteredPin,
           client: widget.httpClient,
         );
+        if (verifyRes.isStopAll) {
+          widget.offlineQueue.markLocalSosCancelled(targetIncidentId);
+        } else if (verifyRes.isDuressStealth) {
+          await widget.offlineQueue.markPendingSosDuress(targetIncidentId);
+          widget.offlineQueue.endPinVerification(targetIncidentId);
+        }
+        heldOfflineId = null;
         if (!mounted) return;
         Navigator.of(context).pop(
           SosCancelResult(
@@ -1641,17 +1722,43 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
 
       final result = await ApiService.cancelSos(
         baseUrl: widget.baseUrl,
-        incidentId: widget.incidentId,
+        incidentId: targetIncidentId,
         pin: enteredPin,
         client: widget.httpClient,
       );
       if (!mounted) return;
       Navigator.of(context).pop(result);
-    } catch (e) {
+    } on ApiUnauthorizedException {
+      if (heldOfflineId != null) {
+        widget.offlineQueue.endPinVerification(heldOfflineId);
+      }
       if (!mounted) return;
       setState(() {
         _isSubmitting = false;
-        _inlineError = e.toString().replaceFirst('Exception: ', '');
+        _inlineError = 'Unable to verify right now. SOS remains active.';
+      });
+    } on ApiHttpException catch (e) {
+      if (heldOfflineId != null) {
+        widget.offlineQueue.endPinVerification(heldOfflineId);
+      }
+      if (!mounted) return;
+      final String message = (e.statusCode == 400 ||
+              e.statusCode == 403 ||
+              e.statusCode == 429)
+          ? e.message
+          : 'Cannot reach server right now. SOS remains active.';
+      setState(() {
+        _isSubmitting = false;
+        _inlineError = message;
+      });
+    } catch (_) {
+      if (heldOfflineId != null) {
+        widget.offlineQueue.endPinVerification(heldOfflineId);
+      }
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError = 'Cannot reach server right now. SOS remains active.';
       });
     }
   }

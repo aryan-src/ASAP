@@ -49,6 +49,10 @@ class OfflineQueueService {
 
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   final Map<String, String> _syncedLocalToServerIds = {};
+  final Set<String> _pausedForCancelLocalIds = {};
+  final Set<String> _cancelledLocalIds = {};
+  String? _inFlightTriggerLocalId;
+  Completer<void>? _inFlightTriggerCompleter;
   final ValueNotifier<OfflineQueueStatus> statusNotifier =
       ValueNotifier(const OfflineQueueStatus());
 
@@ -229,23 +233,94 @@ class OfflineQueueService {
     );
   }
 
-  Future<void> discardPendingSosIfEmpty(String localId) async {
+  /// Returns the server `incident_id` if [localId] has already flushed.
+  String? resolveSyncedIncidentId(String localId) =>
+      _syncedLocalToServerIds[localId];
+
+  /// Pauses background flushing for [localId] while the user verifies a PIN,
+  /// awaiting any already-in-flight trigger HTTP request for [localId] first.
+  /// Returns the resolved server `incident_id` if the trigger already synced,
+  /// or `null` if [localId] remains queued locally.
+  Future<String?> beginPinVerification(String localId) async {
+    _pausedForCancelLocalIds.add(localId);
+    final inFlightCompleter = _inFlightTriggerLocalId == localId
+        ? _inFlightTriggerCompleter
+        : null;
+    if (inFlightCompleter != null && !inFlightCompleter.isCompleted) {
+      await inFlightCompleter.future;
+    }
+    final syncedId = _syncedLocalToServerIds[localId];
+    if (syncedId != null) {
+      _pausedForCancelLocalIds.remove(localId);
+      return syncedId;
+    }
+    return null;
+  }
+
+  /// Releases the cancel hold for [localId] (e.g. wrong PIN, unreachable server,
+  /// or duress PIN) so queued items can resume syncing normally.
+  void endPinVerification(String localId) {
+    if (!_cancelledLocalIds.contains(localId)) {
+      _pausedForCancelLocalIds.remove(localId);
+    }
+  }
+
+  /// Prevents [localId] from being flushed or accepting late final audio chunks
+  /// while [AudioEvidenceService.stop] winds down prior to atomic DB deletion.
+  void markLocalSosCancelled(String localId) {
+    _cancelledLocalIds.add(localId);
+    _pausedForCancelLocalIds.remove(localId);
+  }
+
+  /// Atomically deletes a cancelled `OFFLINE_` SOS and all its queued audio
+  /// chunks (both `pending_audio` rows and `.m4a` files on disk), then refreshes
+  /// `statusNotifier`. Used when a real-PIN cancel stops a queued SOS.
+  Future<void> cancelPendingSosAndDeleteAudio(String localId) async {
+    _cancelledLocalIds.add(localId);
+    _pausedForCancelLocalIds.remove(localId);
+
+    final inFlightCompleter = _inFlightTriggerLocalId == localId
+        ? _inFlightTriggerCompleter
+        : null;
+    if (inFlightCompleter != null && !inFlightCompleter.isCompleted) {
+      await inFlightCompleter.future;
+    }
+
     final db = await _database();
-    final audioCount = Sqflite.firstIntValue(
-          await db.rawQuery(
-            'SELECT COUNT(*) FROM pending_audio WHERE local_sos_id = ?',
-            [localId],
-          ),
-        ) ??
-        0;
-    if (audioCount == 0) {
-      await db.delete(
+    final List<String> filePaths = await db.transaction((txn) async {
+      final audioRows = await txn.query(
+        'pending_audio',
+        columns: ['file_path'],
+        where: 'local_sos_id = ?',
+        whereArgs: [localId],
+      );
+      final paths = audioRows
+          .map((row) => row['file_path']?.toString())
+          .whereType<String>()
+          .toList();
+
+      await txn.delete(
+        'pending_audio',
+        where: 'local_sos_id = ?',
+        whereArgs: [localId],
+      );
+      await txn.delete(
         'pending_sos',
         where: 'local_id = ?',
         whereArgs: [localId],
       );
-      await _refreshStatus();
+      return paths;
+    });
+
+    for (final path in filePaths) {
+      try {
+        final file = File(path);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {}
     }
+    await _refreshStatus();
   }
 
   Future<void> enqueuePendingAudio({
@@ -257,6 +332,16 @@ class OfflineQueueService {
     required String sha256Hash,
     required String recordedAt,
   }) async {
+    if (localSosId != null && _cancelledLocalIds.contains(localSosId)) {
+      try {
+        final file = File(filePath);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {}
+      return;
+    }
+
     final resolvedIncidentId = incidentId ??
         (localSosId != null ? _syncedLocalToServerIds[localSosId] : null);
     final db = await _database();
@@ -358,6 +443,13 @@ class OfflineQueueService {
 
       for (final row in pendingSosRows) {
         final localId = row['local_id'] as String;
+        if (_pausedForCancelLocalIds.contains(localId) ||
+            _cancelledLocalIds.contains(localId)) {
+          continue;
+        }
+        final triggerCompleter = Completer<void>();
+        _inFlightTriggerLocalId = localId;
+        _inFlightTriggerCompleter = triggerCompleter;
         try {
           final rawBattery = row['battery_level'] as num?;
           final result = await ApiService.triggerSos(
@@ -390,6 +482,14 @@ class OfflineQueueService {
         } catch (_) {
           // Stop flushing on network error or 401 while keeping queued rows intact
           break;
+        } finally {
+          if (_inFlightTriggerLocalId == localId) {
+            _inFlightTriggerLocalId = null;
+            _inFlightTriggerCompleter = null;
+          }
+          if (!triggerCompleter.isCompleted) {
+            triggerCompleter.complete();
+          }
         }
       }
 
@@ -402,6 +502,12 @@ class OfflineQueueService {
       );
 
       for (final row in pendingAudioRows) {
+        final localSosId = row['local_sos_id'] as String?;
+        if (localSosId != null &&
+            (_pausedForCancelLocalIds.contains(localSosId) ||
+                _cancelledLocalIds.contains(localSosId))) {
+          continue;
+        }
         final rowId = row['id'] as int;
         final incidentId = row['incident_id'] as String;
         final filePath = row['file_path'] as String;

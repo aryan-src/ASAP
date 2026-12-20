@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -24,6 +25,7 @@ class _FakeAudioRecorderClient implements AudioRecorderClient {
   final bool throwOnPermission;
   final bool throwOnStart;
   final bool throwOnDispose;
+  final bool createAudioFileOnStart;
   bool isCurrentlyRecording = false;
   String? currentPath;
   bool disposed = false;
@@ -33,6 +35,7 @@ class _FakeAudioRecorderClient implements AudioRecorderClient {
     this.throwOnPermission = false,
     this.throwOnStart = false,
     this.throwOnDispose = false,
+    this.createAudioFileOnStart = false,
   });
 
   @override
@@ -50,6 +53,9 @@ class _FakeAudioRecorderClient implements AudioRecorderClient {
     }
     currentPath = path;
     isCurrentlyRecording = true;
+    if (createAudioFileOnStart) {
+      File(path).writeAsBytesSync(utf8.encode('fake-m4a-recording'));
+    }
   }
 
   @override
@@ -78,8 +84,50 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   List<CachedSanctuary> _sanctuaries = [];
   final List<Map<String, dynamic>> _pendingSos = [];
   final List<Map<String, dynamic>> _pendingAudio = [];
+  final Map<String, String> _syncedIds = {};
+  final Set<String> _pausedIds = {};
+  final Set<String> _cancelledIds = {};
+  int triggerFlushCalls = 0;
 
   _InMemoryOfflineQueueService() : super(dbPathOverride: 'in_memory_test');
+
+  @override
+  String? resolveSyncedIncidentId(String localId) => _syncedIds[localId];
+
+  @override
+  Future<String?> beginPinVerification(String localId) async {
+    _pausedIds.add(localId);
+    final synced = _syncedIds[localId];
+    if (synced != null) {
+      _pausedIds.remove(localId);
+      return synced;
+    }
+    return null;
+  }
+
+  @override
+  void endPinVerification(String localId) {
+    if (!_cancelledIds.contains(localId)) {
+      _pausedIds.remove(localId);
+    }
+  }
+
+  @override
+  void markLocalSosCancelled(String localId) {
+    _cancelledIds.add(localId);
+    _pausedIds.remove(localId);
+  }
+
+  void markSyncedForTest(String localId, String serverIncidentId) {
+    _syncedIds[localId] = serverIncidentId;
+    _pendingSos.removeWhere((row) => row['local_id'] == localId);
+    for (final audio in _pendingAudio) {
+      if (audio['local_sos_id'] == localId) {
+        audio['incident_id'] = serverIncidentId;
+      }
+    }
+    _emitStatus();
+  }
 
   @override
   Future<void> init() async {
@@ -142,12 +190,23 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   }
 
   @override
-  Future<void> discardPendingSosIfEmpty(String localId) async {
-    final hasAudio = _pendingAudio.any((row) => row['local_sos_id'] == localId);
-    if (!hasAudio) {
-      _pendingSos.removeWhere((row) => row['local_id'] == localId);
-      _emitStatus();
+  Future<void> cancelPendingSosAndDeleteAudio(String localId) async {
+    _cancelledIds.add(localId);
+    _pausedIds.remove(localId);
+    final paths = _pendingAudio
+        .where((row) => row['local_sos_id'] == localId)
+        .map((row) => row['file_path']?.toString())
+        .whereType<String>()
+        .toList();
+    _pendingAudio.removeWhere((row) => row['local_sos_id'] == localId);
+    _pendingSos.removeWhere((row) => row['local_id'] == localId);
+    for (final path in paths) {
+      final f = File(path);
+      if (f.existsSync()) {
+        f.deleteSync();
+      }
     }
+    _emitStatus();
   }
 
   @override
@@ -160,6 +219,11 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
     required String sha256Hash,
     required String recordedAt,
   }) async {
+    if (localSosId != null && _cancelledIds.contains(localSosId)) {
+      final f = File(filePath);
+      if (f.existsSync()) f.deleteSync();
+      return;
+    }
     _pendingAudio.add({
       'id': _pendingAudio.length + 1,
       'local_sos_id': localSosId,
@@ -183,6 +247,15 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   }) async {
     final normalizedUser = currentUserId?.trim() ?? '';
     if (normalizedUser.isEmpty || !hasActiveToken) return 0;
+    for (final row in _pendingSos) {
+      final localId = row['local_id'] as String;
+      if (_pausedIds.contains(localId) || _cancelledIds.contains(localId)) {
+        continue;
+      }
+      if (row['user_id'] == normalizedUser) {
+        triggerFlushCalls++;
+      }
+    }
     return 0;
   }
 
@@ -614,10 +687,23 @@ void main() {
     expect(pendingRows.first['user_id'], 'STU_101');
     expect(pendingRows.first['battery_level'], 37);
 
-    final deactivateBtn = find.text('Deactivate SOS (Enter PIN)');
-    await tester.ensureVisible(deactivateBtn);
+    // Active SOS screen must NEVER render visible cancel/deactivate/stop/PIN text
+    expect(find.text('Deactivate SOS (Enter PIN)'), findsNothing);
+    for (final w in find.byType(Text).evaluate()) {
+      final text = ((w.widget as Text).data ?? '').toLowerCase();
+      expect(text, isNot(contains('cancel')));
+      expect(text, isNot(contains('deactivate')));
+      expect(text, isNot(contains('stop')));
+      expect(text, isNot(contains('pin')));
+    }
+
+    // Open PIN dialog via 3s neutral long-press on incident status card
+    final statusCard = find.byKey(const ValueKey('active_incident_status_card'));
+    await tester.ensureVisible(statusCard);
     await tester.pumpAndSettle();
-    await tester.tap(deactivateBtn);
+    final gesture = await tester.startGesture(tester.getCenter(statusCard));
+    await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+    await gesture.up();
     await tester.pumpAndSettle();
 
     // Hardcoded 1234 MUST fail via /api/v1/auth/verify-pin
@@ -637,6 +723,401 @@ void main() {
     expect(find.text('TRIGGER SOS'), findsOneWidget);
     expect(await queue.debugDumpPendingSos(), isEmpty);
   }, timeout: const Timeout(Duration(seconds: 15)));
+
+  testWidgets(
+      'Hidden cancel: short tap & 1.5s hold do nothing, 3s long-press triggers haptic & PIN dialog with neutral semantics, unreachable/401 server keeps SOS active',
+      (WidgetTester tester) async {
+    final session = await _seedSignedInSession(
+      userId: 'STU_101',
+      token: 'tok_hidden_cancel',
+    );
+    final queue = _InMemoryOfflineQueueService();
+    final haptics = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'HapticFeedback.vibrate') {
+        haptics.add(call.arguments?.toString() ?? 'default');
+      }
+      return null;
+    });
+
+    bool serverUnreachable = false;
+    bool return401OnCancel = false;
+    int cancelCalls = 0;
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({
+            'campus_id': 'test_campus',
+            'name': 'Test Safety Campus',
+            'center_lat': 10.0,
+            'center_lon': 10.0,
+            'radius_m': 500.0,
+            'sanctuaries': [],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/trigger') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_HIDDEN_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+          }),
+          201,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_HIDDEN_1/cancel') {
+        cancelCalls++;
+        if (serverUnreachable) {
+          throw const SocketException('No route to host');
+        }
+        if (return401OnCancel) {
+          return http.Response(jsonEncode({'detail': 'Expired'}), 401);
+        }
+        return http.Response(
+          jsonEncode({'action': 'STOP_ALL', 'status': 'RESOLVED'}),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: session,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 50),
+          offlineQueue: queue,
+          audioRecorder: _FakeAudioRecorderClient(),
+          httpClient: mockClient,
+          locationProvider: () async => _fixturePosition(10.0, 10.0),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      expect(find.text('SOS ACTIVE'), findsOneWidget);
+      expect(find.text('INC_HIDDEN_1'), findsOneWidget);
+
+      // Verify zero occurrences of cancel/deactivate/stop/pin in active SOS text
+      for (final w in find.byType(Text).evaluate()) {
+        final text = ((w.widget as Text).data ?? '').toLowerCase();
+        expect(text, isNot(contains('cancel')));
+        expect(text, isNot(contains('deactivate')));
+        expect(text, isNot(contains('stop')));
+        expect(text, isNot(contains('pin')));
+      }
+
+      // Semantics on neutral status card is strictly neutral
+      final statusCard =
+          find.byKey(const ValueKey('active_incident_status_card'));
+      final semanticsNode = tester.getSemantics(statusCard);
+      expect(semanticsNode.label.toLowerCase(), contains('incident status'));
+      expect(semanticsNode.label.toLowerCase(), isNot(contains('cancel')));
+      expect(semanticsNode.label.toLowerCase(), isNot(contains('deactivate')));
+      expect(semanticsNode.label.toLowerCase(), isNot(contains('pin')));
+
+      // Short tap does nothing and never cancels SOS
+      await tester.tap(statusCard);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('SOS ACTIVE'), findsOneWidget);
+
+      // 1.5s hold is too short -> does nothing
+      final shortHold = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(milliseconds: 1500));
+      await shortHold.up();
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('SOS ACTIVE'), findsOneWidget);
+
+      // 3.0s hold fires subtle haptic tick and opens PIN dialog (and does NOT cancel by itself)
+      haptics.clear();
+      final longHold = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await longHold.up();
+      await tester.pumpAndSettle();
+
+      expect(haptics, contains('HapticFeedbackType.selectionClick'));
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(cancelCalls, 0);
+
+      // Unreachable server when PIN is entered -> neutral message, never accepts PIN, SOS stays active!
+      serverUnreachable = true;
+      await tester.enterText(find.byType(TextField).last, '1234');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Cannot reach server right now. SOS remains active.'),
+        findsOneWidget,
+      );
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('SOS ACTIVE'), findsOneWidget);
+
+      // HTTP 401 while active -> stays on active SOS (never boots to Login without PIN!)
+      serverUnreachable = false;
+      return401OnCancel = true;
+      await tester.enterText(find.byType(TextField).last, '1234');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Unable to verify right now. SOS remains active.'),
+        findsOneWidget,
+      );
+      expect(find.text('ASAP STUDENT LOGIN'), findsNothing);
+      expect(find.byType(AlertDialog), findsOneWidget);
+
+      // Dismissing dialog via Back keeps SOS active
+      await tester.tap(find.text('Back'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('SOS ACTIVE'), findsOneWidget);
+
+      // Re-open with 3s hold and complete server cancel cleanly
+      return401OnCancel = false;
+      final retryHold = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await retryHold.up();
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '8241');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+    } finally {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null);
+    }
+  }, timeout: const Timeout(Duration(seconds: 15)));
+
+  testWidgets(
+      'Offline SOS cancel with queued audio deletes .m4a + queue atomically, whereas Duress PIN keeps both queued; synced-before-submit routes to /cancel',
+      (WidgetTester tester) async {
+    final session = await _seedSignedInSession(
+      userId: 'STU_101',
+      token: 'tok_offline_cancel',
+    );
+    final queue = _InMemoryOfflineQueueService();
+    final tempDir = Directory.systemTemp.createTempSync('asap_6b_ui_');
+    final preChunk = File('${tempDir.path}/pre_chunk.m4a')
+      ..writeAsBytesSync(utf8.encode('prior-chunk-audio'));
+    final workingRecorder = _FakeAudioRecorderClient(
+      permissionGranted: true,
+      createAudioFileOnStart: true,
+    );
+
+    bool triggerOffline = true;
+    final verifyRequests = <String>[];
+    final cancelRequests = <String>[];
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({
+            'campus_id': 'test_campus',
+            'name': 'Test Safety Campus',
+            'center_lat': 10.0,
+            'center_lon': 10.0,
+            'radius_m': 500.0,
+            'sanctuaries': [],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/trigger') {
+        if (triggerOffline) {
+          throw const SocketException('Offline during SOS');
+        }
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_SHOULD_NOT_SEND',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+          }),
+          201,
+        );
+      }
+      if (request.url.path == '/api/v1/auth/verify-pin') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        final pin = body['pin'] as String;
+        verifyRequests.add(pin);
+        if (pin == '8241') {
+          return http.Response(jsonEncode({'action': 'STOP_ALL'}), 200);
+        }
+        if (pin == '7777') {
+          return http.Response(
+            jsonEncode({'action': 'FAKE_CANCEL_CONTINUE_SILENTLY'}),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'detail': 'Invalid PIN'}), 403);
+      }
+      if (request.url.path == '/api/v1/sos/INC_FLUSHED_2/cancel') {
+        cancelRequests.add(request.url.path);
+        return http.Response(
+          jsonEncode({'action': 'STOP_ALL', 'status': 'RESOLVED'}),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    try {
+      // Scenario A: Offline SOS + queued audio -> backend reachable -> Real PIN cleans ALL queue + files!
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: session,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 62),
+          offlineQueue: queue,
+          audioRecorder: workingRecorder,
+          audioDirectoryProvider: () async => tempDir,
+          audioFileReader: (path) async {
+            final f = File(path);
+            return f.existsSync() ? f.readAsBytesSync() : null;
+          },
+          audioFileDeleter: (path) async {
+            final f = File(path);
+            if (f.existsSync()) f.deleteSync();
+          },
+          httpClient: mockClient,
+          locationProvider: () async => _fixturePosition(10.0, 10.0),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      final firstLocalId =
+          (await queue.debugDumpPendingSos()).first['local_id'] as String;
+      // Add a pre-queued audio chunk for this OFFLINE_ SOS + simulate 3s recording for final chunk
+      await queue.enqueuePendingAudio(
+        localSosId: firstLocalId,
+        userId: 'STU_101',
+        filePath: preChunk.path,
+        chunkIndex: 1,
+        sha256Hash: 'b' * 64,
+        recordedAt: '2026-11-26T10:00:30Z',
+      );
+      expect((await queue.debugDumpPendingAudio()).length, 1);
+      expect(preChunk.existsSync(), isTrue);
+
+      await tester.pump(const Duration(seconds: 3));
+
+      // Long-press status card for 3s, submit Real PIN 8241
+      final statusCard =
+          find.byKey(const ValueKey('active_incident_status_card'));
+      await tester.ensureVisible(statusCard);
+      await tester.pumpAndSettle();
+      final hold1 = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await hold1.up();
+      await tester.pumpAndSettle();
+
+      triggerOffline = false;
+      await tester.enterText(find.byType(TextField).last, '8241');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+
+      expect(verifyRequests, ['8241']);
+      expect(await queue.debugDumpPendingSos(), isEmpty);
+      expect(await queue.debugDumpPendingAudio(), isEmpty);
+      expect(preChunk.existsSync(), isFalse);
+      expect(queue.statusNotifier.value.hasPending, isFalse);
+      // Confirm cancelled SOS never gets flushed even after flushPending runs
+      expect(
+        await queue.flushPending(
+          baseUrl: 'http://localhost:8000',
+          currentUserId: 'STU_101',
+          hasActiveToken: true,
+          client: mockClient,
+        ),
+        0,
+      );
+      expect(queue.triggerFlushCalls, 0);
+
+      // Scenario B: Offline SOS + queued audio -> Duress PIN -> BOTH SOS (is_duress=1) & audio stay queued!
+      triggerOffline = true;
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      final duressLocalId =
+          (await queue.debugDumpPendingSos()).first['local_id'] as String;
+      final duressChunk = File('${tempDir.path}/duress_chunk.m4a')
+        ..writeAsBytesSync(utf8.encode('duress-audio'));
+      await queue.enqueuePendingAudio(
+        localSosId: duressLocalId,
+        userId: 'STU_101',
+        filePath: duressChunk.path,
+        chunkIndex: 1,
+        sha256Hash: 'c' * 64,
+        recordedAt: '2026-11-26T10:02:30Z',
+      );
+
+      final hold2 = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await hold2.up();
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).last, '7777');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Alert Cancelled — System Normal'), findsWidgets);
+      final keptSos = await queue.debugDumpPendingSos();
+      final keptAudio = await queue.debugDumpPendingAudio();
+      expect(keptSos.length, 1);
+      expect(keptSos.first['is_duress'], 1);
+      expect(keptAudio.length, 1);
+      expect(duressChunk.existsSync(), isTrue);
+
+      // Scenario C: Dialog opened on OFFLINE_X, then background flush syncs OFFLINE_X -> INC_FLUSHED_2
+      // BEFORE Confirm tapped -> dialog routes to POST /sos/INC_FLUSHED_2/cancel!
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      final raceRows = await queue.debugDumpPendingSos();
+      final raceLocalId = raceRows.last['local_id'] as String;
+
+      final hold3 = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await hold3.up();
+      await tester.pumpAndSettle();
+
+      // Background sync happens while PIN dialog is open
+      queue.markSyncedForTest(raceLocalId, 'INC_FLUSHED_2');
+
+      await tester.enterText(find.byType(TextField).last, '8241');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(cancelRequests, ['/api/v1/sos/INC_FLUSHED_2/cancel']);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  }, timeout: const Timeout(Duration(seconds: 20)));
 
   testWidgets(
       'HTTP 401 redirects to LoginScreen while preserving offline queue, and emergency SOS still works logged out or expired',
@@ -1168,6 +1649,225 @@ void main() {
       expect(audioRows.first['user_id'], 'STU_101');
     } finally {
       await migratedQueue.close();
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  });
+
+  test(
+      'Real SQLite OfflineQueueService: atomic offline-cancel with audio, duress preservation, and flush/cancel race exclusion',
+      () async {
+    final tempDir = Directory.systemTemp.createTempSync('asap_6b_sqlite_');
+    final dbPath = '${tempDir.path}/race_and_cancel.db';
+    final queue = OfflineQueueService(dbPathOverride: dbPath);
+
+    final cancelFile1 = File('${tempDir.path}/c1.m4a')
+      ..writeAsBytesSync(utf8.encode('clip1'));
+    final cancelFile2 = File('${tempDir.path}/c2.m4a')
+      ..writeAsBytesSync(utf8.encode('clip2'));
+    final lateFile = File('${tempDir.path}/late.m4a')
+      ..writeAsBytesSync(utf8.encode('late'));
+    final duressFile = File('${tempDir.path}/duress.m4a')
+      ..writeAsBytesSync(utf8.encode('duress'));
+    final otherUserFile = File('${tempDir.path}/other.m4a')
+      ..writeAsBytesSync(utf8.encode('other'));
+
+    try {
+      await queue.init();
+
+      // 1. Sequence 1: OFFLINE_CANCEL has 2 queued audio files + other user's SOS is preserved
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_CANCEL',
+        userId: 'STU_101',
+        latitude: 10.0,
+        longitude: 10.0,
+        batteryLevel: 44,
+        createdAt: '2026-11-26T10:00:00Z',
+      );
+      await queue.enqueuePendingAudio(
+        localSosId: 'OFFLINE_CANCEL',
+        filePath: cancelFile1.path,
+        chunkIndex: 1,
+        sha256Hash: '1' * 64,
+        recordedAt: '2026-11-26T10:00:30Z',
+      );
+      await queue.enqueuePendingAudio(
+        localSosId: 'OFFLINE_CANCEL',
+        filePath: cancelFile2.path,
+        chunkIndex: 2,
+        sha256Hash: '2' * 64,
+        recordedAt: '2026-11-26T10:01:00Z',
+      );
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_OTHER',
+        userId: 'STU_102',
+        latitude: 10.1,
+        longitude: 10.1,
+        batteryLevel: 80,
+        createdAt: '2026-11-26T10:02:00Z',
+      );
+      await queue.enqueuePendingAudio(
+        localSosId: 'OFFLINE_OTHER',
+        filePath: otherUserFile.path,
+        chunkIndex: 1,
+        sha256Hash: '3' * 64,
+        recordedAt: '2026-11-26T10:02:30Z',
+      );
+
+      expect(queue.statusNotifier.value.pendingSosCount, 2);
+      expect(queue.statusNotifier.value.pendingAudioCount, 3);
+
+      // Concurrent race guard: hold OFFLINE_CANCEL while verifying PIN, flushPending must skip it!
+      expect(await queue.beginPinVerification('OFFLINE_CANCEL'), isNull);
+      final triggerCallsWhileHeld = <String>[];
+      final holdMockClient = MockClient((req) async {
+        triggerCallsWhileHeld.add(req.url.path);
+        return http.Response('unexpected trigger', 500);
+      });
+      final syncedDuringHold = await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: holdMockClient,
+      );
+      expect(syncedDuringHold, 0);
+      expect(triggerCallsWhileHeld, isEmpty);
+
+      // Atomic cleanup deletes pending_sos, pending_audio, and both .m4a files on disk!
+      await queue.cancelPendingSosAndDeleteAudio('OFFLINE_CANCEL');
+      expect(cancelFile1.existsSync(), isFalse);
+      expect(cancelFile2.existsSync(), isFalse);
+      expect(otherUserFile.existsSync(), isTrue);
+      expect(queue.statusNotifier.value.pendingSosCount, 1);
+      expect(queue.statusNotifier.value.pendingAudioCount, 1);
+
+      // Late audio chunk for cancelled OFFLINE_CANCEL is dropped and its file deleted!
+      await queue.enqueuePendingAudio(
+        localSosId: 'OFFLINE_CANCEL',
+        filePath: lateFile.path,
+        chunkIndex: 3,
+        sha256Hash: '4' * 64,
+        recordedAt: '2026-11-26T10:01:30Z',
+      );
+      expect(lateFile.existsSync(), isFalse);
+      expect(queue.statusNotifier.value.pendingAudioCount, 1);
+
+      // 2. Sequence 3: Duress PIN keeps SOS (is_duress=1) + .m4a queued and flushes after release
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_DURESS',
+        userId: 'STU_101',
+        latitude: 10.2,
+        longitude: 10.2,
+        batteryLevel: 33,
+        createdAt: '2026-11-26T10:05:00Z',
+      );
+      await queue.enqueuePendingAudio(
+        localSosId: 'OFFLINE_DURESS',
+        filePath: duressFile.path,
+        chunkIndex: 1,
+        sha256Hash: sha256.convert(utf8.encode('duress')).toString(),
+        recordedAt: '2026-11-26T10:05:30Z',
+      );
+
+      expect(await queue.beginPinVerification('OFFLINE_DURESS'), isNull);
+      await queue.markPendingSosDuress('OFFLINE_DURESS');
+      queue.endPinVerification('OFFLINE_DURESS');
+
+      expect(duressFile.existsSync(), isTrue);
+      expect(
+        (await queue.debugDumpPendingSos())
+            .firstWhere((r) => r['local_id'] == 'OFFLINE_DURESS')['is_duress'],
+        1,
+      );
+
+      bool duressTriggered = false;
+      bool duressAudioUploaded = false;
+      final duressClient = MockClient((req) async {
+        if (req.url.path == '/api/v1/sos/trigger') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          duressTriggered = body['is_duress'] == true;
+          return http.Response(
+            jsonEncode({
+              'incident_id': 'INC_DUR_SYNC',
+              'status': 'DURESS_ACTIVE',
+              'visual_otp_color': '#FFBF00',
+              'visual_otp_code': 'AMBER FALCON',
+            }),
+            201,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/INC_DUR_SYNC/audio') {
+          duressAudioUploaded = true;
+          return http.Response(
+            jsonEncode({
+              'status': 'saved',
+              'incident_id': 'INC_DUR_SYNC',
+              'chunk_index': 1,
+              'storage_path': 'dur.m4a',
+              'hash_verified': true,
+            }),
+            200,
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final flushedDuress = await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: duressClient,
+      );
+      expect(flushedDuress, 2);
+      expect(duressTriggered, isTrue);
+      expect(duressAudioUploaded, isTrue);
+
+      // 3. Sequence 2b: In-flight trigger already sending when beginPinVerification runs
+      // -> beginPinVerification waits for the trigger and returns the server incident_id!
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_INFLIGHT',
+        userId: 'STU_101',
+        latitude: 10.3,
+        longitude: 10.3,
+        batteryLevel: 25,
+        createdAt: '2026-11-26T10:10:00Z',
+      );
+      final triggerStarted = Completer<void>();
+      final releaseTrigger = Completer<void>();
+      final inFlightClient = MockClient((req) async {
+        if (req.url.path == '/api/v1/sos/trigger') {
+          if (!triggerStarted.isCompleted) triggerStarted.complete();
+          await releaseTrigger.future;
+          return http.Response(
+            jsonEncode({
+              'incident_id': 'INC_INFLIGHT_77',
+              'status': 'ACTIVE',
+              'visual_otp_color': '#FFBF00',
+              'visual_otp_code': 'AMBER FALCON',
+            }),
+            201,
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final flushFuture = queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: inFlightClient,
+      );
+      await triggerStarted.future;
+
+      final pinFuture = queue.beginPinVerification('OFFLINE_INFLIGHT');
+      releaseTrigger.complete();
+
+      final resolvedServerId = await pinFuture;
+      await flushFuture;
+      expect(resolvedServerId, 'INC_INFLIGHT_77');
+    } finally {
+      await queue.close();
       if (tempDir.existsSync()) {
         tempDir.deleteSync(recursive: true);
       }
