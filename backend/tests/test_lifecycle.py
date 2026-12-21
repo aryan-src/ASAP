@@ -89,7 +89,8 @@ def test_migration_005_and_schema_lifecycle_grants_and_events():
     assert "CREATE TABLE IF NOT EXISTS incident_events" in mig
     assert "GRANT USAGE ON SCHEMA public TO service_role;" in mig
     assert "GRANT ALL ON TABLE incident_events TO service_role;" in mig
-    assert "GRANT USAGE, ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;" in mig
+    assert "GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;" in mig
+    assert "GRANT USAGE, ALL" not in mig
     assert "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;" in mig
     assert "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;" in mig
     assert "NOTIFY pgrst, 'reload schema';" in mig
