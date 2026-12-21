@@ -57,13 +57,33 @@ CREATE TABLE IF NOT EXISTS incidents (
     battery_level INT,
     is_duress BOOLEAN DEFAULT FALSE,
     status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DURESS_ACTIVE', 'CANCELLED', 'RESOLVED')),
+    lifecycle_state TEXT NOT NULL DEFAULT 'triggered' CHECK (lifecycle_state IN ('triggered', 'acknowledged', 'responding', 'resolved')),
+    acknowledged_by TEXT,
+    acknowledged_at TIMESTAMPTZ,
+    responding_by TEXT,
+    responding_at TIMESTAMPTZ,
+    resolved_by TEXT,
+    resolved_at TIMESTAMPTZ,
+    resolved_outcome TEXT CHECK (resolved_outcome IS NULL OR resolved_outcome IN ('handled', 'false_alarm', 'referred_112', 'other', 'student_cancelled')),
+    resolved_note TEXT,
     visual_otp_color TEXT NOT NULL,
     visual_otp_code TEXT NOT NULL,
     nearest_sanctuary_id TEXT REFERENCES sanctuaries(id),
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 5. AUDIO EVIDENCE TABLE (Rolling 30s clips with SHA-256 chain of custody)
+-- 5. INCIDENT EVENTS TABLE (Append-only lifecycle audit log)
+CREATE TABLE IF NOT EXISTS incident_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL CHECK (event_type IN ('triggered', 'acknowledged', 'responding', 'resolved', 'student_cancelled', 'duress_pin_entered')),
+    actor_id TEXT NOT NULL,
+    actor_role TEXT NOT NULL CHECK (actor_role IN ('student', 'guard', 'admin')),
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6. AUDIO EVIDENCE TABLE (Rolling 30s clips with SHA-256 chain of custody)
 CREATE TABLE IF NOT EXISTS audio_evidence (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
@@ -77,6 +97,8 @@ CREATE TABLE IF NOT EXISTS audio_evidence (
 -- Indexes for lightning-fast queries
 CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
 CREATE INDEX IF NOT EXISTS idx_incidents_campus_status ON incidents(campus_id, status);
+CREATE INDEX IF NOT EXISTS idx_incidents_campus_lifecycle ON incidents(campus_id, lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_incident_events_incident_created ON incident_events(incident_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sanctuaries_campus_active ON sanctuaries(campus_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_users_campus_role ON users(campus_id, role);
 CREATE INDEX IF NOT EXISTS idx_audio_evidence_incident_id ON audio_evidence(incident_id);

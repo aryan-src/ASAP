@@ -193,6 +193,15 @@ Polled by Campus Security Web Console.
     "location_accuracy_m": 6.5,
     "battery_level": 74,
     "status": "ACTIVE",
+    "lifecycle_state": "triggered",
+    "acknowledged_by": null,
+    "acknowledged_at": null,
+    "responding_by": null,
+    "responding_at": null,
+    "resolved_by": null,
+    "resolved_at": null,
+    "resolved_outcome": null,
+    "resolved_note": null,
     "is_duress": false,
     "visual_otp_color": "#FFBF00",
     "visual_otp_code": "AMBER FALCON",
@@ -315,3 +324,58 @@ Public liveness and readiness endpoints (no authentication required):
     }
   }
   ```
+
+---
+
+## 9. Incident Lifecycle Endpoints (`guard` of incident's campus, `admin` any campus)
+
+State progression (strict order, no skipping or backwards transitions, immutable once `resolved`):
+`triggered` -> `acknowledged` -> `responding` -> `resolved`
+
+Students (`403`) never call lifecycle endpoints and never receive lifecycle state in `trigger`, `audio`, or `cancel` responses.
+
+### 9a. `POST /api/v1/sos/{incident_id}/acknowledge`
+First-guard-wins atomic transition from `triggered` to `acknowledged`. Sets `acknowledged_by` and `acknowledged_at` and pushes `ASAP_INCIDENT_UPDATE` to campus responders.
+* **200 OK:**
+  ```json
+  {
+    "incident_id": "INC_42",
+    "status": "ACTIVE",
+    "lifecycle_state": "acknowledged",
+    "actor_id": "GRD_01",
+    "is_original_handler": true,
+    "acknowledged_by": "GRD_01",
+    "acknowledged_at": "2026-12-20T12:00:00Z",
+    "responding_by": null,
+    "responding_at": null,
+    "resolved_by": null,
+    "resolved_at": null,
+    "resolved_outcome": null,
+    "resolved_note": null
+  }
+  ```
+* **409 Conflict** variants (`conflict_reason`):
+  * `"already_acknowledged"` — `{"detail": "Already acknowledged by GRD_01", "conflict_reason": "already_acknowledged", "lifecycle_state": "acknowledged", "acknowledged_by": "GRD_01"}`
+  * `"student_cancelled"` — `{"detail": "Cancelled by student", "conflict_reason": "student_cancelled", "lifecycle_state": "resolved", "resolved_outcome": "student_cancelled", "resolved_by": "STU_101"}`
+  * `"already_resolved"` — `{"detail": "Incident already resolved (handled)", "conflict_reason": "already_resolved", "lifecycle_state": "resolved", "resolved_outcome": "handled", "resolved_by": "GRD_01"}`
+
+### 9b. `POST /api/v1/sos/{incident_id}/en-route`
+Transitions `acknowledged` -> `responding`. Any `guard` of the incident's campus or `admin` may call this (`is_original_handler` indicates whether caller matches `acknowledged_by`). Records `actor_id` in `incident_events` and pushes `ASAP_INCIDENT_UPDATE`.
+
+### 9c. `POST /api/v1/sos/{incident_id}/resolve`
+Transitions `responding` -> `resolved` (`status` becomes `"RESOLVED"`). Any `guard` of the incident's campus or `admin` may call this. Records `actor_id` in `incident_events` and pushes `ASAP_INCIDENT_UPDATE`.
+```json
+{
+  "outcome": "handled",
+  "note": "Student safe at Guard Post 2"
+}
+```
+Required `outcome`: `"handled" | "false_alarm" | "referred_112" | "other"`. (`"student_cancelled"` is server-only for real-PIN student cancellation.)
+
+---
+
+## 10. Data-Only FCM Push Types (No Raw Coordinates)
+All campus responder pushes remain high-priority **data-only** FCM messages and **never** contain `latitude` or `longitude`:
+* **`ASAP_SOS`**: `type`, `incident_id`, `student_id`, `visual_otp_code`, `visual_otp_color`, `nearest_haven_name`, `distance_m`, `location_status`, `location_age_seconds`, `location_summary`, `is_duress`.
+* **`ASAP_INCIDENT_UPDATE`**: `type`, `incident_id`, `student_id`, `lifecycle_state`, `acknowledged_by`, `actor_id`, `resolved_outcome`, `timestamp`.
+* **`ASAP_SOS_CANCELLED`** (real-PIN cancel only, never duress): `type`, `incident_id`, `student_id`, `lifecycle_state` (`"resolved"`), `resolved_outcome` (`"student_cancelled"`), `timestamp`.

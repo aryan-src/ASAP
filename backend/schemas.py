@@ -3,6 +3,15 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 LocationSource = Literal["live", "last_known", "unavailable"]
+LifecycleState = Literal["triggered", "acknowledged", "responding", "resolved"]
+ResolveOutcomeInput = Literal["handled", "false_alarm", "referred_112", "other"]
+ResolveOutcomeStored = Literal[
+    "handled",
+    "false_alarm",
+    "referred_112",
+    "other",
+    "student_cancelled",
+]
 
 
 class LoginRequest(BaseModel):
@@ -118,6 +127,27 @@ class AudioSignedChunkResponse(BaseModel):
     recorded_at: str
 
 
+class ResolveIncidentRequest(BaseModel):
+    outcome: ResolveOutcomeInput
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class IncidentTransitionResponse(BaseModel):
+    incident_id: str
+    status: str
+    lifecycle_state: LifecycleState
+    actor_id: str
+    is_original_handler: bool
+    acknowledged_by: Optional[str] = None
+    acknowledged_at: Optional[str] = None
+    responding_by: Optional[str] = None
+    responding_at: Optional[str] = None
+    resolved_by: Optional[str] = None
+    resolved_at: Optional[str] = None
+    resolved_outcome: Optional[ResolveOutcomeStored] = None
+    resolved_note: Optional[str] = None
+
+
 class IncidentActiveResponse(BaseModel):
     incident_id: str
     user_id: str
@@ -131,6 +161,15 @@ class IncidentActiveResponse(BaseModel):
     location_accuracy_m: Optional[float] = None
     battery_level: Optional[int] = None
     status: str
+    lifecycle_state: LifecycleState = "triggered"
+    acknowledged_by: Optional[str] = None
+    acknowledged_at: Optional[str] = None
+    responding_by: Optional[str] = None
+    responding_at: Optional[str] = None
+    resolved_by: Optional[str] = None
+    resolved_at: Optional[str] = None
+    resolved_outcome: Optional[ResolveOutcomeStored] = None
+    resolved_note: Optional[str] = None
     is_duress: bool
     visual_otp_color: str
     visual_otp_code: str

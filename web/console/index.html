@@ -611,8 +611,9 @@
           }`,
           inc.status,
         );
+        const lifecycleBadge = createEl('span', '', '');
         const idLabel = createEl('span', 'font-mono text-sm font-bold text-white', inc.incident_id);
-        leftGroup.append(statusBadge, idLabel);
+        leftGroup.append(statusBadge, lifecycleBadge, idLabel);
 
         if (locStatus === 'unavailable') {
           leftGroup.append(
@@ -660,6 +661,9 @@
         );
         metaGrid.append(studentCol, batteryCol);
         body.append(metaGrid);
+
+        const handlerRow = createEl('div', 'rounded-lg bg-[#0d1117] border border-slate-800 px-3 py-2 text-xs text-slate-300');
+        body.append(handlerRow);
 
         // Matched Nearest Safe Haven
         const havenBox = createEl('div', 'rounded-lg bg-emerald-950/30 border border-emerald-700/50 px-3 py-2 text-xs');
@@ -717,9 +721,40 @@
         card.append(body);
         card._audioList = audioList;
         card._audioCount = audioCount;
+        card._lifecycleBadge = lifecycleBadge;
+        card._handlerRow = handlerRow;
         card._isDuress = Boolean(inc.is_duress);
         card._locStatus = locStatus;
+        updateCardLifecycleDisplay(card, inc);
         return card;
+      }
+
+      function updateCardLifecycleDisplay(card, inc) {
+        const state = String(inc.lifecycle_state || 'triggered').toLowerCase();
+        const badge = card._lifecycleBadge;
+        if (state === 'responding') {
+          badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/50';
+          badge.textContent = 'EN ROUTE';
+        } else if (state === 'acknowledged') {
+          badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold uppercase bg-sky-500/20 text-sky-300 border border-sky-500/50';
+          badge.textContent = 'ACKNOWLEDGED';
+        } else {
+          badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-bold uppercase bg-red-500/20 text-red-300 border border-red-500/50';
+          badge.textContent = 'TRIGGERED';
+        }
+
+        const row = card._handlerRow;
+        const ackBy = inc.acknowledged_by ? String(inc.acknowledged_by) : '';
+        const respBy = inc.responding_by ? String(inc.responding_by) : '';
+        if (state === 'responding' && respBy) {
+          row.textContent = ackBy && respBy !== ackBy
+            ? `Handler: ${respBy} en route (acknowledged by ${ackBy})`
+            : `Handler: ${respBy} en route`;
+        } else if (ackBy) {
+          row.textContent = `Handler: ${ackBy} acknowledged`;
+        } else {
+          row.textContent = 'Handler: Awaiting guard acknowledgement';
+        }
       }
 
       async function fetchSignedAudioForIncident(incidentId) {
@@ -982,6 +1017,8 @@
               card = buildIncidentCard(inc);
               renderedCards.set(inc.incident_id, card);
               incidentsContainer.prepend(card);
+            } else {
+              updateCardLifecycleDisplay(card, inc);
             }
             void syncAudioClips(card, inc);
           }

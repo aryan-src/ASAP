@@ -1,7 +1,9 @@
 import logging
 import os
 import secrets
-from typing import Any, Callable, Dict, List, Optional
+import threading
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from supabase import Client, create_client
 
@@ -94,8 +96,10 @@ MOCK_DEFAULT_SANCTUARIES: List[Dict[str, Any]] = [
 local_campuses_db: Dict[str, Dict[str, Any]] = {}
 local_sanctuaries_db: Dict[str, Dict[str, Any]] = {}
 local_incidents_db: Dict[str, Dict[str, Any]] = {}
+local_incident_events: List[Dict[str, Any]] = []
 local_fcm_tokens: Dict[str, Dict[str, Any]] = {}
 local_users_db: Dict[str, Dict[str, Any]] = {}
+_local_lifecycle_lock = threading.RLock()
 
 _supabase_client: Optional[Client] = None
 
@@ -106,11 +110,13 @@ def _is_test_mock_mode() -> bool:
 
 def clear_local_mock_stores() -> None:
     """Clear all in-memory stores for isolated tests."""
-    local_campuses_db.clear()
-    local_sanctuaries_db.clear()
-    local_incidents_db.clear()
-    local_fcm_tokens.clear()
-    local_users_db.clear()
+    with _local_lifecycle_lock:
+        local_campuses_db.clear()
+        local_sanctuaries_db.clear()
+        local_incidents_db.clear()
+        local_incident_events.clear()
+        local_fcm_tokens.clear()
+        local_users_db.clear()
 
 
 def seed_mock_defaults() -> None:
@@ -647,8 +653,67 @@ def get_responder_fcm_tokens(campus_id: Optional[str] = None) -> List[str]:
     return list(dict.fromkeys(tokens))
 
 
+def append_incident_event(
+    *,
+    incident_id: str,
+    event_type: str,
+    actor_id: str,
+    actor_role: str,
+    metadata: Optional[Dict[str, Any]] = None,
+    created_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Append an immutable lifecycle event row to incident_events (or local mock)."""
+    event_row = {
+        "incident_id": incident_id,
+        "event_type": event_type,
+        "actor_id": actor_id,
+        "actor_role": actor_role,
+        "metadata": dict(metadata or {}),
+        "created_at": created_at or datetime.now(timezone.utc).isoformat(),
+    }
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            local_incident_events.append(event_row)
+        return event_row
+
+    client.table("incident_events").insert(event_row).execute()
+    return event_row
+
+
+def get_incident_events(incident_id: str) -> List[Dict[str, Any]]:
+    """Return ordered append-only lifecycle events for an incident."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return []
+        with _local_lifecycle_lock:
+            return [dict(e) for e in local_incident_events if e["incident_id"] == incident_id]
+
+    resp = (
+        client.table("incident_events")
+        .select("incident_id, event_type, actor_id, actor_role, metadata, created_at")
+        .eq("incident_id", incident_id)
+        .order("created_at", desc=False)
+        .execute()
+    )
+    return list(resp.data or [])
+
+
 def create_incident(incident_record: Dict[str, Any]) -> None:
-    """Persist a newly triggered SOS incident to Supabase PostgreSQL or local memory."""
+    """Persist a newly triggered SOS incident and initial event to PostgreSQL or mock."""
+    incident_record.setdefault("lifecycle_state", "triggered")
+    incident_record.setdefault("acknowledged_by", None)
+    incident_record.setdefault("acknowledged_at", None)
+    incident_record.setdefault("responding_by", None)
+    incident_record.setdefault("responding_at", None)
+    incident_record.setdefault("resolved_by", None)
+    incident_record.setdefault("resolved_at", None)
+    incident_record.setdefault("resolved_outcome", None)
+    incident_record.setdefault("resolved_note", None)
+
     client = get_supabase_client()
     if client is None:
         if not _is_test_mock_mode():
@@ -657,7 +722,18 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
             "Supabase client inactive; saving incident %s to local memory only.",
             incident_record["incident_id"],
         )
-        local_incidents_db[incident_record["incident_id"]] = incident_record
+        with _local_lifecycle_lock:
+            local_incidents_db[incident_record["incident_id"]] = incident_record
+            local_incident_events.append(
+                {
+                    "incident_id": incident_record["incident_id"],
+                    "event_type": "triggered",
+                    "actor_id": incident_record["user_id"],
+                    "actor_role": "student",
+                    "metadata": {"is_duress": bool(incident_record.get("is_duress", False))},
+                    "created_at": incident_record["created_at"],
+                }
+            )
         return
 
     nearest = incident_record.get("nearest_haven")
@@ -674,6 +750,7 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
         "battery_level": incident_record.get("battery_level"),
         "is_duress": incident_record.get("is_duress", False),
         "status": incident_record["status"],
+        "lifecycle_state": incident_record["lifecycle_state"],
         "visual_otp_color": incident_record["visual_otp_color"],
         "visual_otp_code": incident_record["visual_otp_code"],
         "nearest_sanctuary_id": nearest["id"] if nearest else None,
@@ -681,6 +758,14 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
     }
     try:
         client.table("incidents").insert(row).execute()
+        append_incident_event(
+            incident_id=row["id"],
+            event_type="triggered",
+            actor_id=row["user_id"],
+            actor_role="student",
+            metadata={"is_duress": bool(row["is_duress"])},
+            created_at=row["created_at"],
+        )
         logger.info("Persisted incident %s to Supabase PostgreSQL.", row["id"])
     except Exception as exc:
         logger.error("Supabase incident insert failed for %s: %s", row["id"], exc, exc_info=True)
@@ -688,15 +773,292 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
 
 
 def get_incident(incident_id: str) -> Optional[Dict[str, Any]]:
-    """Check if an incident exists and return its minimal record."""
+    """Check if an incident exists and return its record."""
     client = get_supabase_client()
     if client is None:
         if not _is_test_mock_mode():
             return None
-        return local_incidents_db.get(incident_id)
+        with _local_lifecycle_lock:
+            inc = local_incidents_db.get(incident_id)
+            return dict(inc) if inc is not None else None
 
     resp = client.table("incidents").select("*").eq("id", incident_id).limit(1).execute()
     return resp.data[0] if resp.data else None
+
+
+def _normalize_incident_id_key(row: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(row)
+    if "incident_id" not in out and "id" in out:
+        out["incident_id"] = out["id"]
+    out.setdefault("lifecycle_state", "triggered")
+    return out
+
+
+def _transition_incident_conditional(
+    *,
+    incident_id: str,
+    expected_lifecycle_state: str,
+    updates: Dict[str, Any],
+    event_type: str,
+    actor_id: str,
+    actor_role: str,
+    event_metadata_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    now_iso: str,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Atomically transition an active incident from [expected_lifecycle_state] to
+    a new lifecycle state. Returns (incident_row, outcome_tag) where outcome_tag
+    is 'ok', 'conflict', or 'not_found'.
+    """
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            inc = local_incidents_db.get(incident_id)
+            if inc is None:
+                return None, "not_found"
+            cur_state = inc.get("lifecycle_state", "triggered")
+            cur_status = inc.get("status", "ACTIVE")
+            if (
+                cur_state != expected_lifecycle_state
+                or cur_status not in ("ACTIVE", "DURESS_ACTIVE")
+            ):
+                return _normalize_incident_id_key(inc), "conflict"
+
+            inc.update(updates)
+            metadata = event_metadata_fn(inc) if event_metadata_fn else {}
+            local_incident_events.append(
+                {
+                    "incident_id": incident_id,
+                    "event_type": event_type,
+                    "actor_id": actor_id,
+                    "actor_role": actor_role,
+                    "metadata": metadata,
+                    "created_at": now_iso,
+                }
+            )
+            return _normalize_incident_id_key(inc), "ok"
+
+    # Real Supabase Postgres: single conditional UPDATE acquires row lock so
+    # two simultaneous calls serialize cleanly and only the first updates a row.
+    resp = (
+        client.table("incidents")
+        .update(updates)
+        .eq("id", incident_id)
+        .eq("lifecycle_state", expected_lifecycle_state)
+        .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
+        .execute()
+    )
+    if resp.data:
+        updated = _normalize_incident_id_key(resp.data[0])
+        metadata = event_metadata_fn(updated) if event_metadata_fn else {}
+        append_incident_event(
+            incident_id=incident_id,
+            event_type=event_type,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            metadata=metadata,
+            created_at=now_iso,
+        )
+        return updated, "ok"
+
+    current = get_incident(incident_id)
+    if current is None:
+        return None, "not_found"
+    return _normalize_incident_id_key(current), "conflict"
+
+
+def acknowledge_incident(
+    incident_id: str,
+    *,
+    actor_id: str,
+    actor_role: str,
+    now_iso: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    return _transition_incident_conditional(
+        incident_id=incident_id,
+        expected_lifecycle_state="triggered",
+        updates={
+            "lifecycle_state": "acknowledged",
+            "acknowledged_by": actor_id,
+            "acknowledged_at": ts,
+        },
+        event_type="acknowledged",
+        actor_id=actor_id,
+        actor_role=actor_role,
+        now_iso=ts,
+    )
+
+
+def mark_incident_responding(
+    incident_id: str,
+    *,
+    actor_id: str,
+    actor_role: str,
+    now_iso: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    return _transition_incident_conditional(
+        incident_id=incident_id,
+        expected_lifecycle_state="acknowledged",
+        updates={
+            "lifecycle_state": "responding",
+            "responding_by": actor_id,
+            "responding_at": ts,
+        },
+        event_type="responding",
+        actor_id=actor_id,
+        actor_role=actor_role,
+        event_metadata_fn=lambda row: {
+            "is_original_handler": row.get("acknowledged_by") == actor_id,
+            "acknowledged_by": row.get("acknowledged_by"),
+        },
+        now_iso=ts,
+    )
+
+
+def resolve_incident(
+    incident_id: str,
+    *,
+    actor_id: str,
+    actor_role: str,
+    outcome: str,
+    note: Optional[str],
+    now_iso: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    clean_note = note.strip() if note and note.strip() else None
+    return _transition_incident_conditional(
+        incident_id=incident_id,
+        expected_lifecycle_state="responding",
+        updates={
+            "lifecycle_state": "resolved",
+            "status": "RESOLVED",
+            "resolved_by": actor_id,
+            "resolved_at": ts,
+            "resolved_outcome": outcome,
+            "resolved_note": clean_note,
+        },
+        event_type="resolved",
+        actor_id=actor_id,
+        actor_role=actor_role,
+        event_metadata_fn=lambda row: {
+            "outcome": outcome,
+            **({"note": clean_note} if clean_note else {}),
+            "is_original_handler": row.get("acknowledged_by") == actor_id,
+            "acknowledged_by": row.get("acknowledged_by"),
+        },
+        now_iso=ts,
+    )
+
+
+def cancel_incident_by_student(
+    incident_id: str,
+    *,
+    student_id: str,
+    is_duress: bool,
+    now_iso: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """
+    Apply real-PIN cancel (transitions any non-resolved incident to resolved/student_cancelled)
+    or duress-PIN mark (sets is_duress=True internally while leaving guard lifecycle_state,
+    acknowledged_by, responding_*, and resolved state completely untouched).
+    Returns (incident_row, should_notify_guards_cancelled).
+    """
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            inc = local_incidents_db.get(incident_id)
+            if inc is None:
+                return None, False
+            if is_duress:
+                inc["is_duress"] = True
+                local_incident_events.append(
+                    {
+                        "incident_id": incident_id,
+                        "event_type": "duress_pin_entered",
+                        "actor_id": student_id,
+                        "actor_role": "student",
+                        "metadata": {},
+                        "created_at": ts,
+                    }
+                )
+                return _normalize_incident_id_key(inc), False
+
+            if (
+                inc.get("lifecycle_state") == "resolved"
+                or inc.get("status") in ("RESOLVED", "CANCELLED")
+            ):
+                return _normalize_incident_id_key(inc), False
+
+            inc.update(
+                {
+                    "lifecycle_state": "resolved",
+                    "status": "RESOLVED",
+                    "resolved_by": student_id,
+                    "resolved_at": ts,
+                    "resolved_outcome": "student_cancelled",
+                }
+            )
+            local_incident_events.append(
+                {
+                    "incident_id": incident_id,
+                    "event_type": "student_cancelled",
+                    "actor_id": student_id,
+                    "actor_role": "student",
+                    "metadata": {"outcome": "student_cancelled"},
+                    "created_at": ts,
+                }
+            )
+            return _normalize_incident_id_key(inc), True
+
+    if is_duress:
+        client.table("incidents").update({"is_duress": True}).eq("id", incident_id).execute()
+        append_incident_event(
+            incident_id=incident_id,
+            event_type="duress_pin_entered",
+            actor_id=student_id,
+            actor_role="student",
+            metadata={},
+            created_at=ts,
+        )
+        cur = get_incident(incident_id)
+        return (_normalize_incident_id_key(cur) if cur else None), False
+
+    resp = (
+        client.table("incidents")
+        .update(
+            {
+                "lifecycle_state": "resolved",
+                "status": "RESOLVED",
+                "resolved_by": student_id,
+                "resolved_at": ts,
+                "resolved_outcome": "student_cancelled",
+            }
+        )
+        .eq("id", incident_id)
+        .neq("lifecycle_state", "resolved")
+        .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
+        .execute()
+    )
+    if resp.data:
+        append_incident_event(
+            incident_id=incident_id,
+            event_type="student_cancelled",
+            actor_id=student_id,
+            actor_role="student",
+            metadata={"outcome": "student_cancelled"},
+            created_at=ts,
+        )
+        return _normalize_incident_id_key(resp.data[0]), True
+
+    cur = get_incident(incident_id)
+    return (_normalize_incident_id_key(cur) if cur else None), False
 
 
 def update_incident_status(
@@ -891,24 +1253,30 @@ def list_active_incidents(
     if client is None:
         if not _is_test_mock_mode():
             return []
-        items: List[Dict[str, Any]] = []
-        for inc in local_incidents_db.values():
-            if inc["status"] not in ("ACTIVE", "DURESS_ACTIVE"):
-                continue
-            if campus_id is not None and inc.get("campus_id") != campus_id:
-                continue
-            copy_inc = dict(inc)
-            copy_inc["audio_evidence"] = [
-                _normalize_audio_item(clip)
-                for clip in inc.get("audio_evidence", [])
-            ]
-            items.append(copy_inc)
-        return items
+        with _local_lifecycle_lock:
+            items: List[Dict[str, Any]] = []
+            for inc in local_incidents_db.values():
+                if (
+                    inc["status"] not in ("ACTIVE", "DURESS_ACTIVE")
+                    or inc.get("lifecycle_state", "triggered") == "resolved"
+                ):
+                    continue
+                if campus_id is not None and inc.get("campus_id") != campus_id:
+                    continue
+                copy_inc = dict(inc)
+                copy_inc.setdefault("lifecycle_state", "triggered")
+                copy_inc["audio_evidence"] = [
+                    _normalize_audio_item(clip)
+                    for clip in inc.get("audio_evidence", [])
+                ]
+                items.append(copy_inc)
+            return items
 
     inc_query = (
         client.table("incidents")
         .select("*")
         .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
+        .neq("lifecycle_state", "resolved")
     )
     if campus_id is not None:
         inc_query = inc_query.eq("campus_id", campus_id)
@@ -982,6 +1350,15 @@ def list_active_incidents(
                 "location_accuracy_m": row.get("location_accuracy_m"),
                 "battery_level": row.get("battery_level"),
                 "status": row["status"],
+                "lifecycle_state": row.get("lifecycle_state") or "triggered",
+                "acknowledged_by": row.get("acknowledged_by"),
+                "acknowledged_at": row.get("acknowledged_at"),
+                "responding_by": row.get("responding_by"),
+                "responding_at": row.get("responding_at"),
+                "resolved_by": row.get("resolved_by"),
+                "resolved_at": row.get("resolved_at"),
+                "resolved_outcome": row.get("resolved_outcome"),
+                "resolved_note": row.get("resolved_note"),
                 "is_duress": row.get("is_duress", False),
                 "visual_otp_color": row["visual_otp_color"],
                 "visual_otp_code": row["visual_otp_code"],

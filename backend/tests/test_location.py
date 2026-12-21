@@ -205,8 +205,8 @@ def test_fcm_push_payload_labels_unavailable_and_stale_locations(monkeypatch):
     assert captured_messages[0]["location_status"] == "unavailable"
     assert captured_messages[0]["location_summary"] == "location unavailable"
     assert "location unavailable" in captured_messages[0]["nearest_haven_name"]
-    assert captured_messages[0]["latitude"] == ""
-    assert captured_messages[0]["longitude"] == ""
+    assert "latitude" not in captured_messages[0]
+    assert "longitude" not in captured_messages[0]
 
     # 2. Stale location (180s -> 3m old)
     fcm_service.send_emergency_push(

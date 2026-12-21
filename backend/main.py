@@ -32,12 +32,14 @@ from backend.schemas import (
     FcmTokenRegisterRequest,
     FcmTokenRegisterResponse,
     IncidentActiveResponse,
+    IncidentTransitionResponse,
     LoginRequest,
     LoginResponse,
     MapTileConfigResponse,
     NearestHavenResponse,
     PinVerifyRequest,
     PinVerifyResponse,
+    ResolveIncidentRequest,
     SOSCancelRequest,
     SOSCancelResponse,
     SOSTriggerRequest,
@@ -614,15 +616,12 @@ async def upload_audio_evidence(
     )
 
 
-@app.get(
-    "/api/v1/sos/{incident_id}/audio",
-    response_model=List[AudioSignedChunkResponse],
-    tags=["Security Portal"],
-)
-def list_incident_audio_chunks(
+def _authorize_responder_incident(
     incident_id: str,
-    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
-):
+    current_user: Dict[str, Any],
+    *,
+    action_label: str = "access",
+) -> Dict[str, Any]:
     incident = db.get_incident(incident_id)
     if incident is None:
         raise HTTPException(
@@ -634,11 +633,288 @@ def list_incident_audio_chunks(
         if incident.get("campus_id") != guard_campus:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to access audio for another campus",
+                detail=f"Not authorized to {action_label} for another campus",
             )
+    return incident
 
+
+def _queue_campus_fcm(
+    background_tasks: BackgroundTasks,
+    *,
+    campus_id: Optional[str],
+    incident_id: str,
+    push_fn: Any,
+    **push_kwargs: Any,
+) -> None:
+    try:
+        responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
+        if responder_tokens:
+            background_tasks.add_task(
+                push_fn,
+                responder_tokens,
+                incident_id=incident_id,
+                **push_kwargs,
+            )
+    except Exception as exc:
+        logger.warning("Failed to queue FCM push for %s: %s", incident_id, exc)
+
+
+def _conflict_response_for_incident(
+    incident: Dict[str, Any],
+    *,
+    expected_state: str,
+) -> JSONResponse:
+    cur_state = incident.get("lifecycle_state") or "triggered"
+    cur_status = incident.get("status") or "ACTIVE"
+    ack_by = incident.get("acknowledged_by")
+    resolved_outcome = incident.get("resolved_outcome")
+    resolved_by = incident.get("resolved_by")
+
+    if cur_state == "resolved" or cur_status in ("RESOLVED", "CANCELLED"):
+        if resolved_outcome == "student_cancelled":
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": "Cancelled by student",
+                    "conflict_reason": "student_cancelled",
+                    "lifecycle_state": "resolved",
+                    "resolved_outcome": "student_cancelled",
+                    "resolved_by": resolved_by,
+                    "acknowledged_by": ack_by,
+                },
+            )
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": (
+                    f"Incident already resolved ({resolved_outcome})"
+                    if resolved_outcome
+                    else "Incident already resolved"
+                ),
+                "conflict_reason": "already_resolved",
+                "lifecycle_state": "resolved",
+                "resolved_outcome": resolved_outcome,
+                "resolved_by": resolved_by,
+                "acknowledged_by": ack_by,
+            },
+        )
+
+    if expected_state == "triggered" and cur_state in ("acknowledged", "responding"):
+        owner = ack_by or "another guard"
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": f"Already acknowledged by {owner}",
+                "conflict_reason": "already_acknowledged",
+                "lifecycle_state": cur_state,
+                "acknowledged_by": owner,
+            },
+        )
+
+    if expected_state == "acknowledged" and cur_state == "triggered":
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": "Incident must be acknowledged before marking en route",
+                "conflict_reason": "not_acknowledged",
+                "lifecycle_state": cur_state,
+                "acknowledged_by": ack_by,
+            },
+        )
+
+    if expected_state == "acknowledged" and cur_state == "responding":
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": "Incident is already marked en route",
+                "conflict_reason": "already_responding",
+                "lifecycle_state": cur_state,
+                "acknowledged_by": ack_by,
+            },
+        )
+
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "detail": "Incident must be marked en route before resolving",
+            "conflict_reason": "not_responding",
+            "lifecycle_state": cur_state,
+            "acknowledged_by": ack_by,
+        },
+    )
+
+
+def _build_transition_response(
+    updated: Dict[str, Any],
+    *,
+    actor_id: str,
+) -> IncidentTransitionResponse:
+    return IncidentTransitionResponse(
+        incident_id=updated.get("incident_id") or updated["id"],
+        status=updated["status"],
+        lifecycle_state=updated["lifecycle_state"],
+        actor_id=actor_id,
+        is_original_handler=(updated.get("acknowledged_by") == actor_id),
+        acknowledged_by=updated.get("acknowledged_by"),
+        acknowledged_at=updated.get("acknowledged_at"),
+        responding_by=updated.get("responding_by"),
+        responding_at=updated.get("responding_at"),
+        resolved_by=updated.get("resolved_by"),
+        resolved_at=updated.get("resolved_at"),
+        resolved_outcome=updated.get("resolved_outcome"),
+        resolved_note=updated.get("resolved_note"),
+    )
+
+
+@app.get(
+    "/api/v1/sos/{incident_id}/audio",
+    response_model=List[AudioSignedChunkResponse],
+    tags=["Security Portal"],
+)
+def list_incident_audio_chunks(
+    incident_id: str,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
+    _authorize_responder_incident(
+        incident_id,
+        current_user,
+        action_label="access audio",
+    )
     chunks = db.list_incident_audio_signed_urls(incident_id)
     return [AudioSignedChunkResponse(**chunk) for chunk in chunks]
+
+
+@app.post(
+    "/api/v1/sos/{incident_id}/acknowledge",
+    response_model=IncidentTransitionResponse,
+    tags=["Lifecycle"],
+)
+def acknowledge_sos(
+    incident_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
+    incident = _authorize_responder_incident(
+        incident_id,
+        current_user,
+        action_label="acknowledge incident",
+    )
+    actor_id = current_user["sub"]
+    updated, outcome = db.acknowledge_incident(
+        incident_id,
+        actor_id=actor_id,
+        actor_role=current_user["role"],
+    )
+    if outcome == "not_found" or updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Incident {incident_id} not found",
+        )
+    if outcome == "conflict":
+        return _conflict_response_for_incident(updated, expected_state="triggered")
+
+    _queue_campus_fcm(
+        background_tasks,
+        campus_id=incident.get("campus_id"),
+        incident_id=incident_id,
+        push_fn=fcm_service.send_incident_update_push,
+        student_id=updated["user_id"],
+        lifecycle_state="acknowledged",
+        acknowledged_by=updated.get("acknowledged_by"),
+        actor_id=actor_id,
+        timestamp=updated.get("acknowledged_at"),
+    )
+    return _build_transition_response(updated, actor_id=actor_id)
+
+
+@app.post(
+    "/api/v1/sos/{incident_id}/en-route",
+    response_model=IncidentTransitionResponse,
+    tags=["Lifecycle"],
+)
+def en_route_sos(
+    incident_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
+    incident = _authorize_responder_incident(
+        incident_id,
+        current_user,
+        action_label="update incident",
+    )
+    actor_id = current_user["sub"]
+    updated, outcome = db.mark_incident_responding(
+        incident_id,
+        actor_id=actor_id,
+        actor_role=current_user["role"],
+    )
+    if outcome == "not_found" or updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Incident {incident_id} not found",
+        )
+    if outcome == "conflict":
+        return _conflict_response_for_incident(updated, expected_state="acknowledged")
+
+    _queue_campus_fcm(
+        background_tasks,
+        campus_id=incident.get("campus_id"),
+        incident_id=incident_id,
+        push_fn=fcm_service.send_incident_update_push,
+        student_id=updated["user_id"],
+        lifecycle_state="responding",
+        acknowledged_by=updated.get("acknowledged_by"),
+        actor_id=actor_id,
+        timestamp=updated.get("responding_at"),
+    )
+    return _build_transition_response(updated, actor_id=actor_id)
+
+
+@app.post(
+    "/api/v1/sos/{incident_id}/resolve",
+    response_model=IncidentTransitionResponse,
+    tags=["Lifecycle"],
+)
+def resolve_sos(
+    incident_id: str,
+    payload: ResolveIncidentRequest,
+    background_tasks: BackgroundTasks,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
+):
+    incident = _authorize_responder_incident(
+        incident_id,
+        current_user,
+        action_label="resolve incident",
+    )
+    actor_id = current_user["sub"]
+    updated, outcome = db.resolve_incident(
+        incident_id,
+        actor_id=actor_id,
+        actor_role=current_user["role"],
+        outcome=payload.outcome,
+        note=payload.note,
+    )
+    if outcome == "not_found" or updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Incident {incident_id} not found",
+        )
+    if outcome == "conflict":
+        return _conflict_response_for_incident(updated, expected_state="responding")
+
+    _queue_campus_fcm(
+        background_tasks,
+        campus_id=incident.get("campus_id"),
+        incident_id=incident_id,
+        push_fn=fcm_service.send_incident_update_push,
+        student_id=updated["user_id"],
+        lifecycle_state="resolved",
+        acknowledged_by=updated.get("acknowledged_by"),
+        actor_id=actor_id,
+        resolved_outcome=updated.get("resolved_outcome"),
+        timestamp=updated.get("resolved_at"),
+    )
+    return _build_transition_response(updated, actor_id=actor_id)
 
 
 @app.post(
@@ -649,6 +925,7 @@ def list_incident_audio_chunks(
 def cancel_sos(
     incident_id: str,
     payload: SOSCancelRequest,
+    background_tasks: BackgroundTasks,
     current_user: Dict[str, Any] = Depends(auth.require_role("student")),
 ):
     student_id = current_user["sub"]
@@ -673,9 +950,27 @@ def cancel_sos(
     pin_match = _verify_student_pin_with_rate_limit(student_id, payload.pin)
 
     if pin_match == "real":
-        db.update_incident_status(incident_id, "RESOLVED")
+        updated, should_notify = db.cancel_incident_by_student(
+            incident_id,
+            student_id=student_id,
+            is_duress=False,
+        )
+        if should_notify and updated is not None:
+            _queue_campus_fcm(
+                background_tasks,
+                campus_id=incident.get("campus_id"),
+                incident_id=incident_id,
+                push_fn=fcm_service.send_sos_cancelled_push,
+                student_id=student_id,
+                timestamp=updated.get("resolved_at"),
+            )
         return SOSCancelResponse(action="STOP_ALL", status="RESOLVED")
-    db.update_incident_status(incident_id, "ACTIVE", is_duress=True)
+
+    db.cancel_incident_by_student(
+        incident_id,
+        student_id=student_id,
+        is_duress=True,
+    )
     return SOSCancelResponse(
         action="FAKE_CANCEL_CONTINUE_SILENTLY", status="ACTIVE"
     )
