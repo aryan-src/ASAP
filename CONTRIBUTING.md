@@ -134,7 +134,7 @@ Run all four test suites before opening a PR:
 
 ## Running on an Android Emulator or Physical Phone
 
-By default `ApiService.defaultBaseUrl` targets the hosted Render URL unless overridden with `--dart-define=ASAP_API_BASE_URL=...`. For offline SMS fallback testing, pass `--dart-define=ASAP_FALLBACK_SMS_NUMBER=+910000000000` (using a test number you control, never commit real numbers).
+By default `ApiService.defaultBaseUrl` targets the hosted Render URL unless overridden with `--dart-define=ASAP_API_BASE_URL=...`. No default fallback phone number exists anywhere in the code (`kFallbackSmsGatewayNumber` defaults to empty `''`); for offline SMS fallback testing, pass `--dart-define=ASAP_FALLBACK_SMS_NUMBER=+91XXXXXXXXXX` (using a test number you control, never commit real numbers).
 
 - **Android Emulator** (`10.0.2.2` maps to your host machine's `localhost`):
 
@@ -142,7 +142,7 @@ By default `ApiService.defaultBaseUrl` targets the hosted Render URL unless over
   # Student app
   cd apps/student && flutter run \
     --dart-define=ASAP_API_BASE_URL=http://10.0.2.2:8000 \
-    --dart-define=ASAP_FALLBACK_SMS_NUMBER=+910000000000
+    --dart-define=ASAP_FALLBACK_SMS_NUMBER=+91XXXXXXXXXX
 
   # Guard app
   cd apps/guard && flutter run \
@@ -155,7 +155,7 @@ By default `ApiService.defaultBaseUrl` targets the hosted Render URL unless over
   # Student app
   cd apps/student && flutter run \
     --dart-define=ASAP_API_BASE_URL=http://<LAN_IP>:8000 \
-    --dart-define=ASAP_FALLBACK_SMS_NUMBER=+910000000000
+    --dart-define=ASAP_FALLBACK_SMS_NUMBER=+91XXXXXXXXXX
 
   # Guard app
   cd apps/guard && flutter run \
