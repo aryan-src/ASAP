@@ -419,24 +419,32 @@ class ApiService {
     required int chunkIndex,
     required String sha256Hash,
     required String recordedAt,
+    List<int>? fileBytes,
     String? authToken,
     http.Client? client,
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final uri = Uri.parse('$baseUrl/api/v1/sos/$incidentId/audio');
     final headers = await _buildHeaders(authToken: authToken);
+    final filename = filePath.split('/').last.split('\\').last;
+    final multipartFile = fileBytes != null
+        ? http.MultipartFile.fromBytes(
+            'file',
+            fileBytes,
+            filename: filename.isNotEmpty ? filename : 'chunk_$chunkIndex.m4a',
+            contentType: MediaType('audio', 'mp4'),
+          )
+        : await http.MultipartFile.fromPath(
+            'file',
+            filePath,
+            contentType: MediaType('audio', 'mp4'),
+          );
     final request = http.MultipartRequest('POST', uri)
       ..headers.addAll(headers)
       ..fields['chunk_index'] = chunkIndex.toString()
       ..fields['sha256_hash'] = sha256Hash
       ..fields['recorded_at'] = recordedAt
-      ..files.add(
-        await http.MultipartFile.fromPath(
-          'file',
-          filePath,
-          contentType: MediaType('audio', 'mp4'),
-        ),
-      );
+      ..files.add(multipartFile);
 
     final httpClient = client ?? http.Client();
     try {
@@ -714,6 +722,88 @@ class ApiService {
           response.body,
           source: 'unregister_fcm',
           fallbackPrefix: 'FCM unregister failed',
+        );
+      }
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Registers the authenticated student's FCM token / Installation ID via
+  /// `POST <baseUrl>/api/v1/student/fcm-token`.
+  static Future<void> registerStudentFcmToken({
+    required String baseUrl,
+    required String campusRegId,
+    required String fcmToken,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final normalizedBase = normalizeBaseUrl(baseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final headers = await _buildHeaders(
+        authToken: authToken,
+        extra: const {'Content-Type': 'application/json'},
+      );
+      final response = await httpClient
+          .post(
+            Uri.parse('$normalizedBase/api/v1/student/fcm-token'),
+            headers: headers,
+            body: jsonEncode({
+              'campus_reg_id': campusRegId,
+              'fcm_token': fcmToken,
+              'role': 'student',
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode != 200 && response.statusCode != 201) {
+        _throwForStatus(
+          response.statusCode,
+          response.body,
+          source: 'register_student_fcm',
+          fallbackPrefix: 'Student FCM register failed',
+        );
+      }
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Unregisters the authenticated student's FCM token via
+  /// `DELETE <baseUrl>/api/v1/student/fcm-token`.
+  static Future<void> unregisterStudentFcmToken({
+    required String rawBaseUrl,
+    String? campusRegId,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final query = (campusRegId != null && campusRegId.trim().isNotEmpty)
+          ? '?campus_reg_id=${Uri.encodeQueryComponent(campusRegId.trim())}'
+          : '';
+      final headers = await _buildHeaders(authToken: authToken);
+      final response = await httpClient
+          .delete(
+            Uri.parse('$baseUrl/api/v1/student/fcm-token$query'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 6));
+
+      if (response.statusCode != 200) {
+        _throwForStatus(
+          response.statusCode,
+          response.body,
+          source: 'unregister_student_fcm',
+          fallbackPrefix: 'Student FCM unregister failed',
         );
       }
     } finally {

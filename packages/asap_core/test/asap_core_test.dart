@@ -1112,4 +1112,59 @@ void main() {
     expect(duressRes.isDuressStealth, isTrue);
     expect(duressRes.enrolledOfflinePinBundle, '{"v":1}');
   });
+
+  test('student FCM register and unregister endpoints use /api/v1/student/fcm-token', () async {
+    final requests = <String>[];
+    final mockClient = MockClient((request) async {
+      requests.add('${request.method} ${request.url.path}?${request.url.query}');
+      if (request.method == 'POST' && request.url.path == '/api/v1/student/fcm-token') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(body['campus_reg_id'], 'STU_101');
+        expect(body['fcm_token'], 'fid-student-abc');
+        expect(body['role'], 'student');
+        expect(request.headers['Authorization'], 'Bearer stu_tok');
+        return http.Response(
+          jsonEncode({
+            'status': 'registered',
+            'campus_reg_id': 'STU_101',
+            'role': 'student',
+          }),
+          200,
+        );
+      }
+      if (request.method == 'DELETE' && request.url.path == '/api/v1/student/fcm-token') {
+        expect(request.url.queryParameters['campus_reg_id'], 'STU_101');
+        expect(request.headers['Authorization'], 'Bearer stu_tok');
+        return http.Response(
+          jsonEncode({
+            'status': 'unregistered',
+            'campus_reg_id': 'STU_101',
+            'role': 'student',
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    await ApiService.registerStudentFcmToken(
+      baseUrl: 'https://example.com/',
+      campusRegId: 'STU_101',
+      fcmToken: 'fid-student-abc',
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+
+    await ApiService.unregisterStudentFcmToken(
+      rawBaseUrl: 'https://example.com/',
+      campusRegId: 'STU_101',
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+
+    expect(requests, [
+      'POST /api/v1/student/fcm-token?',
+      'DELETE /api/v1/student/fcm-token?campus_reg_id=STU_101',
+    ]);
+  });
 }

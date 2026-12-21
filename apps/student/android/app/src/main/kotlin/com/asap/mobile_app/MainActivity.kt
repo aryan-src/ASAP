@@ -20,18 +20,26 @@ class MainActivity : FlutterActivity() {
 
     private var methodChannel: MethodChannel? = null
     private var pendingAlertPayload: Map<String, String>? = null
+    private var pendingResolvePayload: Map<String, String>? = null
     private var pendingNotificationPermissionResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyLockScreenFlags()
+        val hasResolveLaunch = extractResolveRequestFromIntent(intent)
+        applyLockScreenFlags(wakeScreenOn = hasResolveLaunch)
         extractAlertFromIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        applyLockScreenFlags()
+        val hasResolveLaunch = extractResolveRequestFromIntent(intent)
+        applyLockScreenFlags(wakeScreenOn = hasResolveLaunch)
+        val resolvePayload = pendingResolvePayload
+        if (hasResolveLaunch && resolvePayload != null) {
+            pendingResolvePayload = null
+            methodChannel?.invokeMethod("onResolveRequest", resolvePayload)
+        }
         val extracted = extractAlertFromIntent(intent)
         if (extracted != null) {
             methodChannel?.invokeMethod("onEmergencyAlert", extracted)
@@ -46,8 +54,22 @@ class MainActivity : FlutterActivity() {
 
         AsapAlarmHelper.onActiveAlertListener = { payload ->
             runOnUiThread {
-                applyLockScreenFlags()
+                applyLockScreenFlags(wakeScreenOn = false)
                 methodChannel?.invokeMethod("onEmergencyAlert", payload)
+            }
+        }
+
+        AsapFirebaseMessagingService.onResolveRequestListener = { payload ->
+            runOnUiThread {
+                applyLockScreenFlags(wakeScreenOn = true)
+                methodChannel?.invokeMethod("onResolveRequest", payload)
+            }
+        }
+
+        AsapFirebaseMessagingService.onSosClosedListener = { incidentId ->
+            runOnUiThread {
+                applyLockScreenFlags(wakeScreenOn = false)
+                methodChannel?.invokeMethod("onSosClosed", mapOf("incident_id" to incidentId))
             }
         }
 
@@ -106,6 +128,65 @@ class MainActivity : FlutterActivity() {
                     result.success(payload)
                 }
 
+                "syncStudentPushState" -> {
+                    val loggedIn = call.argument<Boolean>("logged_in") ?: false
+                    val activeSos = call.argument<Boolean>("active_sos") ?: false
+                    val stealthDuress = call.argument<Boolean>("stealth_duress") ?: false
+                    val covertActive = call.argument<Boolean>("covert_active") ?: false
+                    val pendingResolve = call.argument<Boolean>("pending_resolve_confirm") ?: false
+                    val activeIncidentId = call.argument<String>("active_incident_id")
+                    val covertIncidentId = call.argument<String>("covert_incident_id")
+                    val covertIncidentIds = call.argument<List<String>>("covert_incident_ids")
+                    val wakeScreen = call.argument<Boolean>("wake_screen") ?: false
+                    AsapStudentState.updatePolicy(
+                        this,
+                        loggedIn = loggedIn,
+                        activeSos = activeSos,
+                        stealthDuress = stealthDuress,
+                        covertActive = covertActive,
+                        pendingResolveConfirm = pendingResolve,
+                        activeIncidentId = activeIncidentId,
+                        covertIncidentId = covertIncidentId,
+                        covertIncidentIds = covertIncidentIds,
+                    )
+                    if (!pendingResolve || stealthDuress || !loggedIn) {
+                        AsapStudentState.cancelResolveRequestNotification(this)
+                    }
+                    runOnUiThread {
+                        applyLockScreenFlags(wakeScreenOn = wakeScreen)
+                    }
+                    result.success(true)
+                }
+
+                "setLockScreenEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    val wakeScreen = call.argument<Boolean>("wake_screen") ?: false
+                    runOnUiThread {
+                        val policy = AsapStudentState.readPolicy(this)
+                        applyLockScreenMode(
+                            allowed = enabled && policy.shouldShowOverLockScreen,
+                            wakeScreenOn = wakeScreen,
+                        )
+                    }
+                    result.success(true)
+                }
+
+                "consumePendingResolveRequest" -> {
+                    val payload = pendingResolvePayload ?: AsapStudentState.consumePendingResolveRequest(this)
+                    pendingResolvePayload = null
+                    AsapStudentState.clearPendingResolveRequest(this)
+                    result.success(payload)
+                }
+
+                "cancelResolveRequestNotification" -> {
+                    AsapStudentState.clearPendingResolveRequest(this)
+                    AsapStudentState.cancelResolveRequestNotification(this)
+                    runOnUiThread {
+                        applyLockScreenFlags(wakeScreenOn = false)
+                    }
+                    result.success(true)
+                }
+
                 else -> result.notImplemented()
             }
         }
@@ -149,25 +230,88 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun applyLockScreenFlags() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-            )
-        }
+    private fun applyLockScreenFlags(wakeScreenOn: Boolean = false) {
+        val policy = AsapStudentState.readPolicy(this)
+        applyLockScreenMode(
+            allowed = policy.shouldShowOverLockScreen,
+            wakeScreenOn = wakeScreenOn && policy.shouldShowOverLockScreen,
+        )
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-            if (keyguard.isKeyguardLocked) {
-                keyguard.requestDismissKeyguard(this, null)
+    private fun applyLockScreenMode(allowed: Boolean, wakeScreenOn: Boolean) {
+        if (allowed) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(wakeScreenOn)
+            } else {
+                @Suppress("DEPRECATION")
+                val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                    if (wakeScreenOn) WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON else 0
+                @Suppress("DEPRECATION")
+                window.addFlags(flags)
+            }
+
+            if (wakeScreenOn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                if (keyguard.isKeyguardLocked) {
+                    keyguard.requestDismissKeyguard(this, null)
+                }
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(false)
+                setTurnScreenOn(false)
+            } else {
+                @Suppress("DEPRECATION")
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                )
             }
         }
+    }
+
+    private fun extractResolveRequestFromIntent(intent: Intent?): Boolean {
+        if (intent == null || !intent.getBooleanExtra("asap_resolve_request", false)) {
+            return false
+        }
+        intent.removeExtra("asap_resolve_request")
+        val policy = AsapStudentState.readPolicy(this)
+        if (!policy.loggedIn || policy.stealthDuress) {
+            return false
+        }
+        val incidentId = intent.getStringExtra("incident_id") ?: ""
+        if (incidentId.isEmpty() || policy.covertIncidentIds.contains(incidentId)) {
+            return false
+        }
+        if (policy.activeIncidentId.isNotEmpty() && policy.activeIncidentId != incidentId) {
+            return false
+        }
+        val requestedBy = intent.getStringExtra("requested_by") ?: ""
+        val requestedAt = intent.getStringExtra("requested_at") ?: ""
+        val expiresAt = intent.getStringExtra("expires_at") ?: ""
+        val outcome = intent.getStringExtra("outcome") ?: ""
+        val note = intent.getStringExtra("note") ?: ""
+        pendingResolvePayload = mapOf(
+            "incident_id" to incidentId,
+            "requested_by" to requestedBy,
+            "requested_at" to requestedAt,
+            "expires_at" to expiresAt,
+            "outcome" to outcome,
+            "note" to note,
+        )
+        AsapStudentState.recordPendingResolveRequest(
+            this,
+            incidentId = incidentId,
+            requestedBy = requestedBy,
+            requestedAt = requestedAt,
+            expiresAt = expiresAt,
+            outcome = outcome,
+            note = note,
+        )
+        return true
     }
 
     private fun extractAlertFromIntent(intent: Intent?): Map<String, String>? {
@@ -202,6 +346,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         AsapAlarmHelper.onActiveAlertListener = null
+        AsapFirebaseMessagingService.onResolveRequestListener = null
+        AsapFirebaseMessagingService.onSosClosedListener = null
         super.onDestroy()
     }
 

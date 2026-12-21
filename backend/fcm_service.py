@@ -451,3 +451,65 @@ def send_sos_cancelled_push(
         incident_id=incident_id,
         label="ASAP_SOS_CANCELLED",
     )
+
+
+def send_student_resolve_request_push(
+    tokens: List[str],
+    *,
+    incident_id: str,
+    student_id: str,
+    requested_by: Optional[str] = None,
+    requested_at: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    outcome: Optional[str] = None,
+    note: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> int:
+    """
+    Send high-priority data-only ASAP_RESOLVE_REQUEST push to a non-duress student's
+    device so locked or backgrounded phones wake with a confirmation notification.
+    """
+    data_payload = {
+        "type": "ASAP_RESOLVE_REQUEST",
+        "incident_id": incident_id,
+        "student_id": str(student_id or ""),
+        "requested_by": str(requested_by or ""),
+        "requested_at": str(requested_at or ""),
+        "expires_at": str(expires_at or ""),
+        "outcome": str(outcome or ""),
+        "note": str(note or ""),
+        "timestamp": str(timestamp or requested_at or ""),
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label="ASAP_RESOLVE_REQUEST",
+    )
+
+
+def send_student_sos_closed_push(
+    tokens: List[str],
+    *,
+    incident_id: str,
+    student_id: str,
+    closed_reason: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> int:
+    """
+    Send silent high-priority data-only ASAP_SOS_CLOSED push to the student's
+    device so active or covert SOS sessions stop after an explicit close.
+    """
+    data_payload = {
+        "type": "ASAP_SOS_CLOSED",
+        "incident_id": incident_id,
+        "student_id": str(student_id or ""),
+        "closed_reason": str(closed_reason or ""),
+        "timestamp": str(timestamp or ""),
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label="ASAP_SOS_CLOSED",
+    )

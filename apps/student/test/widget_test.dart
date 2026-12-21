@@ -16,6 +16,7 @@ import 'package:mobile_app/services/audio_evidence_service.dart';
 import 'package:mobile_app/services/auth_session_service.dart';
 import 'package:mobile_app/services/device_status_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
+import 'package:mobile_app/services/fcm_client_service.dart';
 import 'package:mobile_app/services/location_service.dart';
 import 'package:mobile_app/services/offline_pin_service.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
@@ -28,8 +29,11 @@ class _FakeAudioRecorderClient implements AudioRecorderClient {
   final bool throwOnStart;
   final bool throwOnDispose;
   final bool createAudioFileOnStart;
+  final bool enforceExclusiveHardwareMic;
   bool isCurrentlyRecording = false;
   String? currentPath;
+  final List<String> startedPaths = [];
+  final List<String> recorderEvents = [];
   bool disposed = false;
 
   _FakeAudioRecorderClient({
@@ -38,6 +42,7 @@ class _FakeAudioRecorderClient implements AudioRecorderClient {
     this.throwOnStart = false,
     this.throwOnDispose = false,
     this.createAudioFileOnStart = false,
+    this.enforceExclusiveHardwareMic = false,
   });
 
   @override
@@ -53,7 +58,14 @@ class _FakeAudioRecorderClient implements AudioRecorderClient {
     if (throwOnStart) {
       throw PlatformException(code: 'start_error', message: 'Encoder failed');
     }
+    if (enforceExclusiveHardwareMic && isCurrentlyRecording) {
+      throw StateError(
+        'Hardware mic already held by $currentPath when attempting $path',
+      );
+    }
     currentPath = path;
+    startedPaths.add(path);
+    recorderEvents.add('start:$path');
     isCurrentlyRecording = true;
     if (createAudioFileOnStart) {
       File(path).writeAsBytesSync(utf8.encode('fake-m4a-recording'));
@@ -65,8 +77,13 @@ class _FakeAudioRecorderClient implements AudioRecorderClient {
 
   @override
   Future<String?> stop() async {
+    final wasRecording = isCurrentlyRecording;
+    final stopped = currentPath;
     isCurrentlyRecording = false;
-    return currentPath;
+    if (wasRecording && stopped != null) {
+      recorderEvents.add('stop:$stopped');
+    }
+    return stopped;
   }
 
   @override
@@ -87,12 +104,210 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   final List<Map<String, dynamic>> _pendingSos = [];
   final List<Map<String, dynamic>> _pendingAudio = [];
   final List<Map<String, dynamic>> _pendingCancels = [];
+  final Map<String, ActiveSosSession> _activeSessions = {};
   final Map<String, String> _syncedIds = {};
+  final Set<String> _pausedTriggerIds = {};
   final Set<String> _pausedIds = {};
   final Set<String> _cancelledIds = {};
   int triggerFlushCalls = 0;
 
   _InMemoryOfflineQueueService() : super(dbPathOverride: 'in_memory_test');
+
+  @override
+  void markLocalTriggerInFlight(String localId, bool inFlight) {
+    if (inFlight) {
+      _pausedTriggerIds.add(localId);
+    } else {
+      _pausedTriggerIds.remove(localId);
+    }
+  }
+
+  @override
+  Future<void> upsertActiveSosSession(ActiveSosSession session) async {
+    _activeSessions[session.sessionKey] = session;
+  }
+
+  @override
+  Future<ActiveSosSession?> getActiveSosSession({
+    String sessionKey = 'PRIMARY',
+  }) async {
+    final direct = _activeSessions[sessionKey];
+    if (direct != null) return direct;
+    if (sessionKey == 'COVERT') {
+      final coverts = await getCovertSosSessions();
+      return coverts.isNotEmpty ? coverts.first : null;
+    }
+    return null;
+  }
+
+  @override
+  Future<List<ActiveSosSession>> getCovertSosSessions() async {
+    final rows = _activeSessions.values
+        .where((s) => OfflineQueueService.isCovertSessionKey(s.sessionKey))
+        .toList();
+    rows.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    return rows;
+  }
+
+  @override
+  Future<ActiveSosSession?> getLatestRecoverableSession() async {
+    final primary = _activeSessions['PRIMARY'];
+    if (primary != null) return primary;
+    final coverts = await getCovertSosSessions();
+    return coverts.isNotEmpty ? coverts.first : null;
+  }
+
+  @override
+  Future<void> updateActiveSosServerId({
+    required String localId,
+    required String serverIncidentId,
+    String? visualOtpCode,
+    String? visualOtpColor,
+    String? safeHavenName,
+    double? safeHavenDistanceM,
+    String? status,
+  }) async {
+    for (final entry in _activeSessions.entries.toList()) {
+      final s = entry.value;
+      if (s.localId == localId || s.serverIncidentId == serverIncidentId) {
+        _activeSessions[entry.key] = ActiveSosSession(
+          sessionKey: s.sessionKey,
+          localId: s.localId,
+          serverIncidentId: serverIncidentId,
+          userId: s.userId,
+          isDuress: s.isDuress,
+          status: status ?? s.status,
+          baseUrl: s.baseUrl,
+          visualOtpCode: visualOtpCode ?? s.visualOtpCode,
+          visualOtpColor: visualOtpColor ?? s.visualOtpColor,
+          safeHavenName: safeHavenName ?? s.safeHavenName,
+          safeHavenDistanceM: safeHavenDistanceM ?? s.safeHavenDistanceM,
+          latitude: s.latitude,
+          longitude: s.longitude,
+          locationSource: s.locationSource,
+          locationAgeSeconds: s.locationAgeSeconds,
+          locationAccuracyM: s.locationAccuracyM,
+          locationCapturedAt: s.locationCapturedAt,
+          nextChunkIndex: s.nextChunkIndex,
+          stealthFakeIdle: s.stealthFakeIdle,
+          createdAt: s.createdAt,
+          updatedAt: DateTime.now().toUtc().toIso8601String(),
+        );
+      }
+    }
+  }
+
+  @override
+  Future<void> updateActiveSosNextChunkIndex(
+    String targetId,
+    int nextChunkIndex,
+  ) async {
+    final safeChunk = nextChunkIndex < 1 ? 1 : nextChunkIndex;
+    for (final entry in _activeSessions.entries.toList()) {
+      final s = entry.value;
+      if (s.localId == targetId || s.serverIncidentId == targetId) {
+        _activeSessions[entry.key] = ActiveSosSession(
+          sessionKey: s.sessionKey,
+          localId: s.localId,
+          serverIncidentId: s.serverIncidentId,
+          userId: s.userId,
+          isDuress: s.isDuress,
+          status: s.status,
+          baseUrl: s.baseUrl,
+          visualOtpCode: s.visualOtpCode,
+          visualOtpColor: s.visualOtpColor,
+          safeHavenName: s.safeHavenName,
+          safeHavenDistanceM: s.safeHavenDistanceM,
+          latitude: s.latitude,
+          longitude: s.longitude,
+          locationSource: s.locationSource,
+          locationAgeSeconds: s.locationAgeSeconds,
+          locationAccuracyM: s.locationAccuracyM,
+          locationCapturedAt: s.locationCapturedAt,
+          nextChunkIndex: safeChunk,
+          stealthFakeIdle: s.stealthFakeIdle,
+          createdAt: s.createdAt,
+          updatedAt: DateTime.now().toUtc().toIso8601String(),
+        );
+      }
+    }
+  }
+
+  @override
+  Future<void> movePrimarySosToCovert() async {
+    final primary = _activeSessions.remove('PRIMARY');
+    if (primary == null) return;
+    final covertKey = OfflineQueueService.covertSessionKey(primary.userId);
+    _activeSessions.remove('COVERT');
+    _activeSessions[covertKey] = ActiveSosSession(
+      sessionKey: covertKey,
+      localId: primary.localId,
+      serverIncidentId: primary.serverIncidentId,
+      userId: primary.userId,
+      isDuress: true,
+      status: 'DURESS_ACTIVE',
+      baseUrl: primary.baseUrl,
+      visualOtpCode: primary.visualOtpCode,
+      visualOtpColor: primary.visualOtpColor,
+      safeHavenName: primary.safeHavenName,
+      safeHavenDistanceM: primary.safeHavenDistanceM,
+      latitude: primary.latitude,
+      longitude: primary.longitude,
+      locationSource: primary.locationSource,
+      locationAgeSeconds: primary.locationAgeSeconds,
+      locationAccuracyM: primary.locationAccuracyM,
+      locationCapturedAt: primary.locationCapturedAt,
+      nextChunkIndex: primary.nextChunkIndex,
+      stealthFakeIdle: true,
+      createdAt: primary.createdAt,
+      updatedAt: DateTime.now().toUtc().toIso8601String(),
+    );
+  }
+
+  @override
+  Future<void> clearCovertSosSession({
+    String? userId,
+    String? incidentId,
+  }) async {
+    final cleanedUid = userId?.trim() ?? '';
+    final cleanedInc = incidentId?.trim() ?? '';
+    _activeSessions.removeWhere((key, session) {
+      if (!OfflineQueueService.isCovertSessionKey(key)) return false;
+      if (cleanedUid.isNotEmpty && session.userId != cleanedUid) return false;
+      if (cleanedInc.isNotEmpty &&
+          session.localId != cleanedInc &&
+          session.serverIncidentId != cleanedInc) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  @override
+  Future<void> clearActiveSosSession({
+    String sessionKey = 'PRIMARY',
+    String? incidentId,
+  }) async {
+    if (sessionKey == 'COVERT') {
+      await clearCovertSosSession(incidentId: incidentId);
+      return;
+    }
+    if (incidentId != null && incidentId.trim().isNotEmpty) {
+      final existing = _activeSessions[sessionKey];
+      if (existing != null &&
+          (existing.localId == incidentId.trim() ||
+              existing.serverIncidentId == incidentId.trim())) {
+        _activeSessions.remove(sessionKey);
+      }
+    } else {
+      _activeSessions.remove(sessionKey);
+    }
+  }
+
+  @override
+  Future<void> clearAllActiveSosSessions() async {
+    _activeSessions.clear();
+  }
 
   @override
   String? resolveSyncedIncidentId(String localId) => _syncedIds[localId];
@@ -308,17 +523,27 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
     required String baseUrl,
     String? currentUserId,
     bool hasActiveToken = true,
+    String? authTokenOverride,
     http.Client? client,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
+    void Function(String incidentId)? onIncidentClosedByAudio,
   }) async {
     final normalizedUser = currentUserId?.trim() ?? '';
-    if (normalizedUser.isEmpty || !hasActiveToken) return 0;
+    final effectiveAuth =
+        (authTokenOverride != null && authTokenOverride.trim().isNotEmpty)
+            ? authTokenOverride.trim()
+            : null;
+    if (normalizedUser.isEmpty || (!hasActiveToken && effectiveAuth == null)) {
+      return 0;
+    }
     int synced = 0;
 
     final pendingCopy = List<Map<String, dynamic>>.from(_pendingSos);
     for (final row in pendingCopy) {
       final localId = row['local_id'] as String;
-      if (_pausedIds.contains(localId) || _cancelledIds.contains(localId)) {
+      if (_pausedTriggerIds.contains(localId) ||
+          _pausedIds.contains(localId) ||
+          _cancelledIds.contains(localId)) {
         continue;
       }
       if (row['user_id'] == normalizedUser) {
@@ -335,9 +560,18 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
               batteryLevel: (row['battery_level'] as num?)?.toInt(),
               timestamp: row['created_at'] as String?,
               isDuress: ((row['is_duress'] as num?) ?? 0) == 1,
+              authToken: effectiveAuth,
               client: client,
             );
             markSyncedForTest(localId, res.incidentId);
+            await updateActiveSosServerId(
+              localId: localId,
+              serverIncidentId: res.incidentId,
+              visualOtpCode: res.visualOtpCode,
+              visualOtpColor: res.visualOtpColor,
+              safeHavenName: res.nearestHaven?.name,
+              safeHavenDistanceM: res.nearestHaven?.distanceM,
+            );
             onSosSynced?.call(localId, res);
             synced++;
           } catch (_) {
@@ -348,6 +582,48 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
     }
 
     if (client != null) {
+      final audioCopy = List<Map<String, dynamic>>.from(_pendingAudio);
+      for (final row in audioCopy) {
+        if (row['user_id'] != normalizedUser) continue;
+        final incidentId = row['incident_id'] as String?;
+        final localSosId = row['local_sos_id'] as String?;
+        if (incidentId == null ||
+            (localSosId != null &&
+                (_pausedIds.contains(localSosId) ||
+                    _cancelledIds.contains(localSosId)))) {
+          continue;
+        }
+        final filePath = row['file_path'] as String;
+        final file = File(filePath);
+        if (!file.existsSync()) {
+          _pendingAudio.removeWhere((a) => a['id'] == row['id']);
+          continue;
+        }
+        try {
+          final uploadRes = await ApiService.uploadAudioChunk(
+            rawBaseUrl: baseUrl,
+            incidentId: incidentId,
+            filePath: filePath,
+            chunkIndex: (row['chunk_index'] as num).toInt(),
+            sha256Hash: row['sha256_hash'] as String,
+            recordedAt: row['recorded_at'] as String,
+            fileBytes: file.readAsBytesSync(),
+            authToken: effectiveAuth,
+            client: client,
+          );
+          if (uploadRes.status == 'saved') {
+            _pendingAudio.removeWhere((a) => a['id'] == row['id']);
+            if (file.existsSync()) file.deleteSync();
+            synced++;
+          }
+          if (uploadRes.incidentClosed) {
+            onIncidentClosedByAudio?.call(incidentId);
+          }
+        } catch (_) {
+          break;
+        }
+      }
+
       final cancelsCopy = List<Map<String, dynamic>>.from(_pendingCancels);
       for (final row in cancelsCopy) {
         if (row['user_id'] != normalizedUser) continue;
@@ -380,6 +656,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
               incidentId: serverId ?? targetId,
               decision: 'confirm',
               offlineProof: proof,
+              authToken: effectiveAuth,
               client: client,
             );
           } else if (serverId != null && targetId == serverId) {
@@ -387,6 +664,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
               baseUrl: baseUrl,
               incidentId: serverId,
               offlineProof: proof,
+              authToken: effectiveAuth,
               client: client,
             );
           } else {
@@ -394,6 +672,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
               baseUrl: baseUrl,
               clientSosId: clientSosId ?? targetId,
               offlineProof: proof,
+              authToken: effectiveAuth,
               client: client,
             );
           }
@@ -418,6 +697,10 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   @override
   Future<List<Map<String, dynamic>>> debugDumpPendingCancels() async =>
       List<Map<String, dynamic>>.from(_pendingCancels);
+
+  @override
+  Future<List<Map<String, dynamic>>> debugDumpActiveSosSessions() async =>
+      _activeSessions.values.map((s) => s.toDbMap()).toList();
 
   @override
   Future<void> close() async {}
@@ -901,8 +1184,9 @@ void main() {
     expect(capturedTriggerBody!.containsKey('user_id'), isFalse);
     expect(find.text('INC_REAL_42'), findsOneWidget);
 
-    // 2. Pump a fresh app instance where server returns 500 -> enters OFFLINE_ state,
+    // 2. Pump an independent fresh app instance where server returns 500 -> enters OFFLINE_ state,
     // then prove hardcoded 1234 fails while server verify-pin PIN 8241 succeeds.
+    await queue.clearAllActiveSosSessions();
     forceTrigger500 = true;
     await tester.pumpWidget(
       AsapApp(
@@ -1535,6 +1819,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Case 2: Denied mic -> SOS stays active, visible "Audio not recording" indicator displayed
+      await queue.clearAllActiveSosSessions();
       final deniedRecorder = _FakeAudioRecorderClient(permissionGranted: false);
       await tester.pumpWidget(
         AsapApp(
@@ -3372,4 +3657,1720 @@ void main() {
       }
     }
   }, timeout: const Timeout(Duration(seconds: 20)));
+
+  test('SQLite v4 -> v5 migration preserves rows and supports active_sos_session lifecycle', () async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    final tempDir = Directory.systemTemp.createTempSync('asap_v5_mig_');
+    final dbPath = '${tempDir.path}/asap_offline.db';
+
+    try {
+      final v4Db = await openDatabase(
+        dbPath,
+        version: 4,
+        onCreate: (db, version) async {
+          await db.execute('''
+            CREATE TABLE cached_sanctuaries (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              type TEXT NOT NULL,
+              latitude REAL NOT NULL,
+              longitude REAL NOT NULL,
+              contact_phone TEXT,
+              is_active INTEGER NOT NULL DEFAULT 1
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE pending_sos (
+              local_id TEXT PRIMARY KEY,
+              user_id TEXT,
+              latitude REAL,
+              longitude REAL,
+              location_source TEXT NOT NULL DEFAULT 'unavailable',
+              location_age_seconds INTEGER,
+              location_accuracy_m REAL,
+              location_captured_at TEXT,
+              battery_level INTEGER,
+              is_duress INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              server_incident_id TEXT
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE pending_audio (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              local_sos_id TEXT,
+              incident_id TEXT,
+              user_id TEXT,
+              file_path TEXT NOT NULL,
+              chunk_index INTEGER NOT NULL,
+              sha256_hash TEXT NOT NULL,
+              recorded_at TEXT NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE pending_cancels (
+              target_id TEXT PRIMARY KEY,
+              client_sos_id TEXT,
+              server_incident_id TEXT,
+              user_id TEXT NOT NULL,
+              action TEXT NOT NULL,
+              proof_nonce TEXT NOT NULL,
+              proof_issued_at TEXT NOT NULL,
+              proof_signature TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            )
+          ''');
+        },
+      );
+      await v4Db.insert('pending_sos', {
+        'local_id': 'OFFLINE_LEGACY_1',
+        'user_id': 'STU_101',
+        'latitude': 26.78,
+        'longitude': 80.99,
+        'location_source': 'live',
+        'created_at': '2026-12-21T00:00:00Z',
+      });
+      await v4Db.insert('pending_cancels', {
+        'target_id': 'OFFLINE_LEGACY_1',
+        'client_sos_id': 'OFFLINE_LEGACY_1',
+        'user_id': 'STU_101',
+        'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+        'proof_nonce': 'n1',
+        'proof_issued_at': '2026-12-21T00:00:10Z',
+        'proof_signature': 'sig1',
+        'created_at': '2026-12-21T00:00:10Z',
+      });
+      await v4Db.close();
+
+      final queue = OfflineQueueService(dbPathOverride: dbPath);
+      await queue.init();
+
+      final sosRows = await queue.debugDumpPendingSos();
+      final cancelRows = await queue.debugDumpPendingCancels();
+      expect(sosRows.length, 1);
+      expect(sosRows.first['local_id'], 'OFFLINE_LEGACY_1');
+      expect(cancelRows.length, 1);
+
+      await queue.upsertActiveSosSession(
+        const ActiveSosSession(
+          sessionKey: 'PRIMARY',
+          localId: 'OFFLINE_LEGACY_1',
+          userId: 'STU_101',
+          status: 'SENDING',
+          nextChunkIndex: 1,
+          createdAt: '2026-12-21T00:00:00Z',
+          updatedAt: '2026-12-21T00:00:00Z',
+        ),
+      );
+      await queue.updateActiveSosNextChunkIndex('OFFLINE_LEGACY_1', 4);
+      final restored = await queue.getActiveSosSession(sessionKey: 'PRIMARY');
+      expect(restored?.nextChunkIndex, 4);
+
+      await queue.movePrimarySosToCovert();
+      expect(await queue.getActiveSosSession(sessionKey: 'PRIMARY'), isNull);
+      final covert = await queue.getActiveSosSession(sessionKey: 'COVERT');
+      expect(covert?.isDuress, isTrue);
+      expect(covert?.status, 'DURESS_ACTIVE');
+      await queue.close();
+    } finally {
+      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+    }
+  });
+
+  test('StudentFcmService reuses FID registration, routes pushes, and unregisters on logout', () async {
+    final fgCtrl = StreamController<Map<String, dynamic>>.broadcast();
+    final openCtrl = StreamController<Map<String, dynamic>>.broadcast();
+    final regCtrl = StreamController<String>.broadcast();
+    final backendCalls = <String>[];
+    var registerCalls = 0;
+    var unregisterCalls = 0;
+
+    final fakeMessaging = _FakeBatchAStudentMessagingClient(
+      fgCtrl: fgCtrl,
+      openCtrl: openCtrl,
+      regCtrl: regCtrl,
+      onRegister: () {
+        registerCalls++;
+        regCtrl.add('fid-student-999');
+      },
+      onUnregister: () => unregisterCalls++,
+    );
+
+    final mockClient = MockClient((req) async {
+      backendCalls.add('${req.method} ${req.url.path}');
+      return http.Response(
+        jsonEncode({
+          'status': 'registered',
+          'campus_reg_id': 'STU_101',
+          'role': 'student',
+        }),
+        200,
+      );
+    });
+
+    final service = StudentFcmService(
+      messagingClient: fakeMessaging,
+      httpClient: mockClient,
+      registrationTimeout: const Duration(milliseconds: 200),
+    );
+
+    final resolvedEvents = <StudentPushResolveEvent>[];
+    final closedEvents = <StudentPushClosedEvent>[];
+
+    await service.start(
+      baseUrl: 'http://localhost:8000',
+      userId: 'STU_101',
+      authToken: 'stu-tok',
+      onResolveRequest: resolvedEvents.add,
+      onSosClosed: closedEvents.add,
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(registerCalls, 1);
+    expect(service.registrationState.isReady, isTrue);
+    expect(service.lastAcquiredToken, 'fid-student-999');
+    expect(backendCalls, ['POST /api/v1/student/fcm-token']);
+
+    fgCtrl.add({
+      'type': 'ASAP_RESOLVE_REQUEST',
+      'incident_id': 'INC_PUSH_1',
+      'requested_by': 'GRD_01',
+    });
+    openCtrl.add({
+      'type': 'ASAP_SOS_CLOSED',
+      'incident_id': 'INC_PUSH_1',
+      'closed_reason': 'Admin cleared',
+    });
+    await Future<void>.delayed(Duration.zero);
+
+    expect(resolvedEvents.length, 1);
+    expect(resolvedEvents.first.incidentId, 'INC_PUSH_1');
+    expect(closedEvents.length, 1);
+    expect(closedEvents.first.incidentId, 'INC_PUSH_1');
+
+    await service.stop(
+      unregisterFromBackend: true,
+      baseUrl: 'http://localhost:8000',
+      authToken: 'stu-tok',
+    );
+    expect(unregisterCalls, 1);
+    expect(
+      backendCalls,
+      ['POST /api/v1/student/fcm-token', 'DELETE /api/v1/student/fcm-token'],
+    );
+    await service.dispose();
+    await fgCtrl.close();
+    await openCtrl.close();
+    await regCtrl.close();
+  });
+
+  testWidgets('Pre-reply save recovers SOS killed mid-sending without creating duplicates', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final auth = AuthSessionService();
+    await auth.saveSession(
+      const AuthSession(
+        accessToken: 'tok-stu-101',
+        userId: 'STU_101',
+        role: 'student',
+        campusId: 'c1',
+      ),
+      baseUrl: 'http://localhost:8000',
+    );
+
+    final queue = _InMemoryOfflineQueueService();
+    final recorder = _FakeAudioRecorderClient(permissionGranted: true);
+    final triggerClientIds = <String>[];
+    final hangTriggerCompleter = Completer<void>();
+    bool allowTriggerSuccess = false;
+
+    final client = MockClient((req) async {
+      if (req.url.path == '/api/v1/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (req.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({'campus_id': 'c1', 'name': 'Main', 'sanctuaries': []}),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/trigger') {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        triggerClientIds.add(body['client_sos_id'] as String);
+        if (!allowTriggerSuccess) {
+          await hangTriggerCompleter.future;
+          return http.Response('timeout', 504);
+        }
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_PREREPLY_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+            'nearest_haven': {
+              'id': 'H1',
+              'name': 'Gate',
+              'type': 'booth',
+              'distance_m': 20,
+              'latitude': 26.78,
+              'longitude': 80.99,
+            },
+            'location_status': 'live',
+          }),
+          201,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/my-active') {
+        return http.Response(jsonEncode({'has_active_incident': true}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+
+    final tempAudioDir = Directory.systemTemp.createTempSync('asap_prereply_');
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 70),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async => null,
+          audioFileDeleter: (path) async {},
+          httpClient: client,
+          locationProvider: () async => _fixtureLocationFix(26.78, 80.99),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      for (int i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+
+      // App is currently mid-sending (server has not replied yet): active_sos_session & pending_sos MUST already exist!
+      final preReplyActive = await queue.getActiveSosSession(sessionKey: 'PRIMARY');
+      final preReplyPending = await queue.debugDumpPendingSos();
+      expect(preReplyActive, isNotNull);
+      expect(preReplyActive!.status, 'SENDING');
+      expect(preReplyPending.length, 1);
+      final savedLocalId = preReplyActive.localId;
+
+      // Simulate OS kill while awaiting trigger response
+      await tester.pumpWidget(const SizedBox.shrink());
+      hangTriggerCompleter.complete();
+      await tester.pump();
+
+      // App restarts with backend back up
+      allowTriggerSuccess = true;
+      final recorderAfterRestart = _FakeAudioRecorderClient(permissionGranted: true);
+      await tester.pumpWidget(
+        AsapApp(
+          key: const ValueKey('restarted_prereply'),
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 70),
+          offlineQueue: queue,
+          audioRecorder: recorderAfterRestart,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async => null,
+          audioFileDeleter: (path) async {},
+          httpClient: client,
+          locationProvider: () async => _fixtureLocationFix(26.78, 80.99),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Recovered active SOS & synced same client_sos_id cleanly!
+      expect(find.text('INC_PREREPLY_1'), findsOneWidget);
+      expect(recorderAfterRestart.isCurrentlyRecording, isTrue);
+      expect(triggerClientIds.length, 2);
+      expect(triggerClientIds.every((id) => id == savedLocalId), isTrue);
+      expect(await queue.debugDumpPendingSos(), isEmpty);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempAudioDir.existsSync()) tempAudioDir.deleteSync(recursive: true);
+    }
+  });
+
+  testWidgets('Restart recovery survives 401/expired token & offline, and resumes at next_chunk_index', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final auth = AuthSessionService();
+    await auth.saveSession(
+      const AuthSession(
+        accessToken: 'expired-jwt-token',
+        userId: 'STU_101',
+        role: 'student',
+        campusId: 'c1',
+      ),
+      baseUrl: 'http://localhost:8000',
+    );
+
+    final queue = _InMemoryOfflineQueueService();
+    await queue.upsertActiveSosSession(
+      const ActiveSosSession(
+        sessionKey: 'PRIMARY',
+        localId: 'OFFLINE_RESTORE_4',
+        serverIncidentId: 'INC_EXPIRED_401',
+        userId: 'STU_101',
+        isDuress: false,
+        status: 'ACTIVE',
+        baseUrl: 'http://localhost:8000',
+        visualOtpCode: 'EMERALD WOLF',
+        visualOtpColor: '#10B981',
+        safeHavenName: 'Library Desk',
+        safeHavenDistanceM: 35.0,
+        nextChunkIndex: 4,
+        createdAt: '2026-12-21T00:00:00Z',
+        updatedAt: '2026-12-21T00:02:00Z',
+      ),
+    );
+
+    final recorder = _FakeAudioRecorderClient(permissionGranted: true);
+    final mock401Client = MockClient((req) async {
+      if (req.url.path == '/api/v1/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      return http.Response(jsonEncode({'detail': 'Token expired'}), 401);
+    });
+
+    final tempAudioDir = Directory.systemTemp.createTempSync('asap_restore_401_');
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 70),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async => null,
+          audioFileDeleter: (path) async {},
+          httpClient: mock401Client,
+          myActivePollInterval: const Duration(milliseconds: 50),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpAndSettle();
+
+      // Even after 401 from /campus/config and /sos/my-active: session stays intact,
+      // SOS stays open, logout button is blocked, and audio resumed at chunk #4!
+      expect(auth.isAuthenticated, isTrue);
+      expect(auth.accessToken, 'expired-jwt-token');
+      expect(find.text('INC_EXPIRED_401'), findsOneWidget);
+      expect(find.text('EMERALD WOLF'), findsOneWidget);
+      expect(find.byKey(const ValueKey('logout_button')), findsNothing);
+      expect(recorder.isCurrentlyRecording, isTrue);
+      expect(recorder.startedPaths.any((p) => p.contains('_chunk_4_')), isTrue);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempAudioDir.existsSync()) tempAudioDir.deleteSync(recursive: true);
+    }
+  });
+
+  testWidgets('Duress + Logout shows clean LoginScreen, keeps covert recording/queue/PIN alive across another login, and closes on explicit signal', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final bundle = _buildTestOfflinePinBundle(
+      userId: 'STU_101',
+      realPin: '4821',
+      duressPin: '7395',
+    );
+    final auth = AuthSessionService();
+    await auth.saveSession(
+      AuthSession(
+        accessToken: 'tok-stu-101',
+        userId: 'STU_101',
+        role: 'student',
+        campusId: 'c1',
+        offlinePinBundle: bundle,
+      ),
+      baseUrl: 'http://localhost:8000',
+    );
+
+    final platformCalls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('com.asap.mobile_app/emergency'),
+      (call) async {
+        platformCalls.add(call);
+        return null;
+      },
+    );
+
+    final tempAudioDir = Directory.systemTemp.createTempSync('asap_covert_dir_');
+    final queue = _InMemoryOfflineQueueService();
+    final recorder = _FakeAudioRecorderClient(
+      permissionGranted: true,
+      createAudioFileOnStart: true,
+    );
+    bool returnExplicitClosed = false;
+    final audioAuthHeaders = <String>[];
+
+    final client = MockClient((req) async {
+      if (req.url.path == '/api/v1/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (req.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({'campus_id': 'c1', 'name': 'Main', 'sanctuaries': []}),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/trigger') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_COVERT_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+            'nearest_haven': {
+              'id': 'H1',
+              'name': 'Gate',
+              'type': 'booth',
+              'distance_m': 20,
+              'latitude': 26.78,
+              'longitude': 80.99,
+            },
+            'location_status': 'live',
+          }),
+          201,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/INC_COVERT_1/cancel') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_COVERT_1',
+            'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+            'status': 'ACTIVE',
+          }),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/INC_COVERT_1/audio') {
+        audioAuthHeaders.add(req.headers['Authorization'] ?? '');
+        return http.Response(
+          jsonEncode({
+            'status': 'saved',
+            'chunk_index': 1,
+            'hash_verified': true,
+            'incident_closed': returnExplicitClosed,
+          }),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/my-active') {
+        if (returnExplicitClosed) {
+          return http.Response(
+            jsonEncode({
+              'has_active_incident': false,
+              'explicitly_closed': true,
+              'closed_incident_id': 'INC_COVERT_1',
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'has_active_incident': false}), 200);
+      }
+      if (req.url.path == '/api/v1/auth/login') {
+        return http.Response(
+          jsonEncode({
+            'access_token': 'tok-stu-102',
+            'user_id': 'STU_102',
+            'role': 'student',
+            'campus_id': 'c1',
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 70),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async =>
+              File(path).existsSync() ? File(path).readAsBytesSync() : null,
+          audioFileDeleter: (path) async {
+            if (File(path).existsSync()) File(path).deleteSync();
+          },
+          httpClient: client,
+          locationProvider: () async => _fixtureLocationFix(26.78, 80.99),
+          myActivePollInterval: const Duration(milliseconds: 60),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Trigger SOS -> active (logout blocked!)
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('logout_button')), findsNothing);
+
+      // Long-press status card for 3s to open PIN dialog -> Enter Duress PIN
+      final statusCard =
+          find.byKey(const ValueKey('active_incident_status_card'));
+      await tester.ensureVisible(statusCard);
+      await tester.pumpAndSettle();
+      final holdDuress = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await holdDuress.up();
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '7395');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('logout_button')), findsOneWidget);
+
+      // Tap logout under duress -> identical LoginScreen, zero pending badge, covert session saved!
+      await tester.tap(find.byKey(const ValueKey('logout_button')));
+      for (int i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.pumpAndSettle();
+
+      expect(find.text('SIGN IN'), findsOneWidget);
+      expect(find.textContaining('Offline Queue'), findsNothing);
+      expect(auth.isAuthenticated, isFalse);
+      expect(auth.hasCovertSession, isTrue);
+      expect(auth.covertAccessToken, 'tok-stu-101');
+      expect(auth.getOfflinePinBundle('STU_101'), isNotNull);
+      expect(recorder.isCurrentlyRecording, isTrue);
+
+      // Native push policy MUST block lock-screen during covert duress
+      final syncCalls = platformCalls
+          .where((c) => c.method == 'syncStudentPushState')
+          .toList();
+      final lastSync = syncCalls.last.arguments as Map;
+      expect(lastSync['logged_in'], isFalse);
+      expect(lastSync['stealth_duress'], isTrue);
+      expect(lastSync['covert_active'], isTrue);
+      expect(lastSync['pending_resolve_confirm'], isFalse);
+
+      // Sign in as ANOTHER user (STU_102) -> STU_102 gets a clean screen while STU_101 covert continues!
+      final textFields = find.byType(TextFormField);
+      await tester.enterText(textFields.at(0), 'STU_102');
+      await tester.enterText(textFields.at(1), 'stu2-pass');
+      await tester.tap(find.text('SIGN IN'));
+      for (int i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      await tester.pumpAndSettle();
+
+      expect(find.text('STU_102 — Student'), findsOneWidget);
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+      expect(find.text('INC_COVERT_1'), findsNothing);
+      expect(auth.hasCovertSession, isTrue);
+      expect(recorder.isCurrentlyRecording, isTrue);
+
+      // Advance audio clock so covert chunk #1 uploads using STU_101's covert token (never STU_102's!)
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pumpAndSettle();
+      expect(audioAuthHeaders, contains('Bearer tok-stu-101'));
+      expect(audioAuthHeaders, isNot(contains('Bearer tok-stu-102')));
+
+      // Explicit closed signal from backend clears covert session & stops recording while STU_102 stays clean!
+      returnExplicitClosed = true;
+      for (int i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      await tester.pumpAndSettle();
+      expect(auth.hasCovertSession, isFalse);
+      expect(auth.getOfflinePinBundle('STU_101'), isNull);
+      expect(recorder.isCurrentlyRecording, isFalse);
+      expect(find.text('STU_102 — Student'), findsOneWidget);
+    } finally {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('com.asap.mobile_app/emergency'),
+        (MethodCall call) async => null,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempAudioDir.existsSync()) tempAudioDir.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  testWidgets('Dynamic lock-screen policy allows lock-screen only for non-duress SOS or pending confirm', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final bundle = _buildTestOfflinePinBundle(
+      userId: 'STU_101',
+      realPin: '4821',
+      duressPin: '7395',
+    );
+    final auth = AuthSessionService();
+    await auth.saveSession(
+      AuthSession(
+        accessToken: 'tok-stu-101',
+        userId: 'STU_101',
+        role: 'student',
+        campusId: 'c1',
+        offlinePinBundle: bundle,
+      ),
+      baseUrl: 'http://localhost:8000',
+    );
+
+    final platformCalls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('com.asap.mobile_app/emergency'),
+      (call) async {
+        platformCalls.add(call);
+        return null;
+      },
+    );
+
+    final fgCtrl = StreamController<Map<String, dynamic>>.broadcast();
+    final openCtrl = StreamController<Map<String, dynamic>>.broadcast();
+    final regCtrl = StreamController<String>.broadcast();
+    final fcmService = StudentFcmService(
+      messagingClient: _FakeBatchAStudentMessagingClient(
+        fgCtrl: fgCtrl,
+        openCtrl: openCtrl,
+        regCtrl: regCtrl,
+        onRegister: () => regCtrl.add('fid-stu-101'),
+      ),
+      httpClient: MockClient((_) async => http.Response(jsonEncode({'status': 'registered', 'campus_reg_id': 'STU_101', 'role': 'student'}), 200)),
+    );
+
+    final tempAudioDir = Directory.systemTemp.createTempSync('asap_lock_');
+    final queue = _InMemoryOfflineQueueService();
+    final recorder = _FakeAudioRecorderClient(permissionGranted: true);
+    final client = MockClient((req) async {
+      if (req.url.path == '/api/v1/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (req.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({'campus_id': 'c1', 'name': 'Main', 'sanctuaries': []}),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/trigger') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_LOCK_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+            'nearest_haven': {
+              'id': 'H1',
+              'name': 'Gate',
+              'type': 'booth',
+              'distance_m': 20,
+              'latitude': 26.78,
+              'longitude': 80.99,
+            },
+            'location_status': 'live',
+          }),
+          201,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/INC_LOCK_1/resolve-request/respond') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_LOCK_1',
+            'decision': 'confirm',
+            'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+            'status': 'ACTIVE',
+          }),
+          200,
+        );
+      }
+      if (req.url.path == '/api/v1/sos/my-active') {
+        return http.Response(jsonEncode({'has_active_incident': true}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 70),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async => null,
+          audioFileDeleter: (path) async {},
+          httpClient: client,
+          studentFcmService: fcmService,
+          locationProvider: () async => _fixtureLocationFix(26.78, 80.99),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Idle: lock-screen MUST be false
+      final idleSync = platformCalls
+          .where((c) => c.method == 'syncStudentPushState')
+          .last
+          .arguments as Map;
+      expect(idleSync['active_sos'], isFalse);
+      expect(idleSync['pending_resolve_confirm'], isFalse);
+
+      // 2. Active non-duress SOS: active_sos = true, stealth_duress = false
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      final activeSync = platformCalls
+          .where((c) => c.method == 'syncStudentPushState')
+          .last
+          .arguments as Map;
+      expect(activeSync['active_sos'], isTrue);
+      expect(activeSync['stealth_duress'], isFalse);
+
+      // 3. Push ASAP_RESOLVE_REQUEST opens dialog and sets pending_resolve_confirm = true
+      fgCtrl.add({
+        'type': 'ASAP_RESOLVE_REQUEST',
+        'incident_id': 'INC_LOCK_1',
+        'requested_by': 'GRD_01',
+        'requested_at': '2026-12-21T00:01:00Z',
+        'expires_at': DateTime.now()
+            .toUtc()
+            .add(const Duration(seconds: 120))
+            .toIso8601String(),
+      });
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsOneWidget,
+      );
+      final confirmSync = platformCalls
+          .where((c) => c.method == 'syncStudentPushState')
+          .last
+          .arguments as Map;
+      expect(confirmSync['pending_resolve_confirm'], isTrue);
+      expect(confirmSync['wake_screen'], isTrue);
+
+      // 4. Duress PIN confirm disables lock screen (stealth_duress = true) & ignores further resolve pushes
+      await tester.enterText(
+        find.byKey(const ValueKey('resolve_confirm_pin_field')),
+        '7395',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('resolve_confirm_submit_btn')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      final duressSync = platformCalls
+          .where((c) => c.method == 'syncStudentPushState')
+          .last
+          .arguments as Map;
+      expect(duressSync['stealth_duress'], isTrue);
+      expect(duressSync['pending_resolve_confirm'], isFalse);
+
+      fgCtrl.add({
+        'type': 'ASAP_RESOLVE_REQUEST',
+        'incident_id': 'INC_LOCK_1',
+        'requested_by': 'GRD_02',
+        'requested_at': '2026-12-21T00:02:00Z',
+      });
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsNothing,
+      );
+    } finally {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('com.asap.mobile_app/emergency'),
+        (MethodCall call) async => null,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.runAsync(() async {
+        await fcmService.dispose();
+        await fgCtrl.close();
+        await openCtrl.close();
+        await regCtrl.close();
+      });
+      if (tempAudioDir.existsSync()) tempAudioDir.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 6)));
+
+  testWidgets('Normal logout clears FCM + saved session, and no-token/offline + stealth duress restart recover cleanly', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final bundle = _buildTestOfflinePinBundle(
+      userId: 'STU_101',
+      realPin: '4821',
+      duressPin: '7395',
+    );
+    final auth = AuthSessionService();
+    await auth.saveSession(
+      AuthSession(
+        accessToken: 'tok-normal-logout',
+        userId: 'STU_101',
+        role: 'student',
+        campusId: 'c1',
+        offlinePinBundle: bundle,
+      ),
+      baseUrl: 'http://localhost:8000',
+    );
+
+    final fgCtrl = StreamController<Map<String, dynamic>>.broadcast();
+    final openCtrl = StreamController<Map<String, dynamic>>.broadcast();
+    final regCtrl = StreamController<String>.broadcast();
+    final backendFcmCalls = <String>[];
+    int unregisterCalls = 0;
+
+    final fcmService = StudentFcmService(
+      messagingClient: _FakeBatchAStudentMessagingClient(
+        fgCtrl: fgCtrl,
+        openCtrl: openCtrl,
+        regCtrl: regCtrl,
+        onRegister: () => regCtrl.add('fid-norm-1'),
+        onUnregister: () => unregisterCalls++,
+      ),
+      httpClient: MockClient((req) async {
+        backendFcmCalls.add('${req.method} ${req.url.path}');
+        return http.Response(
+          jsonEncode({
+            'status': 'ok',
+            'campus_reg_id': 'STU_101',
+            'role': 'student',
+          }),
+          200,
+        );
+      }),
+    );
+
+    final offlineClient = MockClient((req) async {
+      throw const SocketException('No network');
+    });
+
+    final queue = _InMemoryOfflineQueueService();
+    final tempAudioDir = Directory.systemTemp.createTempSync('asap_norm_rest_');
+    final recorder = _FakeAudioRecorderClient(permissionGranted: true);
+
+    try {
+      // 1. Normal logout clears FCM token on backend + local FID + saved session & offline PIN bundle
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 80),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async => null,
+          audioFileDeleter: (path) async {},
+          httpClient: offlineClient,
+          studentFcmService: fcmService,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('logout_button')));
+      for (int i = 0; i < 25; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.pumpAndSettle();
+
+      expect(find.text('SIGN IN'), findsOneWidget);
+      expect(unregisterCalls, 1);
+      expect(
+        backendFcmCalls,
+        ['POST /api/v1/student/fcm-token', 'DELETE /api/v1/student/fcm-token'],
+      );
+      expect(auth.isAuthenticated, isFalse);
+      expect(auth.lastKnownUserId, isNull);
+      expect(auth.getOfflinePinBundle('STU_101'), isNull);
+
+      // 2. Active non-duress SOS saved with NO token and NO network restores cleanly at chunk #3
+      await queue.upsertActiveSosSession(
+        const ActiveSosSession(
+          sessionKey: 'PRIMARY',
+          localId: 'OFFLINE_NOTOKEN_3',
+          serverIncidentId: 'INC_NO_TOKEN_3',
+          userId: 'STU_101',
+          isDuress: false,
+          status: 'ACTIVE',
+          baseUrl: 'http://localhost:8000',
+          visualOtpCode: 'COBALT HAWK',
+          visualOtpColor: '#3B82F6',
+          nextChunkIndex: 3,
+          createdAt: '2026-12-21T00:00:00Z',
+          updatedAt: '2026-12-21T00:01:00Z',
+        ),
+      );
+      await tester.pumpWidget(
+        AsapApp(
+          key: const ValueKey('app_no_token_restore'),
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 80),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async => null,
+          audioFileDeleter: (path) async {},
+          httpClient: offlineClient,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('INC_NO_TOKEN_3'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+      expect(recorder.startedPaths.any((p) => p.contains('_chunk_3_')), isTrue);
+
+      // 3. Covert stealth duress restart shows clean LoginScreen with covert recording active
+      await tester.pumpWidget(const SizedBox.shrink());
+      await queue.clearAllActiveSosSessions();
+      await queue.upsertActiveSosSession(
+        const ActiveSosSession(
+          sessionKey: 'COVERT',
+          localId: 'OFFLINE_COVERT_REST',
+          serverIncidentId: 'INC_COVERT_REST',
+          userId: 'STU_101',
+          isDuress: true,
+          status: 'DURESS_ACTIVE',
+          baseUrl: 'http://localhost:8000',
+          nextChunkIndex: 5,
+          stealthFakeIdle: true,
+          createdAt: '2026-12-21T00:00:00Z',
+          updatedAt: '2026-12-21T00:02:00Z',
+        ),
+      );
+      await auth.saveCovertDuressSession(
+        userId: 'STU_101',
+        incidentId: 'INC_COVERT_REST',
+        baseUrl: 'http://localhost:8000',
+        accessToken: 'expired-covert-tok',
+      );
+      final stealthRecorder = _FakeAudioRecorderClient(permissionGranted: true);
+      await tester.pumpWidget(
+        AsapApp(
+          key: const ValueKey('app_covert_restart'),
+          authSession: auth,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 80),
+          offlineQueue: queue,
+          audioRecorder: stealthRecorder,
+          audioDirectoryProvider: () async => tempAudioDir,
+          audioFileReader: (path) async => null,
+          audioFileDeleter: (path) async {},
+          httpClient: offlineClient,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('SIGN IN'), findsOneWidget);
+      expect(find.text('INC_COVERT_REST'), findsNothing);
+      expect(stealthRecorder.isCurrentlyRecording, isTrue);
+      expect(stealthRecorder.startedPaths.any((p) => p.contains('_chunk_5_')), isTrue);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.runAsync(() async {
+        await fcmService.dispose();
+        await fgCtrl.close();
+        await openCtrl.close();
+        await regCtrl.close();
+      });
+      if (tempAudioDir.existsSync()) tempAudioDir.deleteSync(recursive: true);
+    }
+  });
+
+  test('SQLite active_sos_session stores multiple COVERT:<userId> slots without overwriting', () async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    final tempDir = Directory.systemTemp.createTempSync('asap_multi_covert_db_');
+    final dbPath = '${tempDir.path}/asap_offline.db';
+
+    try {
+      final queue = OfflineQueueService(dbPathOverride: dbPath);
+      await queue.init();
+
+      await queue.upsertActiveSosSession(
+        const ActiveSosSession(
+          sessionKey: 'PRIMARY',
+          localId: 'OFF_A',
+          serverIncidentId: 'INC_A',
+          userId: 'STU_101',
+          status: 'ACTIVE',
+          nextChunkIndex: 1,
+          createdAt: '2026-12-21T00:00:00Z',
+          updatedAt: '2026-12-21T00:00:00Z',
+        ),
+      );
+      await queue.movePrimarySosToCovert();
+
+      await queue.upsertActiveSosSession(
+        const ActiveSosSession(
+          sessionKey: 'PRIMARY',
+          localId: 'OFF_B',
+          serverIncidentId: 'INC_B',
+          userId: 'STU_102',
+          status: 'ACTIVE',
+          nextChunkIndex: 1,
+          createdAt: '2026-12-21T00:01:00Z',
+          updatedAt: '2026-12-21T00:01:00Z',
+        ),
+      );
+      await queue.movePrimarySosToCovert();
+
+      await queue.updateActiveSosNextChunkIndex('INC_A', 3);
+      await queue.updateActiveSosNextChunkIndex('INC_B', 6);
+
+      final coverts = await queue.getCovertSosSessions();
+      expect(coverts.length, 2);
+      expect(coverts.map((s) => s.sessionKey), ['COVERT:STU_101', 'COVERT:STU_102']);
+      expect(coverts[0].nextChunkIndex, 3);
+      expect(coverts[1].nextChunkIndex, 6);
+
+      await queue.clearCovertSosSession(userId: 'STU_101', incidentId: 'INC_A');
+      final remaining = await queue.getCovertSosSessions();
+      expect(remaining.length, 1);
+      expect(remaining.first.userId, 'STU_102');
+      expect(remaining.first.effectiveIncidentId, 'INC_B');
+      await queue.close();
+    } finally {
+      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+    }
+  });
+
+  testWidgets(
+    'Live PRIMARY SOS pauses covert mic, keeps covert queue/poll alive, and resumes covert recording after close',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final bundle101 = _buildTestOfflinePinBundle(
+        userId: 'STU_101',
+        realPin: '4821',
+        duressPin: '7395',
+      );
+      final bundle102 = _buildTestOfflinePinBundle(
+        userId: 'STU_102',
+        realPin: '1122',
+        duressPin: '9988',
+      );
+      final auth = AuthSessionService();
+      await auth.saveSession(
+        AuthSession(
+          accessToken: 'tok-stu-101',
+          userId: 'STU_101',
+          role: 'student',
+          campusId: 'c1',
+          offlinePinBundle: bundle101,
+        ),
+        baseUrl: 'http://localhost:8000',
+      );
+
+      final queue = _InMemoryOfflineQueueService();
+      final tempAudioDir = Directory.systemTemp.createTempSync('asap_mic_arb_');
+      final recorder = _FakeAudioRecorderClient(
+        permissionGranted: true,
+        createAudioFileOnStart: true,
+        enforceExclusiveHardwareMic: true,
+      );
+
+      final platformCalls = <String>[];
+      final syncPayloads = <Map<dynamic, dynamic>>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('com.asap.mobile_app/emergency'),
+        (call) async {
+          platformCalls.add(call.method);
+          if (call.method == 'syncStudentPushState' && call.arguments is Map) {
+            syncPayloads.add(call.arguments as Map);
+          }
+          return null;
+        },
+      );
+
+      bool failCovertUploads = true;
+      final Set<String> closedIncidentIds = {};
+      final List<String> uploadedAudioLog = [];
+      final List<String> myActivePollLog = [];
+      int liveTriggerSeq = 0;
+
+      final client = MockClient((req) async {
+        final authHeader = req.headers['Authorization'] ?? '';
+        if (req.url.path == '/health') {
+          return http.Response(jsonEncode({'status': 'ok'}), 200);
+        }
+        if (req.url.path == '/api/v1/auth/login') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          final uid = body['user_id']?.toString() ?? 'STU_102';
+          return http.Response(
+            jsonEncode({
+              'access_token': uid == 'STU_102' ? 'tok-stu-102' : 'tok-stu-101',
+              'user_id': uid,
+              'role': 'student',
+              'campus_id': 'c1',
+              'offline_pin_bundle': uid == 'STU_102' ? bundle102 : bundle101,
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/trigger') {
+          String incId;
+          if (authHeader == 'Bearer tok-stu-101') {
+            incId = 'INC_COV_101';
+          } else {
+            liveTriggerSeq++;
+            incId = liveTriggerSeq == 1 ? 'INC_LIVE_102' : 'INC_LIVE_202';
+          }
+          return http.Response(
+            jsonEncode({
+              'incident_id': incId,
+              'status': 'TRIGGERED',
+              'visual_otp_color': '#FFBF00',
+              'visual_otp_code': 'AMBER FALCON',
+              'nearest_haven': {
+                'id': 'h1',
+                'name': 'Library Haven',
+                'distance_m': 45.0,
+                'latitude': 26.78,
+                'longitude': 80.99,
+              },
+              'location_status': 'live',
+            }),
+            201,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/INC_COV_101/cancel') {
+          return http.Response(
+            jsonEncode({
+              'incident_id': 'INC_COV_101',
+              'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+              'status': 'ACTIVE',
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/INC_LIVE_102/cancel' ||
+            req.url.path == '/api/v1/sos/INC_LIVE_202/cancel') {
+          final incId = req.url.path.split('/')[4];
+          closedIncidentIds.add(incId);
+          return http.Response(
+            jsonEncode({
+              'incident_id': incId,
+              'action': 'STOP_ALL',
+              'status': 'CANCELLED',
+            }),
+            200,
+          );
+        }
+        if (req.url.path.endsWith('/audio')) {
+          final parts = req.url.path.split('/');
+          final incId = parts[4];
+          if (incId == 'INC_COV_101' && failCovertUploads) {
+            return http.Response('Offline simulated', 503);
+          }
+          uploadedAudioLog.add('$authHeader@$incId');
+          return http.Response(
+            jsonEncode({
+              'status': 'saved',
+              'chunk_index': 1,
+              'hash_verified': true,
+              'incident_closed': closedIncidentIds.contains(incId),
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/my-active') {
+          final reqInc = req.url.queryParameters['incident_id'] ?? '';
+          myActivePollLog.add('$authHeader@$reqInc');
+          if (reqInc.isNotEmpty && closedIncidentIds.contains(reqInc)) {
+            return http.Response(
+              jsonEncode({
+                'has_active_incident': false,
+                'explicitly_closed': true,
+                'closed_incident_id': reqInc,
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'has_active_incident': false}), 200);
+        }
+        return http.Response('Not found', 404);
+      });
+
+      try {
+        await tester.pumpWidget(
+          AsapApp(
+            authSession: auth,
+            deviceStatus: DeviceStatusService(batteryReader: () async => 75),
+            offlineQueue: queue,
+            audioRecorder: recorder,
+            audioDirectoryProvider: () async => tempAudioDir,
+            audioFileReader: (path) async =>
+                File(path).existsSync() ? File(path).readAsBytesSync() : null,
+            audioFileDeleter: (path) async {
+              if (File(path).existsSync()) File(path).deleteSync();
+            },
+            httpClient: client,
+            locationProvider: () async => _fixtureLocationFix(26.78, 80.99),
+            myActivePollInterval: const Duration(milliseconds: 50),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. STU_101 triggers SOS, records chunk 1 (queued offline), rotates into chunk 2, then duress + logout
+        await tester.tap(find.text('TRIGGER SOS'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+
+        await tester.pump(const Duration(seconds: 31));
+        await tester.pumpAndSettle();
+        expect(queue.statusNotifier.value.pendingAudioCount, greaterThanOrEqualTo(1));
+
+        final hold101 = await tester.startGesture(
+          tester.getCenter(find.byKey(const ValueKey('active_incident_status_card'))),
+        );
+        await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+        await hold101.up();
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).last, '7395');
+        await tester.tap(find.text('Confirm'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('logout_button')));
+        for (int i = 0; i < 15; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        await tester.pumpAndSettle();
+
+        // Let STU_101 covert recording run >= 4s so pausing advances nextChunkIndex past chunk 2
+        await tester.pump(const Duration(seconds: 4));
+        expect(recorder.isCurrentlyRecording, isTrue);
+        expect(recorder.currentPath, contains('INC_COV_101'));
+
+        // 2. STU_102 logs in and triggers a LIVE SOS -> must pause STU_101's covert mic and grant mic to STU_102
+        final fields102 = find.byType(TextFormField);
+        await tester.enterText(fields102.at(0), 'STU_102');
+        await tester.enterText(fields102.at(1), 'pass-102');
+        await tester.tap(find.text('SIGN IN'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('TRIGGER SOS'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+
+        expect(find.text('INC_LIVE_102'), findsOneWidget);
+        expect(recorder.isCurrentlyRecording, isTrue);
+        expect(recorder.currentPath, contains('INC_LIVE_102_chunk_1_'));
+        final covStopIdx = recorder.recorderEvents.lastIndexWhere(
+          (e) => e.startsWith('stop:') && e.contains('INC_COV_101'),
+        );
+        final liveStartIdx = recorder.recorderEvents.indexWhere(
+          (e) => e.startsWith('start:') && e.contains('INC_LIVE_102'),
+        );
+        expect(covStopIdx, greaterThanOrEqualTo(0));
+        expect(liveStartIdx, greaterThan(covStopIdx));
+
+        // While STU_102 holds the mic cleanly, restore network and verify STU_101's queue + close poll STILL run
+        failCovertUploads = false;
+        uploadedAudioLog.clear();
+        myActivePollLog.clear();
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        await tester.pumpAndSettle();
+        expect(uploadedAudioLog, contains('Bearer tok-stu-101@INC_COV_101'));
+        expect(myActivePollLog, contains('Bearer tok-stu-101@INC_COV_101'));
+        expect(
+          platformCalls.where((m) => m == 'stopForegroundService').length,
+          0,
+        );
+        expect(syncPayloads.last['active_sos'], isTrue);
+        expect(syncPayloads.last['stealth_duress'], isFalse);
+
+        // 3. STU_102 closes live SOS with real PIN -> FGS stays alive AND STU_101 covert recording resumes at chunk >= 3!
+        final hold102 = await tester.startGesture(
+          tester.getCenter(find.byKey(const ValueKey('active_incident_status_card'))),
+        );
+        await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+        await hold102.up();
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).last, '1122');
+        await tester.tap(find.text('Confirm'));
+        await tester.pumpAndSettle();
+
+        expect(
+          platformCalls.where((m) => m == 'stopForegroundService').length,
+          0,
+        );
+        expect(recorder.isCurrentlyRecording, isTrue);
+        expect(recorder.currentPath, contains('INC_COV_101_chunk_4_'));
+        final resumedChunkIdx = recorder.startedPaths.lastIndexWhere(
+          (p) => p.contains('INC_COV_101_chunk_4_'),
+        );
+        expect(resumedChunkIdx, greaterThanOrEqualTo(0));
+        final liveStopIdx = recorder.recorderEvents.lastIndexWhere(
+          (e) => e.startsWith('stop:') && e.contains('INC_LIVE_102'),
+        );
+        final covResumeIdx = recorder.recorderEvents.lastIndexWhere(
+          (e) => e.startsWith('start:') && e.contains('INC_COV_101_chunk_4_'),
+        );
+        expect(liveStopIdx, greaterThan(liveStartIdx));
+        expect(covResumeIdx, greaterThan(liveStopIdx));
+
+        // 4. Reverse order: trigger second live SOS INC_LIVE_202, then close COVERT while LIVE stays open!
+        await tester.tap(find.text('TRIGGER SOS'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        expect(find.text('INC_LIVE_202'), findsOneWidget);
+        expect(recorder.currentPath, contains('INC_LIVE_202'));
+
+        closedIncidentIds.add('INC_COV_101');
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        await tester.pumpAndSettle();
+
+        // Closing covert must NOT stop live recording or FGS!
+        expect(auth.hasCovertSession, isFalse);
+        expect(recorder.isCurrentlyRecording, isTrue);
+        expect(recorder.currentPath, contains('INC_LIVE_202'));
+        expect(
+          platformCalls.where((m) => m == 'stopForegroundService').length,
+          0,
+        );
+
+        // Finally closing the last active live SOS stops recording AND FGS
+        final hold202 = await tester.startGesture(
+          tester.getCenter(find.byKey(const ValueKey('active_incident_status_card'))),
+        );
+        await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+        await hold202.up();
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).last, '1122');
+        await tester.tap(find.text('Confirm'));
+        await tester.pumpAndSettle();
+
+        expect(recorder.isCurrentlyRecording, isFalse);
+        expect(
+          platformCalls.where((m) => m == 'stopForegroundService').length,
+          greaterThanOrEqualTo(1),
+        );
+      } finally {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+          const MethodChannel('com.asap.mobile_app/emergency'),
+          (MethodCall call) async => null,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        if (tempAudioDir.existsSync()) tempAudioDir.deleteSync(recursive: true);
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 25)),
+  );
+
+  testWidgets(
+    'Two students using duress + logout keep separate COVERT slots, tokens, offline bundles, and close independently',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final bundle101 = _buildTestOfflinePinBundle(
+        userId: 'STU_101',
+        realPin: '4821',
+        duressPin: '7395',
+      );
+      final bundle102 = _buildTestOfflinePinBundle(
+        userId: 'STU_102',
+        realPin: '1122',
+        duressPin: '9988',
+      );
+      final auth = AuthSessionService();
+      await auth.saveSession(
+        AuthSession(
+          accessToken: 'tok-stu-101',
+          userId: 'STU_101',
+          role: 'student',
+          campusId: 'c1',
+          offlinePinBundle: bundle101,
+        ),
+        baseUrl: 'http://localhost:8000',
+      );
+
+      final queue = _InMemoryOfflineQueueService();
+      final tempAudioDir = Directory.systemTemp.createTempSync('asap_multi_cov_');
+      final recorder = _FakeAudioRecorderClient(
+        permissionGranted: true,
+        createAudioFileOnStart: true,
+        enforceExclusiveHardwareMic: true,
+      );
+
+      final platformCalls = <String>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('com.asap.mobile_app/emergency'),
+        (call) async {
+          platformCalls.add(call.method);
+          return null;
+        },
+      );
+
+      final Set<String> closedIncidentIds = {};
+      final List<String> myActiveCalls = [];
+
+      final client = MockClient((req) async {
+        final authHeader = req.headers['Authorization'] ?? '';
+        if (req.url.path == '/health') {
+          return http.Response(jsonEncode({'status': 'ok'}), 200);
+        }
+        if (req.url.path == '/api/v1/auth/login') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          final uid = body['user_id']?.toString() ?? 'STU_102';
+          return http.Response(
+            jsonEncode({
+              'access_token': uid == 'STU_102' ? 'tok-stu-102' : 'tok-stu-101',
+              'user_id': uid,
+              'role': 'student',
+              'campus_id': 'c1',
+              'offline_pin_bundle': uid == 'STU_102' ? bundle102 : bundle101,
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/trigger') {
+          final incId =
+              authHeader == 'Bearer tok-stu-101' ? 'INC_COV_A' : 'INC_COV_B';
+          return http.Response(
+            jsonEncode({
+              'incident_id': incId,
+              'status': 'TRIGGERED',
+              'visual_otp_color': '#FFBF00',
+              'visual_otp_code': 'AMBER FALCON',
+              'nearest_haven': {
+                'id': 'h1',
+                'name': 'Library Haven',
+                'distance_m': 45.0,
+                'latitude': 26.78,
+                'longitude': 80.99,
+              },
+              'location_status': 'live',
+            }),
+            201,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/INC_COV_A/cancel' ||
+            req.url.path == '/api/v1/sos/INC_COV_B/cancel') {
+          final incId = req.url.path.split('/')[4];
+          return http.Response(
+            jsonEncode({
+              'incident_id': incId,
+              'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+              'status': 'ACTIVE',
+            }),
+            200,
+          );
+        }
+        if (req.url.path.endsWith('/audio')) {
+          final incId = req.url.path.split('/')[4];
+          return http.Response(
+            jsonEncode({
+              'status': 'saved',
+              'chunk_index': 1,
+              'hash_verified': true,
+              'incident_closed': closedIncidentIds.contains(incId),
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/api/v1/sos/my-active') {
+          final reqInc = req.url.queryParameters['incident_id'] ?? '';
+          myActiveCalls.add('$authHeader@$reqInc');
+          if (reqInc.isNotEmpty && closedIncidentIds.contains(reqInc)) {
+            return http.Response(
+              jsonEncode({
+                'has_active_incident': false,
+                'explicitly_closed': true,
+                'closed_incident_id': reqInc,
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'has_active_incident': false}), 200);
+        }
+        return http.Response('Not found', 404);
+      });
+
+      try {
+        await tester.pumpWidget(
+          AsapApp(
+            authSession: auth,
+            deviceStatus: DeviceStatusService(batteryReader: () async => 80),
+            offlineQueue: queue,
+            audioRecorder: recorder,
+            audioDirectoryProvider: () async => tempAudioDir,
+            audioFileReader: (path) async =>
+                File(path).existsSync() ? File(path).readAsBytesSync() : null,
+            audioFileDeleter: (path) async {
+              if (File(path).existsSync()) File(path).deleteSync();
+            },
+            httpClient: client,
+            locationProvider: () async => _fixtureLocationFix(26.78, 80.99),
+            myActivePollInterval: const Duration(milliseconds: 50),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Student A triggers SOS, enters duress 7395, logs out
+        await tester.tap(find.text('TRIGGER SOS'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+
+        final holdA = await tester.startGesture(
+          tester.getCenter(find.byKey(const ValueKey('active_incident_status_card'))),
+        );
+        await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+        await holdA.up();
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).last, '7395');
+        await tester.tap(find.text('Confirm'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('logout_button')));
+        for (int i = 0; i < 15; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        await tester.pumpAndSettle();
+
+        // 2. Student B logs in on decoy LoginScreen, triggers SOS, enters duress 9988, logs out
+        final fieldsB = find.byType(TextFormField);
+        await tester.enterText(fieldsB.at(0), 'STU_102');
+        await tester.enterText(fieldsB.at(1), 'pass-102');
+        await tester.tap(find.text('SIGN IN'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('TRIGGER SOS'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+
+        final holdB = await tester.startGesture(
+          tester.getCenter(find.byKey(const ValueKey('active_incident_status_card'))),
+        );
+        await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+        await holdB.up();
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).last, '9988');
+        await tester.tap(find.text('Confirm'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('logout_button')));
+        for (int i = 0; i < 15; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        await tester.pumpAndSettle();
+
+        // Both COVERT slots & credentials & offline PIN bundles are intact!
+        expect(auth.covertSessions.length, 2);
+        expect(auth.getCovertSessionForUser('STU_101')?.incidentId, 'INC_COV_A');
+        expect(auth.getCovertSessionForUser('STU_101')?.accessToken, 'tok-stu-101');
+        expect(auth.getCovertSessionForUser('STU_102')?.incidentId, 'INC_COV_B');
+        expect(auth.getCovertSessionForUser('STU_102')?.accessToken, 'tok-stu-102');
+        expect(auth.getOfflinePinBundle('STU_101'), isNotNull);
+        expect(auth.getOfflinePinBundle('STU_102'), isNotNull);
+
+        final covertRows = await queue.getCovertSosSessions();
+        expect(
+          covertRows.map((s) => s.sessionKey),
+          containsAll(['COVERT:STU_101', 'COVERT:STU_102']),
+        );
+
+        myActiveCalls.clear();
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        await tester.pumpAndSettle();
+        expect(myActiveCalls, contains('Bearer tok-stu-101@INC_COV_A'));
+        expect(myActiveCalls, contains('Bearer tok-stu-102@INC_COV_B'));
+
+        // 3. Close ONLY INC_COV_A -> STU_102 remains alive, mic hands over cleanly, FGS stays running!
+        closedIncidentIds.add('INC_COV_A');
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        await tester.pumpAndSettle();
+
+        expect(auth.covertSessions.length, 1);
+        expect(auth.getCovertSessionForUser('STU_101'), isNull);
+        expect(auth.getOfflinePinBundle('STU_101'), isNull);
+        expect(auth.getCovertSessionForUser('STU_102')?.incidentId, 'INC_COV_B');
+        expect(auth.getOfflinePinBundle('STU_102'), isNotNull);
+        expect(recorder.isCurrentlyRecording, isTrue);
+        expect(recorder.currentPath, contains('INC_COV_B'));
+        expect(
+          platformCalls.where((m) => m == 'stopForegroundService').length,
+          0,
+        );
+
+        // 4. Close INC_COV_B -> last slot closed, stops recording & stops FGS
+        closedIncidentIds.add('INC_COV_B');
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        await tester.pumpAndSettle();
+
+        expect(auth.hasCovertSession, isFalse);
+        expect(auth.getOfflinePinBundle('STU_102'), isNull);
+        expect(await queue.getCovertSosSessions(), isEmpty);
+        expect(recorder.isCurrentlyRecording, isFalse);
+        expect(
+          platformCalls.where((m) => m == 'stopForegroundService').length,
+          greaterThanOrEqualTo(1),
+        );
+      } finally {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+          const MethodChannel('com.asap.mobile_app/emergency'),
+          (MethodCall call) async => null,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        if (tempAudioDir.existsSync()) tempAudioDir.deleteSync(recursive: true);
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 25)),
+  );
+}
+
+class _FakeBatchAStudentMessagingClient implements StudentMessagingClient {
+  final StreamController<Map<String, dynamic>> fgCtrl;
+  final StreamController<Map<String, dynamic>> openCtrl;
+  final StreamController<String> regCtrl;
+  final VoidCallback? onRegister;
+  final VoidCallback? onUnregister;
+
+  _FakeBatchAStudentMessagingClient({
+    required this.fgCtrl,
+    required this.openCtrl,
+    required this.regCtrl,
+    this.onRegister,
+    this.onUnregister,
+  });
+
+  @override
+  Stream<Map<String, dynamic>> get onForegroundMessageData => fgCtrl.stream;
+
+  @override
+  Stream<Map<String, dynamic>> get onMessageOpenedAppData => openCtrl.stream;
+
+  @override
+  Stream<String> get onRegistered => regCtrl.stream;
+
+  @override
+  Future<Map<String, dynamic>?> getInitialMessageData() async => null;
+
+  @override
+  Future<void> register() async {
+    onRegister?.call();
+  }
+
+  @override
+  Future<void> unregister() async {
+    onUnregister?.call();
+  }
+
+  @override
+  Future<void> requestPermission() async {}
 }

@@ -658,6 +658,95 @@ def unregister_fcm_token(
     )
 
 
+def _resolve_student_fcm_target_id(
+    current_user: Dict[str, Any],
+    requested_id: Optional[str],
+    action: str,
+) -> str:
+    """Resolve and validate that a student only mutates their own FCM token."""
+    caller_id = current_user["sub"]
+    if requested_id is None:
+        return caller_id
+    target_id = requested_id.strip()
+    if not target_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid campus_reg_id",
+        )
+    if target_id != caller_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Students can only {action} their own FCM token",
+        )
+    return target_id
+
+
+@app.post(
+    "/api/v1/student/fcm-token",
+    response_model=FcmTokenRegisterResponse,
+    tags=["Users"],
+)
+def register_student_fcm_token(
+    payload: FcmTokenRegisterRequest,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    target_id = _resolve_student_fcm_target_id(
+        current_user,
+        payload.campus_reg_id,
+        "register",
+    )
+    if payload.role is not None and payload.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Students cannot specify another role",
+        )
+
+    updated = db.upsert_user_fcm_token(
+        campus_reg_id=target_id,
+        fcm_token=payload.fcm_token,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {target_id} not found",
+        )
+
+    return FcmTokenRegisterResponse(
+        status="registered",
+        campus_reg_id=updated["campus_reg_id"],
+        role=updated["role"],
+    )
+
+
+@app.delete(
+    "/api/v1/student/fcm-token",
+    response_model=FcmTokenRegisterResponse,
+    tags=["Users"],
+)
+def unregister_student_fcm_token(
+    campus_reg_id: Optional[str] = None,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    target_id = _resolve_student_fcm_target_id(
+        current_user,
+        campus_reg_id,
+        "unregister",
+    )
+
+    cleared = db.clear_user_fcm_token(target_id)
+    if cleared is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {target_id} not found",
+        )
+
+    return FcmTokenRegisterResponse(
+        status="unregistered",
+        campus_reg_id=cleared["campus_reg_id"],
+        role=cleared["role"],
+    )
+
+
 STALE_LOCATION_AGE_THRESHOLD_SECONDS = 60
 
 
@@ -976,6 +1065,47 @@ def _queue_campus_fcm(
     background_tasks.add_task(
         _dispatch_campus_fcm_task,
         campus_id=campus_id,
+        incident_id=incident_id,
+        push_fn=push_fn,
+        push_kwargs=push_kwargs,
+    )
+
+
+def _dispatch_user_fcm_task(
+    *,
+    user_id: str,
+    incident_id: str,
+    push_fn: Any,
+    push_kwargs: Dict[str, Any],
+) -> None:
+    try:
+        user_tokens = db.get_user_fcm_tokens([user_id])
+        if user_tokens:
+            push_fn(
+                user_tokens,
+                incident_id=incident_id,
+                **push_kwargs,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Failed to dispatch targeted user FCM push for %s (%s): %s",
+            user_id,
+            incident_id,
+            exc,
+        )
+
+
+def _queue_user_fcm(
+    background_tasks: BackgroundTasks,
+    *,
+    user_id: str,
+    incident_id: str,
+    push_fn: Any,
+    **push_kwargs: Any,
+) -> None:
+    background_tasks.add_task(
+        _dispatch_user_fcm_task,
+        user_id=user_id,
         incident_id=incident_id,
         push_fn=push_fn,
         push_kwargs=push_kwargs,
@@ -1414,6 +1544,24 @@ def request_resolve_sos(
         needs_admin_review=bool(updated.get("needs_admin_review", False)),
         needs_admin_review_reason=updated.get("needs_admin_review_reason"),
     )
+    is_duress = (
+        bool(updated.get("is_duress", False))
+        or updated.get("status") == "DURESS_ACTIVE"
+    )
+    if not is_duress:
+        _queue_user_fcm(
+            background_tasks,
+            user_id=updated["user_id"],
+            incident_id=incident_id,
+            push_fn=fcm_service.send_student_resolve_request_push,
+            student_id=updated["user_id"],
+            requested_by=actor_id,
+            requested_at=updated.get("resolve_requested_at"),
+            expires_at=updated.get("resolve_request_expires_at"),
+            outcome=updated.get("resolve_requested_outcome") or payload.outcome,
+            note=updated.get("resolve_requested_note") or payload.note,
+            timestamp=updated.get("resolve_requested_at"),
+        )
     return _build_transition_response(updated, actor_id=actor_id)
 
 
@@ -1667,6 +1815,15 @@ def admin_close_sos(
         incident_id=incident_id,
         push_fn=fcm_service.send_sos_cancelled_push,
         student_id=updated["user_id"],
+        timestamp=updated.get("admin_closed_at") or updated.get("resolved_at"),
+    )
+    _queue_user_fcm(
+        background_tasks,
+        user_id=updated["user_id"],
+        incident_id=incident_id,
+        push_fn=fcm_service.send_student_sos_closed_push,
+        student_id=updated["user_id"],
+        closed_reason=updated.get("admin_closed_reason") or payload.reason,
         timestamp=updated.get("admin_closed_at") or updated.get("resolved_at"),
     )
     return _build_transition_response(updated, actor_id=actor_id)

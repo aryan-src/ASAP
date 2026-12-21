@@ -1031,3 +1031,105 @@ def test_evidence_immutability_and_migration_007_constraints():
         assert "trg_audio_evidence_immutable" in sql
     assert "GRANT USAGE ON SCHEMA public TO service_role;" in mig_007
     assert "NOTIFY pgrst, 'reload schema';" in mig_007
+
+
+def test_student_push_for_resolve_request_duress_and_admin_close(monkeypatch):
+    _seed_campus_users()
+    stu_hdr = _headers(client, "STU_1", "stu-1-pass!")
+    grd1_hdr = _headers(client, "GRD_01", "grd-01-pass!")
+    grd2_hdr = _headers(client, "GRD_02", "grd-02-pass!")
+    adm_hdr = _headers(client, "ADM_01", "adm-01-pass!")
+
+    reg = client.post(
+        "/api/v1/student/fcm-token",
+        json={"campus_reg_id": "STU_1", "fcm_token": "fid-stu-1", "role": "student"},
+        headers=stu_hdr,
+    )
+    assert reg.status_code == 200
+
+    resolve_pushes = []
+    closed_pushes = []
+    monkeypatch.setattr(
+        fcm_service,
+        "send_student_resolve_request_push",
+        lambda tokens, **kwargs: resolve_pushes.append((tokens, kwargs)) or len(tokens),
+    )
+    monkeypatch.setattr(
+        fcm_service,
+        "send_student_sos_closed_push",
+        lambda tokens, **kwargs: closed_pushes.append((tokens, kwargs)) or len(tokens),
+    )
+
+    inc_normal = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 26.78, "longitude": 80.99},
+        headers=stu_hdr,
+    ).json()["incident_id"]
+    assert client.post(f"/api/v1/sos/{inc_normal}/acknowledge", headers=grd1_hdr).status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_normal}/resolve-request",
+            json={"outcome": "handled", "note": "Met student outside library"},
+            headers=grd1_hdr,
+        ).status_code
+        == 200
+    )
+    assert len(resolve_pushes) == 1
+    assert resolve_pushes[0][0] == ["fid-stu-1"]
+    assert resolve_pushes[0][1]["incident_id"] == inc_normal
+    assert resolve_pushes[0][1]["student_id"] == "STU_1"
+    assert resolve_pushes[0][1]["requested_by"] == "GRD_01"
+
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_normal}/admin-close",
+            json={"reason": "Student confirmed safe with admin"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    assert len(closed_pushes) == 1
+    assert closed_pushes[0][0] == ["fid-stu-1"]
+    assert closed_pushes[0][1]["incident_id"] == inc_normal
+
+    # Duress incident: student MUST NOT receive resolve-request pushes even if a guard asks;
+    # admin close sends silent ASAP_SOS_CLOSED.
+    resolve_pushes.clear()
+    closed_pushes.clear()
+    inc_duress = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 26.78, "longitude": 80.99},
+        headers=stu_hdr,
+    ).json()["incident_id"]
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_duress}/cancel",
+            json={"pin": "7395"},
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/v1/sos/{inc_duress}/acknowledge", headers=grd2_hdr).status_code == 200
+    # Already-duress incidents reject resolve-request (409) and never send a student push;
+    # admin close sends silent ASAP_SOS_CLOSED.
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_duress}/resolve-request",
+            json={"outcome": "handled", "note": "Guard check"},
+            headers=grd2_hdr,
+        ).status_code
+        == 409
+    )
+    assert resolve_pushes == []
+
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_duress}/admin-close",
+            json={"reason": "Supervisor cleared duress safely"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    assert len(closed_pushes) == 1
+    assert closed_pushes[0][0] == ["fid-stu-1"]
+    assert closed_pushes[0][1]["incident_id"] == inc_duress

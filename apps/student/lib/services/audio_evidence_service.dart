@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:asap_core/asap_core.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:mobile_app/services/offline_queue_service.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
@@ -89,6 +90,7 @@ class AudioEvidenceService {
 
   final AudioRecorderClient _recorder;
   final OfflineQueueService _offlineQueue;
+  final http.Client? httpClient;
   final Future<Directory> Function() _directoryProvider;
   final Future<List<int>?> Function(String path) _fileReader;
   final Future<void> Function(String path) _fileDeleter;
@@ -109,12 +111,15 @@ class AudioEvidenceService {
   String? _incidentId;
   String? _localSosId;
   String? _userId;
+  String? _authToken;
   void Function(AudioEvidenceState)? _onStatusChanged;
+  void Function(int nextChunkIndex)? _onChunkIndexAdvanced;
   VoidCallback? _onIncidentClosed;
 
   AudioEvidenceService({
     OfflineQueueService? offlineQueue,
     AudioRecorderClient? recorder,
+    this.httpClient,
     Future<Directory> Function()? directoryProvider,
     Future<List<int>?> Function(String path)? fileReader,
     Future<void> Function(String path)? fileDeleter,
@@ -145,6 +150,8 @@ class AudioEvidenceService {
     developer.log('$contextLabel: $errorSummary', name: 'asap.audio');
   }
 
+  bool get isRecording => _active;
+
   AudioEvidenceState _snapshot() {
     return AudioEvidenceState(
       isRecording: _active,
@@ -170,16 +177,26 @@ class AudioEvidenceService {
     _emit();
   }
 
+  void updateAuthToken(String? authToken) {
+    _authToken = (authToken != null && authToken.trim().isNotEmpty)
+        ? authToken.trim()
+        : null;
+  }
+
   Future<void> start({
     required String baseUrl,
     required String incidentId,
     String? localSosId,
     String? userId,
+    String? authToken,
+    int initialChunkIndex = 1,
     required void Function(AudioEvidenceState) onStatusChanged,
+    void Function(int nextChunkIndex)? onChunkIndexAdvanced,
     VoidCallback? onIncidentClosed,
   }) async {
     await stop();
     _onStatusChanged = onStatusChanged;
+    _onChunkIndexAdvanced = onChunkIndexAdvanced;
     _onIncidentClosed = onIncidentClosed;
 
     final bool hasPermission;
@@ -205,7 +222,7 @@ class AudioEvidenceService {
 
     _active = true;
     _rotating = false;
-    _chunkIndex = 1;
+    _chunkIndex = initialChunkIndex < 1 ? 1 : initialChunkIndex;
     _elapsedSeconds = 0;
     _uploadedCount = 0;
     _verifiedCount = 0;
@@ -215,6 +232,9 @@ class AudioEvidenceService {
     _incidentId = incidentId;
     _localSosId = localSosId;
     _userId = userId;
+    _authToken = (authToken != null && authToken.trim().isNotEmpty)
+        ? authToken.trim()
+        : null;
 
     try {
       await _startChunk(_chunkIndex);
@@ -282,8 +302,9 @@ class AudioEvidenceService {
         return;
       }
 
-      // Immediately start next 30-second clip to prevent gaps
+      // Immediately start next 30-second clip to prevent gaps and persist next chunk index
       _chunkIndex++;
+      _onChunkIndexAdvanced?.call(_chunkIndex);
       _elapsedSeconds = 0;
       await _startChunk(_chunkIndex);
       _emit();
@@ -335,6 +356,7 @@ class AudioEvidenceService {
 
     if (stoppedPath != null) {
       if (secondsRecorded >= minStopUploadSeconds) {
+        _onChunkIndexAdvanced?.call(finalChunk + 1);
         await _hashUploadOrQueue(
           path: stoppedPath,
           chunkIndex: finalChunk,
@@ -388,6 +410,9 @@ class AudioEvidenceService {
         chunkIndex: chunkIndex,
         sha256Hash: sha256Hash,
         recordedAt: recordedAt,
+        fileBytes: bytes,
+        authToken: _authToken,
+        client: httpClient,
       );
 
       _uploadedCount++;

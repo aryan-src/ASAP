@@ -38,19 +38,119 @@ class IncomingGuardAlert {
       };
 }
 
-/// Bridges Flutter to native Android Foreground Service, WakeLock, and STREAM_ALARM lock-screen alerts.
+/// Bridges Flutter to native Android Foreground Service, WakeLock, dynamic
+/// lock-screen policy, and push notification state.
 class EmergencyPlatformService {
   static const MethodChannel _channel =
       MethodChannel('com.asap.mobile_app/emergency');
 
+  static void Function(IncomingGuardAlert alert)? _onEmergencyAlert;
+  static void Function(Map<String, String> payload)? _onResolveRequest;
+  static void Function(String incidentId)? _onSosClosed;
+  static bool _handlerAttached = false;
+
+  static void _ensureHandlerAttached() {
+    if (_handlerAttached) return;
+    _handlerAttached = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onEmergencyAlert' && call.arguments is Map) {
+        _onEmergencyAlert?.call(
+          IncomingGuardAlert.fromMap(call.arguments as Map),
+        );
+      } else if (call.method == 'onResolveRequest' && call.arguments is Map) {
+        final raw = call.arguments as Map;
+        final mapped = raw.map(
+          (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
+        );
+        _onResolveRequest?.call(mapped);
+      } else if (call.method == 'onSosClosed' && call.arguments is Map) {
+        final raw = call.arguments as Map;
+        final id = raw['incident_id']?.toString() ?? '';
+        _onSosClosed?.call(id);
+      }
+    });
+  }
+
   static void listenForIncomingAlerts(
     void Function(IncomingGuardAlert alert) onAlert,
   ) {
-    _channel.setMethodCallHandler((call) async {
-      if (call.method == 'onEmergencyAlert' && call.arguments is Map) {
-        onAlert(IncomingGuardAlert.fromMap(call.arguments as Map));
+    _onEmergencyAlert = onAlert;
+    _ensureHandlerAttached();
+  }
+
+  static void listenForStudentPushEvents({
+    void Function(Map<String, String> payload)? onResolveRequest,
+    void Function(String incidentId)? onSosClosed,
+  }) {
+    _onResolveRequest = onResolveRequest;
+    _onSosClosed = onSosClosed;
+    _ensureHandlerAttached();
+  }
+
+  static Future<void> syncStudentPushState({
+    required bool loggedIn,
+    required bool activeSos,
+    required bool stealthDuress,
+    required bool covertActive,
+    required bool pendingResolveConfirm,
+    String? activeIncidentId,
+    String? covertIncidentId,
+    List<String> covertIncidentIds = const [],
+    bool wakeScreen = false,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('syncStudentPushState', {
+        'logged_in': loggedIn,
+        'active_sos': activeSos,
+        'stealth_duress': stealthDuress,
+        'covert_active': covertActive,
+        'pending_resolve_confirm': pendingResolveConfirm,
+        'active_incident_id': activeIncidentId,
+        'covert_incident_id': covertIncidentId,
+        'covert_incident_ids': covertIncidentIds,
+        'wake_screen': wakeScreen,
+      });
+    } on MissingPluginException {
+      // Ignore in widget tests
+    }
+  }
+
+  static Future<void> setLockScreenEnabled(
+    bool enabled, {
+    bool wakeScreen = false,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('setLockScreenEnabled', {
+        'enabled': enabled,
+        'wake_screen': wakeScreen,
+      });
+    } on MissingPluginException {
+      // Ignore in widget tests
+    }
+  }
+
+  static Future<Map<String, String>?> consumePendingResolveRequest() async {
+    try {
+      final result = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'consumePendingResolveRequest',
+      );
+      if (result != null) {
+        return result.map(
+          (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
+        );
       }
-    });
+    } on MissingPluginException {
+      // Ignore in widget tests
+    }
+    return null;
+  }
+
+  static Future<void> cancelResolveRequestNotification() async {
+    try {
+      await _channel.invokeMethod<void>('cancelResolveRequestNotification');
+    } on MissingPluginException {
+      // Ignore in widget tests
+    }
   }
 
   static Future<IncomingGuardAlert?> consumePendingEmergencyAlert() async {

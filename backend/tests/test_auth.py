@@ -731,3 +731,104 @@ def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):
     assert "real_pin" in gen_by_id["STU_101"]
     assert "duress_pin" in gen_by_id["STU_101"]
     assert gen_by_id["STU_101"]["real_pin"] != gen_by_id["STU_101"]["duress_pin"]
+
+
+def test_student_fcm_token_registration_and_isolation():
+    _provision_users()
+    stu_a_hdr = _auth_header("STU_A", "pass-stu-a")
+    stu_b_hdr = _auth_header("STU_B", "pass-stu-b")
+    grd_a_hdr = _auth_header("GRD_A", "pass-grd-a")
+    adm_a_hdr = _auth_header("ADM_A", "pass-adm-a")
+
+    # Unauthenticated calls fail 401
+    assert (
+        client.post(
+            "/api/v1/student/fcm-token",
+            json={"campus_reg_id": "STU_A", "fcm_token": "fid-a"},
+        ).status_code
+        == 401
+    )
+    assert client.delete("/api/v1/student/fcm-token").status_code == 401
+
+    # Guards and admins cannot use student FCM endpoint; students still cannot use guard endpoint
+    for bad_hdr in (grd_a_hdr, adm_a_hdr):
+        assert (
+            client.post(
+                "/api/v1/student/fcm-token",
+                json={"fcm_token": "fid-bad"},
+                headers=bad_hdr,
+            ).status_code
+            == 403
+        )
+        assert client.delete("/api/v1/student/fcm-token", headers=bad_hdr).status_code == 403
+    assert (
+        client.post(
+            "/api/v1/users/fcm-token",
+            json={"campus_reg_id": "STU_A", "fcm_token": "fid-a", "role": "student"},
+            headers=stu_a_hdr,
+        ).status_code
+        == 403
+    )
+
+    # Students cannot register/unregister another student's ID, empty ID, or wrong role
+    assert (
+        client.post(
+            "/api/v1/student/fcm-token",
+            json={"campus_reg_id": "STU_B", "fcm_token": "fid-a", "role": "student"},
+            headers=stu_a_hdr,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/v1/student/fcm-token",
+            json={"campus_reg_id": "STU_A", "fcm_token": "fid-a", "role": "guard"},
+            headers=stu_a_hdr,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.delete(
+            "/api/v1/student/fcm-token?campus_reg_id=",
+            headers=stu_a_hdr,
+        ).status_code
+        == 400
+    )
+    assert (
+        client.delete(
+            "/api/v1/student/fcm-token?campus_reg_id=STU_B",
+            headers=stu_a_hdr,
+        ).status_code
+        == 403
+    )
+
+    # Student registration saves FID and never leaks into guard responder tokens
+    reg_a = client.post(
+        "/api/v1/student/fcm-token",
+        json={"campus_reg_id": "STU_A", "fcm_token": "fid-shared-device", "role": "student"},
+        headers=stu_a_hdr,
+    )
+    assert reg_a.status_code == 200
+    assert reg_a.json() == {
+        "status": "registered",
+        "campus_reg_id": "STU_A",
+        "role": "student",
+    }
+    assert db.get_user_fcm_tokens(["STU_A"]) == ["fid-shared-device"]
+    assert "fid-shared-device" not in db.get_responder_fcm_tokens(db.MOCK_CAMPUS_ID)
+
+    # Same device logged into STU_B moves ownership cleanly from STU_A -> STU_B
+    reg_b = client.post(
+        "/api/v1/student/fcm-token",
+        json={"fcm_token": "fid-shared-device", "role": "student"},
+        headers=stu_b_hdr,
+    )
+    assert reg_b.status_code == 200
+    assert db.get_user_fcm_tokens(["STU_A"]) == []
+    assert db.get_user_fcm_tokens(["STU_B"]) == ["fid-shared-device"]
+
+    # Unregister removes STU_B's token cleanly
+    del_b = client.delete("/api/v1/student/fcm-token", headers=stu_b_hdr)
+    assert del_b.status_code == 200
+    assert del_b.json()["status"] == "unregistered"
+    assert db.get_user_fcm_tokens(["STU_B"]) == []

@@ -11,6 +11,7 @@ import 'package:mobile_app/services/audio_evidence_service.dart';
 import 'package:mobile_app/services/auth_session_service.dart';
 import 'package:mobile_app/services/device_status_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
+import 'package:mobile_app/services/fcm_client_service.dart';
 import 'package:mobile_app/services/location_service.dart';
 import 'package:mobile_app/services/offline_pin_service.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
@@ -38,6 +39,7 @@ class AsapApp extends StatefulWidget {
   final Future<bool> Function(Uri uri)? smsLauncher;
   final String? smsFallbackPhone;
   final Duration? myActivePollInterval;
+  final StudentFcmService? studentFcmService;
 
   const AsapApp({
     super.key,
@@ -53,6 +55,7 @@ class AsapApp extends StatefulWidget {
     this.smsLauncher,
     this.smsFallbackPhone,
     this.myActivePollInterval,
+    this.studentFcmService,
   });
 
   @override
@@ -67,19 +70,62 @@ class _AsapAppState extends State<AsapApp> {
       widget.deviceStatus ?? DeviceStatusService();
   late final OfflineQueueService _offlineQueue =
       widget.offlineQueue ?? OfflineQueueService.instance;
+  late final StudentFcmService _fcmService =
+      widget.studentFcmService ?? StudentFcmService.instance;
+
+  final StreamController<StudentPushResolveEvent> _pushResolveCtrl =
+      StreamController<StudentPushResolveEvent>.broadcast();
+  final StreamController<String> _pushClosedCtrl =
+      StreamController<String>.broadcast();
 
   bool _sessionLoaded = false;
   bool _emergencyGuestMode = false;
   bool _autoStartEmergencyCountdown = false;
   bool _sessionExpiredNotice = false;
   bool _isEmergencyFlowActive = false;
+  bool _isPrimaryStealthDuress = false;
+  bool _isPendingResolveConfirm = false;
+  String? _primaryIncidentId;
+  ActiveSosSession? _restoredPrimarySession;
+  StudentPushResolveEvent? _pendingResolveEvent;
+
+  // Covert duress runners kept alive across decoy logouts or user swaps, keyed by userId.
+  AudioEvidenceService? _covertAudioService;
+  Timer? _covertPollTimer;
+  bool _isCovertPolling = false;
+  final Map<String, ActiveSosSession> _covertSessionsByUser = {};
+  String? _covertMicOwnerUserId;
+  bool _isPrimaryHoldingMic = false;
+  Future<void>? _covertMicPauseFuture;
+
+  bool get _hasCovertSessions => _covertSessionsByUser.isNotEmpty;
+
+  bool _isCovertIncidentId(String incidentId) {
+    final trimmed = incidentId.trim();
+    if (trimmed.isEmpty) return false;
+    for (final s in _covertSessionsByUser.values) {
+      if (s.effectiveIncidentId == trimmed || s.localId == trimmed) {
+        return true;
+      }
+    }
+    for (final c in _authSession.covertSessions) {
+      if (c.incidentId == trimmed) return true;
+    }
+    return false;
+  }
 
   @override
   void initState() {
     super.initState();
-    _sessionLoaded = _authSession.isLoaded;
+    // Keep _sessionLoaded false until _bootstrap finishes reading BOTH authSession
+    // and any persisted SQLite active_sos_session / covert sessions.
+    _sessionLoaded = false;
     ApiService.tokenProvider = () async => _authSession.accessToken;
     ApiService.onUnauthorized = _handleUnauthorized;
+    EmergencyPlatformService.listenForStudentPushEvents(
+      onResolveRequest: _handleNativeResolvePayload,
+      onSosClosed: _handleIncomingClosedSignal,
+    );
     unawaited(_bootstrap());
   }
 
@@ -87,10 +133,72 @@ class _AsapAppState extends State<AsapApp> {
     if (!_authSession.isLoaded) {
       await _authSession.load();
     }
+
+    ActiveSosSession? restoredPrimary;
+    List<ActiveSosSession> restoredCovertList = const [];
+    StudentPushResolveEvent? pendingResolve;
+    final bool canUseQueue = Platform.environment['FLUTTER_TEST'] != 'true' ||
+        widget.offlineQueue != null;
+    if (canUseQueue) {
+      try {
+        await _offlineQueue.init();
+        restoredPrimary = await _offlineQueue.getActiveSosSession(
+          sessionKey: 'PRIMARY',
+        );
+        restoredCovertList = await _offlineQueue.getCovertSosSessions();
+      } catch (_) {}
+    }
+
+    try {
+      final rawPending =
+          await EmergencyPlatformService.consumePendingResolveRequest()
+              .timeout(const Duration(seconds: 2), onTimeout: () => null);
+      if (rawPending != null) {
+        pendingResolve = StudentPushResolveEvent.tryParse({
+          'type': 'ASAP_RESOLVE_REQUEST',
+          ...rawPending,
+        });
+      }
+    } catch (_) {}
+
     if (!mounted) return;
     setState(() {
+      _restoredPrimarySession = restoredPrimary;
+      _covertSessionsByUser.clear();
+      for (final c in restoredCovertList) {
+        _covertSessionsByUser[c.userId] = c;
+      }
+      if (restoredPrimary != null) {
+        _isEmergencyFlowActive = true;
+        _isPrimaryStealthDuress = restoredPrimary.isDuress;
+        _primaryIncidentId = restoredPrimary.effectiveIncidentId;
+        _isPrimaryHoldingMic = true;
+        if (restoredPrimary.isDuress) {
+          pendingResolve = null;
+        }
+      } else {
+        _isPrimaryHoldingMic = false;
+      }
+      if (pendingResolve != null && _isCovertIncidentId(pendingResolve!.incidentId)) {
+        pendingResolve = null;
+      }
+      _pendingResolveEvent = pendingResolve;
+      _isPendingResolveConfirm = pendingResolve != null;
       _sessionLoaded = true;
     });
+
+    await _syncNativePushState(wakeScreen: pendingResolve != null);
+
+    if (_covertSessionsByUser.isNotEmpty && restoredPrimary == null) {
+      unawaited(_startOrSyncCovertBackgroundLoops());
+    } else if (_covertSessionsByUser.isNotEmpty) {
+      await EmergencyPlatformService.startForegroundService();
+      _ensureCovertPollTimerRunning();
+      unawaited(_tickCovertRunner());
+    }
+    if (_authSession.isAuthenticated) {
+      unawaited(_startStudentFcm());
+    }
     if (Platform.environment['FLUTTER_TEST'] != 'true' ||
         widget.httpClient != null) {
       unawaited(_warmBackend());
@@ -108,15 +216,117 @@ class _AsapAppState extends State<AsapApp> {
     }
   }
 
-  void _handleUnauthorized(String source) {
-    unawaited(_authSession.clearActiveToken());
-    // Emergency trigger, audio upload, and any active emergency flow stay in-place on 401
-    // so an active SOS or recording can never be aborted without PIN verification.
-    if (source == 'sos_trigger' ||
-        source == 'audio_upload' ||
-        _isEmergencyFlowActive) {
+  Future<void> _syncNativePushState({bool wakeScreen = false}) async {
+    final covertIds = <String>{
+      ..._covertSessionsByUser.values.map((s) => s.effectiveIncidentId),
+      ..._covertSessionsByUser.values.map((s) => s.localId),
+      ..._authSession.covertSessions.map((s) => s.incidentId),
+    }.where((id) => id.trim().isNotEmpty).toList();
+    final bool primaryMatchesCovert =
+        _primaryIncidentId != null && _isCovertIncidentId(_primaryIncidentId!);
+    final bool effectiveStealth = _isPrimaryStealthDuress ||
+        primaryMatchesCovert ||
+        (!_isEmergencyFlowActive && _hasCovertSessions);
+    await EmergencyPlatformService.syncStudentPushState(
+      loggedIn: _authSession.isAuthenticated,
+      activeSos: _isEmergencyFlowActive,
+      stealthDuress: effectiveStealth,
+      covertActive: _hasCovertSessions || _authSession.hasCovertSession,
+      pendingResolveConfirm: _isPendingResolveConfirm && !effectiveStealth,
+      activeIncidentId: _primaryIncidentId,
+      covertIncidentId: covertIds.isNotEmpty ? covertIds.first : null,
+      covertIncidentIds: covertIds,
+      wakeScreen: wakeScreen,
+    );
+  }
+
+  Future<void> _startStudentFcm() async {
+    final token = _authSession.accessToken;
+    final uid = _authSession.userId;
+    if (!_authSession.isAuthenticated || token == null || uid == null) {
       return;
     }
+    if (Platform.environment['FLUTTER_TEST'] == 'true' &&
+        widget.studentFcmService == null) {
+      return;
+    }
+    await _fcmService.start(
+      baseUrl: _authSession.baseUrl,
+      userId: uid,
+      authToken: token,
+      onResolveRequest: (event) {
+        if (!_authSession.isAuthenticated ||
+            _isPrimaryStealthDuress ||
+            _isCovertIncidentId(event.incidentId)) {
+          return;
+        }
+        _isPendingResolveConfirm = true;
+        _pendingResolveEvent = event;
+        unawaited(_syncNativePushState(wakeScreen: true));
+        if (!_pushResolveCtrl.isClosed) {
+          _pushResolveCtrl.add(event);
+        }
+      },
+      onSosClosed: (event) {
+        _handleIncomingClosedSignal(event.incidentId);
+      },
+    );
+  }
+
+  void _handleNativeResolvePayload(Map<String, String> payload) {
+    final event = StudentPushResolveEvent.tryParse({
+      'type': 'ASAP_RESOLVE_REQUEST',
+      ...payload,
+    });
+    if (event == null) return;
+    if (!_authSession.isAuthenticated ||
+        _isPrimaryStealthDuress ||
+        _isCovertIncidentId(event.incidentId)) {
+      return;
+    }
+    _isPendingResolveConfirm = true;
+    _pendingResolveEvent = event;
+    unawaited(_syncNativePushState(wakeScreen: true));
+    if (!_pushResolveCtrl.isClosed) {
+      _pushResolveCtrl.add(event);
+    }
+  }
+
+  void _handleIncomingClosedSignal(String incidentId) {
+    final trimmed = incidentId.trim();
+    if (!_pushClosedCtrl.isClosed && trimmed.isNotEmpty) {
+      _pushClosedCtrl.add(trimmed);
+    }
+    final matchingCovertUsers = <String>[];
+    if (trimmed.isNotEmpty) {
+      _covertSessionsByUser.forEach((uid, session) {
+        if (session.effectiveIncidentId == trimmed || session.localId == trimmed) {
+          matchingCovertUsers.add(uid);
+        }
+      });
+    } else if (!_isEmergencyFlowActive && _covertSessionsByUser.length == 1) {
+      matchingCovertUsers.add(_covertSessionsByUser.keys.first);
+    }
+    for (final uid in matchingCovertUsers) {
+      unawaited(_handleCovertClosedByServer(uid));
+    }
+  }
+
+  void _handleUnauthorized(String source) {
+    // Change 4: A 401 during an active or covert SOS must NEVER clear the saved
+    // session, clear tokens, or interrupt audio recording and offline sync.
+    final bool hasCovert = _hasCovertSessions || _authSession.hasCovertSession;
+    if (source == 'sos_trigger' ||
+        source == 'audio_upload' ||
+        source == 'sos_my_active' ||
+        source == 'offline_flush' ||
+        _isEmergencyFlowActive ||
+        hasCovert) {
+      return;
+    }
+    unawaited(_authSession.clearActiveToken());
+    unawaited(_fcmService.stop(unregisterFromBackend: false));
+    unawaited(_syncNativePushState());
     if (!mounted) return;
     _navigatorKey.currentState?.popUntil((route) => route.isFirst);
     setState(() {
@@ -124,6 +334,8 @@ class _AsapAppState extends State<AsapApp> {
       _emergencyGuestMode = false;
       _autoStartEmergencyCountdown = false;
       _isEmergencyFlowActive = false;
+      _isPrimaryStealthDuress = false;
+      _isPendingResolveConfirm = false;
     });
   }
 
@@ -135,6 +347,8 @@ class _AsapAppState extends State<AsapApp> {
       _emergencyGuestMode = false;
       _autoStartEmergencyCountdown = false;
     });
+    await _syncNativePushState();
+    unawaited(_startStudentFcm());
   }
 
   void _enterEmergencyGuestMode() {
@@ -145,14 +359,414 @@ class _AsapAppState extends State<AsapApp> {
   }
 
   Future<void> _handleLogout() async {
-    await _authSession.clearActiveToken();
+    // Change 2: Non-duress active SOS strictly blocks logout.
+    if (_isEmergencyFlowActive && !_isPrimaryStealthDuress) {
+      return;
+    }
+
+    final baseUrl = _authSession.baseUrl;
+    final token = _authSession.accessToken;
+    await _fcmService.stop(
+      unregisterFromBackend: true,
+      baseUrl: baseUrl,
+      authToken: token,
+    );
+    await _authSession.clearSavedSession(
+      preserveOfflinePinBundleForCovertUser: _hasCovertSessions,
+    );
+    try {
+      await _offlineQueue.clearActiveSosSession(sessionKey: 'PRIMARY');
+    } catch (_) {}
+    await EmergencyPlatformService.cancelResolveRequestNotification();
+    if (!_isEmergencyFlowActive && !_hasCovertSessions) {
+      await EmergencyPlatformService.stopForegroundService();
+    }
     if (!mounted) return;
+    _isPrimaryHoldingMic = false;
     setState(() {
       _sessionExpiredNotice = false;
       _emergencyGuestMode = false;
       _autoStartEmergencyCountdown = false;
       _isEmergencyFlowActive = false;
+      _isPrimaryStealthDuress = false;
+      _isPendingResolveConfirm = false;
+      _primaryIncidentId = null;
+      _restoredPrimarySession = null;
+      _pendingResolveEvent = null;
     });
+    await _syncNativePushState();
+    unawaited(_syncCovertMicArbitration());
+  }
+
+  Future<void> _handleDuressLogout({
+    required ActiveSosSession? sessionSnapshot,
+    required String baseUrl,
+  }) async {
+    final covertUid = _authSession.userId ??
+        _authSession.lastKnownUserId ??
+        sessionSnapshot?.userId;
+    final covertToken = _authSession.accessToken;
+    final covertIncidentId = sessionSnapshot?.effectiveIncidentId ??
+        _primaryIncidentId ??
+        'COVERT_PENDING';
+
+    if (covertUid != null && covertUid.trim().isNotEmpty) {
+      await _authSession.saveCovertDuressSession(
+        userId: covertUid,
+        incidentId: covertIncidentId,
+        baseUrl: baseUrl,
+        accessToken: covertToken,
+      );
+    }
+
+    try {
+      await _offlineQueue.movePrimarySosToCovert();
+    } catch (_) {}
+
+    ActiveSosSession? covertSession;
+    if (covertUid != null && covertUid.trim().isNotEmpty) {
+      try {
+        covertSession = await _offlineQueue.getActiveSosSession(
+          sessionKey: OfflineQueueService.covertSessionKey(covertUid),
+        );
+      } catch (_) {}
+    }
+    if (covertSession == null && sessionSnapshot != null) {
+      final ownerUid = covertUid ?? sessionSnapshot.userId;
+      covertSession = ActiveSosSession(
+        sessionKey: OfflineQueueService.covertSessionKey(ownerUid),
+        localId: sessionSnapshot.localId,
+        serverIncidentId: sessionSnapshot.serverIncidentId,
+        userId: ownerUid,
+        isDuress: true,
+        status: 'DURESS_ACTIVE',
+        baseUrl: baseUrl,
+        visualOtpCode: sessionSnapshot.visualOtpCode,
+        visualOtpColor: sessionSnapshot.visualOtpColor,
+        safeHavenName: sessionSnapshot.safeHavenName,
+        safeHavenDistanceM: sessionSnapshot.safeHavenDistanceM,
+        latitude: sessionSnapshot.latitude,
+        longitude: sessionSnapshot.longitude,
+        locationSource: sessionSnapshot.locationSource,
+        locationAgeSeconds: sessionSnapshot.locationAgeSeconds,
+        locationAccuracyM: sessionSnapshot.locationAccuracyM,
+        locationCapturedAt: sessionSnapshot.locationCapturedAt,
+        nextChunkIndex: sessionSnapshot.nextChunkIndex,
+        stealthFakeIdle: true,
+        createdAt: sessionSnapshot.createdAt,
+        updatedAt: DateTime.now().toUtc().toIso8601String(),
+      );
+      try {
+        await _offlineQueue.upsertActiveSosSession(covertSession);
+      } catch (_) {}
+    }
+
+    // Look identical to normal logout on device UI while keeping covert session
+    // and offline PIN data alive until explicit close signal arrives.
+    await _fcmService.stop(unregisterFromBackend: false);
+    await _authSession.clearSavedSession(
+      preserveOfflinePinBundleForCovertUser: true,
+    );
+    await EmergencyPlatformService.cancelResolveRequestNotification();
+
+    if (!mounted) return;
+    _isPrimaryHoldingMic = false;
+    setState(() {
+      if (covertSession != null) {
+        _covertSessionsByUser[covertSession.userId] = covertSession;
+      }
+      _sessionExpiredNotice = false;
+      _emergencyGuestMode = false;
+      _autoStartEmergencyCountdown = false;
+      _isEmergencyFlowActive = false;
+      _isPrimaryStealthDuress = false;
+      _isPendingResolveConfirm = false;
+      _primaryIncidentId = null;
+      _restoredPrimarySession = null;
+      _pendingResolveEvent = null;
+    });
+
+    await _syncNativePushState();
+    if (_covertSessionsByUser.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _covertSessionsByUser.isEmpty) return;
+        unawaited(_startOrSyncCovertBackgroundLoops());
+      });
+    }
+  }
+
+  void _ensureCovertPollTimerRunning() {
+    if (Platform.environment['FLUTTER_TEST'] != 'true' ||
+        widget.myActivePollInterval != null) {
+      if (_covertPollTimer == null || !_covertPollTimer!.isActive) {
+        _covertPollTimer = Timer.periodic(
+          widget.myActivePollInterval ?? const Duration(seconds: 5),
+          (_) => unawaited(_tickCovertRunner()),
+        );
+      }
+    }
+  }
+
+  Future<void> _pauseCovertAudioForForeground() async {
+    _isPrimaryHoldingMic = true;
+    final inFlightPause = _covertMicPauseFuture;
+    if (inFlightPause != null) {
+      await inFlightPause;
+      return;
+    }
+    final completer = Completer<void>();
+    _covertMicPauseFuture = completer.future;
+    try {
+      final audio = _covertAudioService;
+      _covertMicOwnerUserId = null;
+      await audio?.stop();
+    } finally {
+      _covertMicPauseFuture = null;
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+  }
+
+  Future<void> _syncCovertMicArbitration() async {
+    if (!mounted) return;
+    if (_isPrimaryHoldingMic) {
+      return;
+    }
+    if (_covertSessionsByUser.isEmpty) {
+      final audio = _covertAudioService;
+      _covertMicOwnerUserId = null;
+      await audio?.stop();
+      return;
+    }
+    final currentOwner = _covertMicOwnerUserId;
+    if (currentOwner != null &&
+        _covertSessionsByUser.containsKey(currentOwner) &&
+        _covertAudioService != null &&
+        _covertAudioService!.isRecording) {
+      return;
+    }
+    final nextSession = _covertSessionsByUser.values.first;
+    await _startCovertAudioFor(nextSession);
+  }
+
+  Future<void> _startCovertAudioFor(ActiveSosSession session) async {
+    if (!mounted || _isPrimaryHoldingMic) return;
+    final covertAuth = _authSession.getCovertSessionForUser(session.userId);
+    final covertUid = covertAuth?.userId ?? session.userId;
+    final covertToken = covertAuth?.accessToken;
+    final baseUrl = covertAuth?.baseUrl ?? session.baseUrl ?? _authSession.baseUrl;
+
+    _covertMicOwnerUserId = covertUid;
+    _covertAudioService ??= AudioEvidenceService(
+      offlineQueue: _offlineQueue,
+      recorder: widget.audioRecorder,
+      httpClient: widget.httpClient,
+      directoryProvider: widget.audioDirectoryProvider,
+      fileReader: widget.audioFileReader,
+      fileDeleter: widget.audioFileDeleter,
+    );
+
+    final String targetUserId = session.userId;
+    final String targetLocalId = session.localId;
+    await _covertAudioService!.start(
+      baseUrl: baseUrl,
+      incidentId: session.effectiveIncidentId,
+      localSosId: session.localId,
+      userId: covertUid,
+      authToken: covertToken,
+      initialChunkIndex: session.nextChunkIndex,
+      onStatusChanged: (_) {},
+      onChunkIndexAdvanced: (nextIdx) {
+        final existing = _covertSessionsByUser[targetUserId];
+        if (existing != null && existing.localId == targetLocalId) {
+          _covertSessionsByUser[targetUserId] = ActiveSosSession(
+            sessionKey: existing.sessionKey,
+            localId: existing.localId,
+            serverIncidentId: existing.serverIncidentId,
+            userId: existing.userId,
+            isDuress: existing.isDuress,
+            status: existing.status,
+            baseUrl: existing.baseUrl,
+            visualOtpCode: existing.visualOtpCode,
+            visualOtpColor: existing.visualOtpColor,
+            safeHavenName: existing.safeHavenName,
+            safeHavenDistanceM: existing.safeHavenDistanceM,
+            latitude: existing.latitude,
+            longitude: existing.longitude,
+            locationSource: existing.locationSource,
+            locationAgeSeconds: existing.locationAgeSeconds,
+            locationAccuracyM: existing.locationAccuracyM,
+            locationCapturedAt: existing.locationCapturedAt,
+            nextChunkIndex: nextIdx < 1 ? 1 : nextIdx,
+            stealthFakeIdle: existing.stealthFakeIdle,
+            createdAt: existing.createdAt,
+            updatedAt: DateTime.now().toUtc().toIso8601String(),
+          );
+        }
+        unawaited(
+          _offlineQueue.updateActiveSosNextChunkIndex(
+            existing?.effectiveIncidentId ?? targetLocalId,
+            nextIdx,
+          ),
+        );
+      },
+      onIncidentClosed: () {
+        unawaited(_handleCovertClosedByServer(targetUserId));
+      },
+    );
+  }
+
+  Future<void> _startOrSyncCovertBackgroundLoops() async {
+    if (!mounted || _covertSessionsByUser.isEmpty) return;
+    await _syncCovertMicArbitration();
+    await EmergencyPlatformService.startForegroundService();
+    await _syncNativePushState();
+    _ensureCovertPollTimerRunning();
+    unawaited(_tickCovertRunner());
+  }
+
+  Future<void> _tickCovertRunner() async {
+    if (_covertSessionsByUser.isEmpty || _isCovertPolling) return;
+    _isCovertPolling = true;
+    try {
+      final snapshots = List<ActiveSosSession>.from(_covertSessionsByUser.values);
+      for (final session in snapshots) {
+        final uid = session.userId;
+        if (!_covertSessionsByUser.containsKey(uid)) continue;
+
+        final covertAuth = _authSession.getCovertSessionForUser(uid);
+        final baseUrl =
+            covertAuth?.baseUrl ?? session.baseUrl ?? _authSession.baseUrl;
+        final covertToken = covertAuth?.accessToken;
+
+        if (covertToken != null && covertToken.isNotEmpty) {
+          await _offlineQueue.flushPending(
+            baseUrl: baseUrl,
+            currentUserId: uid,
+            authTokenOverride: covertToken,
+            client: widget.httpClient,
+            onSosSynced: (localId, syncedResult) {
+              final current = _covertSessionsByUser[uid];
+              if (current != null && localId == current.localId) {
+                if (_covertMicOwnerUserId == uid) {
+                  _covertAudioService?.updateSyncedIncidentId(
+                    syncedResult.incidentId,
+                  );
+                }
+                unawaited(
+                  _authSession.updateCovertIncidentId(
+                    syncedResult.incidentId,
+                    userId: uid,
+                  ),
+                );
+                _covertSessionsByUser[uid] = ActiveSosSession(
+                  sessionKey: current.sessionKey,
+                  localId: current.localId,
+                  serverIncidentId: syncedResult.incidentId,
+                  userId: current.userId,
+                  isDuress: true,
+                  status: 'DURESS_ACTIVE',
+                  baseUrl: baseUrl,
+                  visualOtpCode: syncedResult.visualOtpCode,
+                  visualOtpColor: syncedResult.visualOtpColor,
+                  safeHavenName: syncedResult.nearestHaven?.name,
+                  safeHavenDistanceM: syncedResult.nearestHaven?.distanceM,
+                  latitude: current.latitude,
+                  longitude: current.longitude,
+                  locationSource: current.locationSource,
+                  locationAgeSeconds: current.locationAgeSeconds,
+                  locationAccuracyM: current.locationAccuracyM,
+                  locationCapturedAt: current.locationCapturedAt,
+                  nextChunkIndex: current.nextChunkIndex,
+                  stealthFakeIdle: true,
+                  createdAt: current.createdAt,
+                  updatedAt: DateTime.now().toUtc().toIso8601String(),
+                );
+              }
+            },
+            onIncidentClosedByAudio: (_) {
+              unawaited(_handleCovertClosedByServer(uid));
+            },
+          );
+        }
+
+        final activeCovert = _covertSessionsByUser[uid];
+        if (activeCovert != null &&
+            covertToken != null &&
+            covertToken.isNotEmpty &&
+            !activeCovert.effectiveIncidentId.startsWith('OFFLINE_')) {
+          try {
+            final poll = await ApiService.fetchMyActiveSos(
+              baseUrl,
+              currentIncidentId: activeCovert.effectiveIncidentId,
+              authToken: covertToken,
+              client: widget.httpClient,
+            );
+            if (poll.explicitlyClosed &&
+                (poll.closedIncidentId == null ||
+                    poll.closedIncidentId == activeCovert.effectiveIncidentId)) {
+              await _handleCovertClosedByServer(uid);
+            }
+          } catch (_) {
+            // Transient failure or 401 never stops covert recording or clears state.
+          }
+        }
+      }
+    } catch (_) {
+      // Transient failure or 401 never stops covert recording or clears covert state.
+    } finally {
+      _isCovertPolling = false;
+    }
+  }
+
+  Future<void> _handleCovertClosedByServer(String userId) async {
+    final removed = _covertSessionsByUser.remove(userId);
+    final covertAuth = _authSession.getCovertSessionForUser(userId);
+    if (removed == null && covertAuth == null) return;
+
+    if (_covertMicOwnerUserId == userId) {
+      final audio = _covertAudioService;
+      _covertMicOwnerUserId = null;
+      await audio?.stop();
+    }
+
+    final covertBase = covertAuth?.baseUrl ?? removed?.baseUrl ?? _authSession.baseUrl;
+    final covertToken = covertAuth?.accessToken;
+    // Only clear device FCM token if no newer user has logged in and no other covert slot needs state.
+    if (!_authSession.isAuthenticated &&
+        _covertSessionsByUser.isEmpty &&
+        covertToken != null &&
+        covertToken.isNotEmpty) {
+      await _fcmService.stop(
+        unregisterFromBackend: true,
+        baseUrl: covertBase,
+        authToken: covertToken,
+      );
+    }
+
+    try {
+      await _offlineQueue.clearCovertSosSession(
+        userId: userId,
+        incidentId: removed?.effectiveIncidentId ?? covertAuth?.incidentId,
+      );
+    } catch (_) {}
+    await _authSession.clearCovertDuressSession(
+      userId: userId,
+      clearOfflinePinDataIfLoggedOut: true,
+    );
+
+    if (_covertSessionsByUser.isEmpty) {
+      _covertPollTimer?.cancel();
+      _covertPollTimer = null;
+      _covertMicOwnerUserId = null;
+      if (!_isEmergencyFlowActive) {
+        await EmergencyPlatformService.stopForegroundService();
+      }
+    } else if (!_isPrimaryHoldingMic) {
+      await _syncCovertMicArbitration();
+    }
+    await _syncNativePushState();
   }
 
   @override
@@ -160,11 +774,21 @@ class _AsapAppState extends State<AsapApp> {
     if (identical(ApiService.onUnauthorized, _handleUnauthorized)) {
       ApiService.onUnauthorized = null;
     }
+    _covertPollTimer?.cancel();
+    unawaited(_covertAudioService?.dispose());
+    unawaited(_pushResolveCtrl.close());
+    unawaited(_pushClosedCtrl.close());
+    if (identical(_offlineQueue, OfflineQueueService.instance)) {
+      unawaited(_offlineQueue.close());
+    }
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final bool shouldShowHome = _authSession.isAuthenticated ||
+        _emergencyGuestMode ||
+        _restoredPrimarySession != null;
     return MaterialApp(
       navigatorKey: _navigatorKey,
       title: 'ASAP Campus SOS',
@@ -182,7 +806,7 @@ class _AsapAppState extends State<AsapApp> {
                 child: CircularProgressIndicator(color: Color(0xFFFF3B30)),
               ),
             )
-          : (_authSession.isAuthenticated || _emergencyGuestMode)
+          : shouldShowHome
               ? SosHomeScreen(
                   authSession: _authSession,
                   deviceStatus: _deviceStatus,
@@ -197,9 +821,34 @@ class _AsapAppState extends State<AsapApp> {
                   smsFallbackPhone: widget.smsFallbackPhone,
                   myActivePollInterval: widget.myActivePollInterval,
                   autoStartCountdown: _autoStartEmergencyCountdown,
+                  restoredSession: _restoredPrimarySession,
+                  restoredResolveEvent: _pendingResolveEvent,
+                  pushResolveStream: _pushResolveCtrl.stream,
+                  pushClosedStream: _pushClosedCtrl.stream,
+                  hasActiveCovertSessions: () => _hasCovertSessions,
+                  onBeforePrimaryAudioStart: _pauseCovertAudioForForeground,
                   onEmergencyStateChanged: (active) {
                     _isEmergencyFlowActive = active;
                   },
+                  onPrimaryLifecycleChanged: ({
+                    required bool isActive,
+                    required bool isDuress,
+                    required bool pendingResolveConfirm,
+                    String? incidentId,
+                  }) {
+                    _isEmergencyFlowActive = isActive;
+                    _isPrimaryStealthDuress = isDuress;
+                    _isPendingResolveConfirm = pendingResolveConfirm;
+                    _primaryIncidentId = incidentId;
+                    if (!isActive) {
+                      _isPrimaryHoldingMic = false;
+                      unawaited(_syncCovertMicArbitration());
+                    }
+                    unawaited(
+                      _syncNativePushState(wakeScreen: pendingResolveConfirm),
+                    );
+                  },
+                  onDuressSignOutRequested: _handleDuressLogout,
                   onSignOutRequested: _handleLogout,
                 )
               : ValueListenableBuilder<OfflineQueueStatus>(
@@ -207,8 +856,10 @@ class _AsapAppState extends State<AsapApp> {
                   builder: (context, queueStatus, _) {
                     return LoginScreen(
                       initialBaseUrl: _authSession.baseUrl,
-                      pendingQueueCount: queueStatus.pendingSosCount +
-                          queueStatus.pendingAudioCount,
+                      pendingQueueCount: _hasCovertSessions
+                          ? 0
+                          : (queueStatus.pendingSosCount +
+                              queueStatus.pendingAudioCount),
                       sessionExpiredNotice: _sessionExpiredNotice,
                       httpClient: widget.httpClient,
                       onLoginSuccess: _handleLoginSuccess,
@@ -234,7 +885,23 @@ class SosHomeScreen extends StatefulWidget {
   final String? smsFallbackPhone;
   final Duration? myActivePollInterval;
   final bool autoStartCountdown;
+  final ActiveSosSession? restoredSession;
+  final StudentPushResolveEvent? restoredResolveEvent;
+  final Stream<StudentPushResolveEvent>? pushResolveStream;
+  final Stream<String>? pushClosedStream;
+  final bool Function()? hasActiveCovertSessions;
+  final Future<void> Function()? onBeforePrimaryAudioStart;
   final void Function(bool isActive)? onEmergencyStateChanged;
+  final void Function({
+    required bool isActive,
+    required bool isDuress,
+    required bool pendingResolveConfirm,
+    String? incidentId,
+  })? onPrimaryLifecycleChanged;
+  final Future<void> Function({
+    required ActiveSosSession? sessionSnapshot,
+    required String baseUrl,
+  })? onDuressSignOutRequested;
   final Future<void> Function()? onSignOutRequested;
 
   const SosHomeScreen({
@@ -252,7 +919,15 @@ class SosHomeScreen extends StatefulWidget {
     this.smsFallbackPhone,
     this.myActivePollInterval,
     this.autoStartCountdown = false,
+    this.restoredSession,
+    this.restoredResolveEvent,
+    this.pushResolveStream,
+    this.pushClosedStream,
+    this.hasActiveCovertSessions,
+    this.onBeforePrimaryAudioStart,
     this.onEmergencyStateChanged,
+    this.onPrimaryLifecycleChanged,
+    this.onDuressSignOutRequested,
     this.onSignOutRequested,
   });
 
@@ -283,9 +958,14 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   String? _activeClientSosId;
   SosTriggerResult? _activeResult;
   SosLocationFix? _lastLocation;
+  String? _activeCreatedAt;
+  int _nextChunkIndex = 1;
+  StreamSubscription<StudentPushResolveEvent>? _pushResolveSub;
+  StreamSubscription<String>? _pushClosedSub;
   late final AudioEvidenceService _audioService = AudioEvidenceService(
     offlineQueue: widget.offlineQueue,
     recorder: widget.audioRecorder,
+    httpClient: widget.httpClient,
     directoryProvider: widget.audioDirectoryProvider,
     fileReader: widget.audioFileReader,
     fileDeleter: widget.audioFileDeleter,
@@ -305,6 +985,15 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _campusName = widget.authSession.campusName;
+    if (widget.restoredSession != null) {
+      _applyRestoredPrimarySession(
+        widget.restoredSession!,
+        pendingResolve: widget.restoredResolveEvent,
+      );
+    }
+    _pushResolveSub = widget.pushResolveStream?.listen(_handlePushResolveEvent);
+    _pushClosedSub = widget.pushClosedStream?.listen(_handlePushClosedEvent);
+
     if (Platform.environment['FLUTTER_TEST'] != 'true' ||
         widget.offlineQueue.dbPathOverride != null) {
       unawaited(_initOfflineQueue());
@@ -312,12 +1001,211 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         widget.httpClient != null) {
       unawaited(_syncCampusConfig());
     }
-    if (widget.autoStartCountdown) {
+    if (widget.autoStartCountdown && widget.restoredSession == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _screenState == SosScreenState.idle) {
           _startCountdown();
         }
       });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant SosHomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.restoredSession != null &&
+        oldWidget.restoredSession == null &&
+        _screenState == SosScreenState.idle &&
+        !_isFakeIdleStealth &&
+        _activeResult == null) {
+      _applyRestoredPrimarySession(
+        widget.restoredSession!,
+        pendingResolve: widget.restoredResolveEvent,
+      );
+      setState(() {});
+    }
+  }
+
+  void _applyRestoredPrimarySession(
+    ActiveSosSession restored, {
+    StudentPushResolveEvent? pendingResolve,
+  }) {
+    _activeClientSosId = restored.localId;
+    _activeCreatedAt = restored.createdAt;
+    _nextChunkIndex = restored.nextChunkIndex < 1 ? 1 : restored.nextChunkIndex;
+    if (restored.baseUrl != null && restored.baseUrl!.trim().isNotEmpty) {
+      _urlController.text = restored.baseUrl!.trim();
+    }
+    if (restored.latitude != null ||
+        restored.longitude != null ||
+        restored.locationSource != SosLocationFix.sourceUnavailable) {
+      _lastLocation = SosLocationFix(
+        latitude: restored.latitude,
+        longitude: restored.longitude,
+        source: restored.locationSource,
+        accuracyM: restored.locationAccuracyM,
+        ageSeconds: restored.locationAgeSeconds,
+        capturedAt: restored.locationCapturedAt ?? restored.createdAt,
+      );
+    }
+    final NearestHaven? restoredHaven = (restored.safeHavenName != null &&
+            restored.safeHavenName!.trim().isNotEmpty)
+        ? NearestHaven(
+            id: 'RESTORED_HAVEN',
+            name: restored.safeHavenName!,
+            distanceM: restored.safeHavenDistanceM ?? 0.0,
+            latitude: restored.latitude ?? 0.0,
+            longitude: restored.longitude ?? 0.0,
+          )
+        : null;
+    final String effectiveId = restored.effectiveIncidentId;
+    final String effectiveStatus =
+        (restored.serverIncidentId != null &&
+                restored.serverIncidentId!.trim().isNotEmpty)
+            ? (restored.status == 'SENDING' ? 'ACTIVE' : restored.status)
+            : 'QUEUED_OFFLINE';
+    final String locStatus = (_lastLocation == null || _lastLocation!.isUnavailable)
+        ? 'unavailable'
+        : (_lastLocation!.source == SosLocationFix.sourceLastKnown
+            ? 'stale'
+            : 'live');
+    _activeResult = SosTriggerResult(
+      incidentId: effectiveId,
+      status: effectiveStatus,
+      visualOtpColor: restored.visualOtpColor ?? '#D29922',
+      visualOtpCode: restored.visualOtpCode ?? 'OFFLINE QUEUED',
+      nearestHaven: restoredHaven,
+      locationStatus: locStatus,
+      locationAgeSeconds: _lastLocation?.ageSeconds,
+    );
+    _isFakeIdleStealth = restored.isDuress;
+    _screenState = restored.isDuress ? SosScreenState.idle : SosScreenState.active;
+    _showCancelledBanner = false;
+
+    widget.onEmergencyStateChanged?.call(true);
+    widget.onPrimaryLifecycleChanged?.call(
+      isActive: true,
+      isDuress: restored.isDuress,
+      pendingResolveConfirm: !restored.isDuress && pendingResolve != null,
+      incidentId: effectiveId,
+    );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(
+        _startAudioAndForegroundService(
+          effectiveId,
+          localSosId: restored.localId,
+          userId: restored.userId,
+          initialChunkIndex: _nextChunkIndex,
+        ),
+      );
+      if (!restored.isDuress) {
+        if (!effectiveId.startsWith('OFFLINE_')) {
+          _startMyActivePoller();
+          unawaited(_pollMyActive());
+        }
+        if (pendingResolve != null) {
+          _handlePushResolveEvent(pendingResolve);
+        }
+      }
+    });
+  }
+
+  ActiveSosSession? _buildCurrentPrimarySnapshot({
+    required bool isDuress,
+    required String status,
+  }) {
+    final result = _activeResult;
+    final localId = _activeClientSosId ?? result?.incidentId;
+    if (localId == null || localId.trim().isEmpty) return null;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final serverId =
+        (result != null && !result.incidentId.startsWith('OFFLINE_'))
+            ? result.incidentId
+            : null;
+    final ownerId = widget.authSession.userId ??
+        widget.authSession.lastKnownUserId ??
+        widget.restoredSession?.userId ??
+        'GUEST';
+    return ActiveSosSession(
+      sessionKey: 'PRIMARY',
+      localId: localId,
+      serverIncidentId: serverId,
+      userId: ownerId,
+      isDuress: isDuress,
+      status: status,
+      baseUrl: _urlController.text,
+      visualOtpCode: result?.visualOtpCode,
+      visualOtpColor: result?.visualOtpColor,
+      safeHavenName: result?.nearestHaven?.name,
+      safeHavenDistanceM: result?.nearestHaven?.distanceM,
+      latitude: _lastLocation?.hasCoordinates == true
+          ? _lastLocation!.latitude
+          : null,
+      longitude: _lastLocation?.hasCoordinates == true
+          ? _lastLocation!.longitude
+          : null,
+      locationSource:
+          _lastLocation?.source ?? SosLocationFix.sourceUnavailable,
+      locationAgeSeconds: _lastLocation?.ageSeconds,
+      locationAccuracyM: _lastLocation?.accuracyM,
+      locationCapturedAt: _lastLocation?.capturedAt,
+      nextChunkIndex: _nextChunkIndex,
+      stealthFakeIdle: isDuress,
+      createdAt: _activeCreatedAt ?? nowIso,
+      updatedAt: nowIso,
+    );
+  }
+
+  void _handlePushResolveEvent(StudentPushResolveEvent event) {
+    if (!mounted || _isFakeIdleStealth || _screenState != SosScreenState.active) {
+      return;
+    }
+    final activeRes = _activeResult;
+    if (activeRes == null) return;
+    if (event.incidentId != activeRes.incidentId) {
+      unawaited(_pollMyActive());
+      return;
+    }
+
+    int remainingSeconds = 120;
+    if (event.expiresAt != null) {
+      final parsed = DateTime.tryParse(event.expiresAt!);
+      if (parsed != null) {
+        final diff = parsed.toUtc().difference(DateTime.now().toUtc()).inSeconds;
+        remainingSeconds = diff < 0 ? 0 : diff;
+      }
+    }
+    final reqKey = event.requestedAt ?? 'push:${event.incidentId}';
+    if (!_isResolveConfirmDialogOpen &&
+        !_isPinDialogOpen &&
+        _lastHandledResolveRequestedAt != reqKey) {
+      final resolveRequest = StudentResolveRequest(
+        status: 'pending',
+        requestedAt: event.requestedAt,
+        expiresAt: event.expiresAt,
+        remainingSeconds: remainingSeconds,
+      );
+      unawaited(
+        _showResolveConfirmDialog(
+          incidentId: activeRes.incidentId,
+          reqKey: reqKey,
+          resolveRequest: resolveRequest,
+        ),
+      );
+    }
+    unawaited(_pollMyActive());
+  }
+
+  void _handlePushClosedEvent(String closedIncidentId) {
+    if (!mounted) return;
+    final activeRes = _activeResult;
+    if (activeRes == null && !_isFakeIdleStealth) return;
+    if (closedIncidentId.isEmpty ||
+        closedIncidentId == activeRes?.incidentId ||
+        closedIncidentId == _activeClientSosId) {
+      unawaited(_handleExplicitClosedByServer());
     }
   }
 
@@ -331,7 +1219,8 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   Future<void> _initOfflineQueue() async {
     await widget.offlineQueue.startConnectivityMonitor(
       getBaseUrl: () => _urlController.text,
-      getCurrentUserId: () => widget.authSession.userId,
+      getCurrentUserId: () =>
+          widget.authSession.userId ?? widget.restoredSession?.userId,
       hasActiveToken: () => widget.authSession.isAuthenticated,
       onSosSynced: _handleOfflineSosSynced,
       onReconnected: () {
@@ -343,10 +1232,12 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       unawaited(
         widget.offlineQueue.flushPending(
           baseUrl: _urlController.text,
-          currentUserId: widget.authSession.userId,
+          currentUserId:
+              widget.authSession.userId ?? widget.restoredSession?.userId,
           hasActiveToken: widget.authSession.isAuthenticated,
           client: widget.httpClient,
           onSosSynced: _handleOfflineSosSynced,
+          onIncidentClosedByAudio: _handlePushClosedEvent,
         ),
       );
     }
@@ -378,10 +1269,16 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   void _handleOfflineSosSynced(String localId, SosTriggerResult syncedResult) {
     _audioService.updateSyncedIncidentId(syncedResult.incidentId);
     if (!mounted) return;
-    if (_activeResult?.incidentId == localId) {
+    if (_activeResult?.incidentId == localId || _activeClientSosId == localId) {
       setState(() {
         _activeResult = syncedResult;
       });
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: true,
+        isDuress: _isFakeIdleStealth,
+        pendingResolveConfirm: _isResolveConfirmDialogOpen,
+        incidentId: syncedResult.incidentId,
+      );
     }
     _startMyActivePoller();
     unawaited(_pollMyActive());
@@ -463,9 +1360,24 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       _isResolveConfirmDialogOpen = false;
       _isPinDialogOpen = false;
     }
+    final closingId = _activeResult?.incidentId ?? _activeClientSosId;
     await _audioService.stop();
-    await EmergencyPlatformService.stopForegroundService();
+    if (!(widget.hasActiveCovertSessions?.call() ?? false)) {
+      await EmergencyPlatformService.stopForegroundService();
+    }
+    await EmergencyPlatformService.cancelResolveRequestNotification();
+    try {
+      await widget.offlineQueue.clearActiveSosSession(
+        sessionKey: 'PRIMARY',
+        incidentId: closingId,
+      );
+    } catch (_) {}
     widget.onEmergencyStateChanged?.call(false);
+    widget.onPrimaryLifecycleChanged?.call(
+      isActive: false,
+      isDuress: false,
+      pendingResolveConfirm: false,
+    );
     if (!mounted) return;
     final wasStealth = _isFakeIdleStealth;
     setState(() {
@@ -476,6 +1388,8 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       _activeClientSosId = null;
       _activeResult = null;
       _lastLocation = null;
+      _activeCreatedAt = null;
+      _nextChunkIndex = 1;
       _audioState = const AudioEvidenceState();
       _cancelSlideValue = 0.0;
     });
@@ -550,12 +1464,10 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _pushResolveSub?.cancel();
+    _pushClosedSub?.cancel();
     _stopMyActivePoller();
-    widget.onEmergencyStateChanged?.call(false);
     _countdownTimer?.cancel();
-    if (identical(widget.offlineQueue, OfflineQueueService.instance)) {
-      unawaited(widget.offlineQueue.close());
-    }
     unawaited(_audioService.dispose());
     _urlController.dispose();
     super.dispose();
@@ -674,9 +1586,69 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     }
 
     final int? batteryLevel = await widget.deviceStatus.readBatteryLevel();
-    final String? queueOwnerId = widget.authSession.lastKnownUserId;
+    final String? queueOwnerId =
+        widget.authSession.userId ?? widget.authSession.lastKnownUserId;
+    final String sessionOwnerId = queueOwnerId ?? 'GUEST';
+    final String nowIso = DateTime.now().toUtc().toIso8601String();
     final String clientSosId =
         'OFFLINE_${DateTime.now().millisecondsSinceEpoch}_${math.Random().nextInt(999999).toString().padLeft(6, '0')}';
+
+    // Change 3: Persist active_sos_session & pending_sos BEFORE calling triggerSos
+    // so an OS kill during 'sending' still recovers without losing or duplicating SOS.
+    _activeCreatedAt = nowIso;
+    _nextChunkIndex = 1;
+    widget.offlineQueue.markLocalTriggerInFlight(clientSosId, true);
+    try {
+      await widget.offlineQueue.enqueuePendingSos(
+        localId: clientSosId,
+        userId: queueOwnerId,
+        latitude: loc.hasCoordinates ? loc.latitude : null,
+        longitude: loc.hasCoordinates ? loc.longitude : null,
+        locationSource: loc.source,
+        locationAgeSeconds: loc.ageSeconds,
+        locationAccuracyM: loc.accuracyM,
+        locationCapturedAt: loc.capturedAt,
+        batteryLevel: batteryLevel,
+        isDuress: false,
+        createdAt: nowIso,
+      );
+      await widget.offlineQueue.upsertActiveSosSession(
+        ActiveSosSession(
+          sessionKey: 'PRIMARY',
+          localId: clientSosId,
+          serverIncidentId: null,
+          userId: sessionOwnerId,
+          isDuress: false,
+          status: 'SENDING',
+          baseUrl: _urlController.text,
+          visualOtpCode: 'OFFLINE QUEUED',
+          visualOtpColor: '#D29922',
+          latitude: loc.hasCoordinates ? loc.latitude : null,
+          longitude: loc.hasCoordinates ? loc.longitude : null,
+          locationSource: loc.source,
+          locationAgeSeconds: loc.ageSeconds,
+          locationAccuracyM: loc.accuracyM,
+          locationCapturedAt: loc.capturedAt,
+          nextChunkIndex: 1,
+          stealthFakeIdle: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        ),
+      );
+    } catch (_) {}
+
+    if (mounted) {
+      setState(() {
+        _lastLocation = loc;
+        _activeClientSosId = clientSosId;
+      });
+    }
+    widget.onPrimaryLifecycleChanged?.call(
+      isActive: true,
+      isDuress: false,
+      pendingResolveConfirm: false,
+      incidentId: clientSosId,
+    );
 
     if (widget.authSession.isAuthenticated) {
       try {
@@ -692,6 +1664,24 @@ class _SosHomeScreenState extends State<SosHomeScreen>
           client: widget.httpClient,
         );
 
+        widget.offlineQueue.markLocalTriggerInFlight(clientSosId, false);
+        try {
+          await widget.offlineQueue.markLocalSosSynced(
+            clientSosId,
+            result.incidentId,
+            userId: queueOwnerId,
+          );
+          await widget.offlineQueue.updateActiveSosServerId(
+            localId: clientSosId,
+            serverIncidentId: result.incidentId,
+            visualOtpCode: result.visualOtpCode,
+            visualOtpColor: result.visualOtpColor,
+            safeHavenName: result.nearestHaven?.name,
+            safeHavenDistanceM: result.nearestHaven?.distanceM,
+            status: 'ACTIVE',
+          );
+        } catch (_) {}
+
         if (!mounted) return;
         HapticFeedback.vibrate();
 
@@ -702,10 +1692,19 @@ class _SosHomeScreenState extends State<SosHomeScreen>
           _screenState = SosScreenState.active;
         });
 
+        widget.onPrimaryLifecycleChanged?.call(
+          isActive: true,
+          isDuress: false,
+          pendingResolveConfirm: false,
+          incidentId: result.incidentId,
+        );
+
         unawaited(
           _startAudioAndForegroundService(
             result.incidentId,
-            userId: widget.authSession.userId,
+            localSosId: clientSosId,
+            userId: queueOwnerId,
+            initialChunkIndex: _nextChunkIndex,
           ),
         );
         _startMyActivePoller();
@@ -715,6 +1714,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         // fall through cleanly to SQLite queue + local SMS routing.
       }
     }
+    widget.offlineQueue.markLocalTriggerInFlight(clientSosId, false);
 
     NearestHaven? localHaven;
     if (loc.hasCoordinates) {
@@ -733,18 +1733,30 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     final String localId = clientSosId;
 
     try {
-      await widget.offlineQueue.enqueuePendingSos(
-        localId: localId,
-        userId: queueOwnerId,
-        latitude: loc.hasCoordinates ? loc.latitude : null,
-        longitude: loc.hasCoordinates ? loc.longitude : null,
-        locationSource: loc.source,
-        locationAgeSeconds: loc.ageSeconds,
-        locationAccuracyM: loc.accuracyM,
-        locationCapturedAt: loc.capturedAt,
-        batteryLevel: batteryLevel,
-        isDuress: false,
-        createdAt: DateTime.now().toUtc().toIso8601String(),
+      await widget.offlineQueue.upsertActiveSosSession(
+        ActiveSosSession(
+          sessionKey: 'PRIMARY',
+          localId: localId,
+          serverIncidentId: null,
+          userId: sessionOwnerId,
+          isDuress: false,
+          status: 'QUEUED_OFFLINE',
+          baseUrl: _urlController.text,
+          visualOtpCode: 'OFFLINE QUEUED',
+          visualOtpColor: '#D29922',
+          safeHavenName: localHaven?.name,
+          safeHavenDistanceM: localHaven?.distanceM,
+          latitude: loc.hasCoordinates ? loc.latitude : null,
+          longitude: loc.hasCoordinates ? loc.longitude : null,
+          locationSource: loc.source,
+          locationAgeSeconds: loc.ageSeconds,
+          locationAccuracyM: loc.accuracyM,
+          locationCapturedAt: loc.capturedAt,
+          nextChunkIndex: 1,
+          stealthFakeIdle: false,
+          createdAt: nowIso,
+          updatedAt: DateTime.now().toUtc().toIso8601String(),
+        ),
       );
     } catch (_) {}
 
@@ -780,6 +1792,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         localId,
         localSosId: localId,
         userId: queueOwnerId,
+        initialChunkIndex: _nextChunkIndex,
       ),
     );
   }
@@ -788,16 +1801,29 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     String incidentId, {
     String? localSosId,
     String? userId,
+    int initialChunkIndex = 1,
   }) async {
+    await widget.onBeforePrimaryAudioStart?.call();
     await _audioService.start(
       baseUrl: _urlController.text,
       incidentId: incidentId,
       localSosId: localSosId,
       userId: userId,
+      authToken: widget.authSession.accessToken,
+      initialChunkIndex: initialChunkIndex,
       onStatusChanged: (state) {
         if (mounted) {
           setState(() => _audioState = state);
         }
+      },
+      onChunkIndexAdvanced: (nextIdx) {
+        _nextChunkIndex = nextIdx;
+        unawaited(
+          widget.offlineQueue.updateActiveSosNextChunkIndex(
+            _activeResult?.incidentId ?? localSosId ?? incidentId,
+            nextIdx,
+          ),
+        );
       },
       onIncidentClosed: () {
         unawaited(_handleExplicitClosedByServer());
@@ -933,14 +1959,28 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         widget.offlineQueue.markLocalSosCancelled(result.incidentId);
       }
       await _audioService.stop();
-      await EmergencyPlatformService.stopForegroundService();
+      if (!(widget.hasActiveCovertSessions?.call() ?? false)) {
+        await EmergencyPlatformService.stopForegroundService();
+      }
       if (result.incidentId.startsWith('OFFLINE_')) {
         try {
           await widget.offlineQueue
               .cancelPendingSosAndDeleteAudio(result.incidentId);
         } catch (_) {}
       }
+      try {
+        await widget.offlineQueue.clearActiveSosSession(
+          sessionKey: 'PRIMARY',
+          incidentId: result.incidentId,
+        );
+      } catch (_) {}
+      await EmergencyPlatformService.cancelResolveRequestNotification();
       widget.onEmergencyStateChanged?.call(false);
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: false,
+        isDuress: false,
+        pendingResolveConfirm: false,
+      );
       if (!mounted) return;
       setState(() {
         _screenState = SosScreenState.idle;
@@ -950,6 +1990,8 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         _activeClientSosId = null;
         _activeResult = null;
         _lastLocation = null;
+        _activeCreatedAt = null;
+        _nextChunkIndex = 1;
         _audioState = const AudioEvidenceState();
         _cancelSlideValue = 0.0;
       });
@@ -978,6 +2020,22 @@ class _SosHomeScreenState extends State<SosHomeScreen>
           } catch (_) {}
         }
       }
+      final duressSnap = _buildCurrentPrimarySnapshot(
+        isDuress: true,
+        status: 'DURESS_ACTIVE',
+      );
+      if (duressSnap != null) {
+        try {
+          await widget.offlineQueue.upsertActiveSosSession(duressSnap);
+        } catch (_) {}
+      }
+      await EmergencyPlatformService.cancelResolveRequestNotification();
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: true,
+        isDuress: true,
+        pendingResolveConfirm: false,
+        incidentId: duressSnap?.effectiveIncidentId ?? result.incidentId,
+      );
       if (!mounted) return;
       // Duress PIN: identical calm idle screen while covert audio & Foreground Service continue!
       setState(() {
@@ -1003,6 +2061,12 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   }) async {
     if (_isResolveConfirmDialogOpen || !mounted) return;
     _isResolveConfirmDialogOpen = true;
+    widget.onPrimaryLifecycleChanged?.call(
+      isActive: true,
+      isDuress: _isFakeIdleStealth,
+      pendingResolveConfirm: !_isFakeIdleStealth,
+      incidentId: incidentId,
+    );
     ResolveRespondResult? respondRes;
     try {
       respondRes = await showDialog<ResolveRespondResult>(
@@ -1022,11 +2086,26 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       _isResolveConfirmDialogOpen = false;
     }
 
-    if (!mounted || respondRes == null) return;
+    await EmergencyPlatformService.cancelResolveRequestNotification();
+    if (!mounted || respondRes == null) {
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: _screenState == SosScreenState.active || _isFakeIdleStealth,
+        isDuress: _isFakeIdleStealth,
+        pendingResolveConfirm: false,
+        incidentId: incidentId,
+      );
+      return;
+    }
 
     _lastHandledResolveRequestedAt = reqKey;
 
     if (respondRes.isRejected) {
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: true,
+        isDuress: _isFakeIdleStealth,
+        pendingResolveConfirm: false,
+        incidentId: incidentId,
+      );
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -1042,8 +2121,21 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     if (respondRes.isStopAll) {
       _stopMyActivePoller();
       await _audioService.stop();
-      await EmergencyPlatformService.stopForegroundService();
+      if (!(widget.hasActiveCovertSessions?.call() ?? false)) {
+        await EmergencyPlatformService.stopForegroundService();
+      }
+      try {
+        await widget.offlineQueue.clearActiveSosSession(
+          sessionKey: 'PRIMARY',
+          incidentId: incidentId,
+        );
+      } catch (_) {}
       widget.onEmergencyStateChanged?.call(false);
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: false,
+        isDuress: false,
+        pendingResolveConfirm: false,
+      );
       if (!mounted) return;
       setState(() {
         _screenState = SosScreenState.idle;
@@ -1053,6 +2145,8 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         _activeClientSosId = null;
         _activeResult = null;
         _lastLocation = null;
+        _activeCreatedAt = null;
+        _nextChunkIndex = 1;
         _audioState = const AudioEvidenceState();
         _cancelSlideValue = 0.0;
       });
@@ -1069,6 +2163,22 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     if (respondRes.isDuressStealth) {
       // Identical screen & snackbar to a real confirm while covert recording & Foreground Service continue.
       _stopMyActivePoller();
+      final duressSnap = _buildCurrentPrimarySnapshot(
+        isDuress: true,
+        status: 'DURESS_ACTIVE',
+      );
+      if (duressSnap != null) {
+        try {
+          await widget.offlineQueue.upsertActiveSosSession(duressSnap);
+        } catch (_) {}
+      }
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: true,
+        isDuress: true,
+        pendingResolveConfirm: false,
+        incidentId: duressSnap?.effectiveIncidentId ?? incidentId,
+      );
+      if (!mounted) return;
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = true;
@@ -1154,7 +2264,23 @@ class _SosHomeScreenState extends State<SosHomeScreen>
                   : 'Back to Sign In',
               icon: const Icon(Icons.logout, size: 18),
               onPressed: () {
-                unawaited(widget.onSignOutRequested!.call());
+                if (_isFakeIdleStealth &&
+                    widget.onDuressSignOutRequested != null) {
+                  final snap = _buildCurrentPrimarySnapshot(
+                    isDuress: true,
+                    status: 'DURESS_ACTIVE',
+                  );
+                  unawaited(() async {
+                    _stopMyActivePoller();
+                    await _audioService.stop();
+                    await widget.onDuressSignOutRequested!(
+                      sessionSnapshot: snap,
+                      baseUrl: _urlController.text,
+                    );
+                  }());
+                } else {
+                  unawaited(widget.onSignOutRequested!.call());
+                }
               },
             ),
         ],

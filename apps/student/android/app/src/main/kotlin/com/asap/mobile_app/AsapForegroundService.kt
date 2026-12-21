@@ -32,15 +32,23 @@ class AsapForegroundService : Service() {
         acquireWakeLock()
 
         val notification = buildNeutralNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = computeAllowedForegroundServiceTypes()
-            if (fgsType != 0) {
-                startForeground(NOTIFICATION_ID, notification, fgsType)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val fgsType = computeAllowedForegroundServiceTypes()
+                if (fgsType != 0) {
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        } catch (e: SecurityException) {
+            stopSelfCleanly()
+            return START_NOT_STICKY
+        } catch (e: Exception) {
+            stopSelfCleanly()
+            return START_NOT_STICKY
         }
 
         return START_STICKY
@@ -150,14 +158,22 @@ class AsapForegroundService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, AsapForegroundService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {
+                // Ignore Android 12+ background FGS restrictions when not in foreground.
+            }
         }
 
         fun stop(context: Context) {
             val intent = Intent(context, AsapForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                // Ignore when service is not running in background.
+            }
         }
     }
 }

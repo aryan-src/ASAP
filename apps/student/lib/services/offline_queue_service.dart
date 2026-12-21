@@ -10,7 +10,111 @@ import 'package:sqflite/sqflite.dart';
 
 import 'package:asap_core/asap_core.dart';
 
-const int _offlineDbVersion = 4;
+const int _offlineDbVersion = 5;
+
+class ActiveSosSession {
+  final String sessionKey; // 'PRIMARY' or 'COVERT'
+  final String localId;
+  final String? serverIncidentId;
+  final String userId;
+  final bool isDuress;
+  final String status; // 'SENDING', 'ACTIVE', 'QUEUED_OFFLINE', 'DURESS_ACTIVE'
+  final String? baseUrl;
+  final String? visualOtpCode;
+  final String? visualOtpColor;
+  final String? safeHavenName;
+  final double? safeHavenDistanceM;
+  final double? latitude;
+  final double? longitude;
+  final String locationSource;
+  final int? locationAgeSeconds;
+  final double? locationAccuracyM;
+  final String? locationCapturedAt;
+  final int nextChunkIndex;
+  final bool stealthFakeIdle;
+  final String createdAt;
+  final String updatedAt;
+
+  const ActiveSosSession({
+    this.sessionKey = 'PRIMARY',
+    required this.localId,
+    this.serverIncidentId,
+    required this.userId,
+    this.isDuress = false,
+    required this.status,
+    this.baseUrl,
+    this.visualOtpCode,
+    this.visualOtpColor,
+    this.safeHavenName,
+    this.safeHavenDistanceM,
+    this.latitude,
+    this.longitude,
+    this.locationSource = SosLocationFix.sourceUnavailable,
+    this.locationAgeSeconds,
+    this.locationAccuracyM,
+    this.locationCapturedAt,
+    this.nextChunkIndex = 1,
+    this.stealthFakeIdle = false,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  String get effectiveIncidentId =>
+      (serverIncidentId != null && serverIncidentId!.trim().isNotEmpty)
+          ? serverIncidentId!.trim()
+          : localId;
+
+  Map<String, dynamic> toDbMap() => {
+        'session_key': sessionKey,
+        'local_id': localId,
+        'server_incident_id': serverIncidentId,
+        'user_id': userId,
+        'is_duress': isDuress ? 1 : 0,
+        'status': status,
+        'base_url': baseUrl,
+        'visual_otp_code': visualOtpCode,
+        'visual_otp_color': visualOtpColor,
+        'safe_haven_name': safeHavenName,
+        'safe_haven_distance_m': safeHavenDistanceM,
+        'latitude': latitude,
+        'longitude': longitude,
+        'location_source': locationSource,
+        'location_age_seconds': locationAgeSeconds,
+        'location_accuracy_m': locationAccuracyM,
+        'location_captured_at': locationCapturedAt,
+        'next_chunk_index': nextChunkIndex < 1 ? 1 : nextChunkIndex,
+        'stealth_fake_idle': stealthFakeIdle ? 1 : 0,
+        'created_at': createdAt,
+        'updated_at': updatedAt,
+      };
+
+  factory ActiveSosSession.fromDbMap(Map<String, dynamic> map) {
+    return ActiveSosSession(
+      sessionKey: map['session_key']?.toString() ?? 'PRIMARY',
+      localId: map['local_id']?.toString() ?? '',
+      serverIncidentId: map['server_incident_id']?.toString(),
+      userId: map['user_id']?.toString() ?? 'GUEST',
+      isDuress: ((map['is_duress'] as num?) ?? 0) == 1,
+      status: map['status']?.toString() ?? 'ACTIVE',
+      baseUrl: map['base_url']?.toString(),
+      visualOtpCode: map['visual_otp_code']?.toString(),
+      visualOtpColor: map['visual_otp_color']?.toString(),
+      safeHavenName: map['safe_haven_name']?.toString(),
+      safeHavenDistanceM: (map['safe_haven_distance_m'] as num?)?.toDouble(),
+      latitude: (map['latitude'] as num?)?.toDouble(),
+      longitude: (map['longitude'] as num?)?.toDouble(),
+      locationSource: map['location_source']?.toString() ??
+          SosLocationFix.sourceUnavailable,
+      locationAgeSeconds: (map['location_age_seconds'] as num?)?.toInt(),
+      locationAccuracyM: (map['location_accuracy_m'] as num?)?.toDouble(),
+      locationCapturedAt: map['location_captured_at']?.toString(),
+      nextChunkIndex: ((map['next_chunk_index'] as num?) ?? 1).toInt(),
+      stealthFakeIdle: ((map['stealth_fake_idle'] as num?) ?? 0) == 1,
+      createdAt: map['created_at']?.toString() ?? '',
+      updatedAt: map['updated_at']?.toString() ?? '',
+    );
+  }
+}
 
 class OfflineQueueStatus {
   final int pendingSosCount;
@@ -51,6 +155,7 @@ class OfflineQueueService {
 
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   final Map<String, String> _syncedLocalToServerIds = {};
+  final Set<String> _pausedForTriggerLocalIds = {};
   final Set<String> _pausedForCancelLocalIds = {};
   final Set<String> _cancelledLocalIds = {};
   String? _inFlightTriggerLocalId;
@@ -128,6 +233,8 @@ class OfflineQueueService {
             created_at TEXT NOT NULL
           )
         ''');
+
+        await _createActiveSosSessionTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -248,10 +355,244 @@ class OfflineQueueService {
             )
           ''');
         }
+        if (oldVersion < 5) {
+          await _createActiveSosSessionTable(db);
+        }
       },
     );
 
     return _db!;
+  }
+
+  static Future<void> _createActiveSosSessionTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS active_sos_session (
+        session_key TEXT PRIMARY KEY,
+        local_id TEXT NOT NULL,
+        server_incident_id TEXT,
+        user_id TEXT NOT NULL,
+        is_duress INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        base_url TEXT,
+        visual_otp_code TEXT,
+        visual_otp_color TEXT,
+        safe_haven_name TEXT,
+        safe_haven_distance_m REAL,
+        latitude REAL,
+        longitude REAL,
+        location_source TEXT NOT NULL DEFAULT 'unavailable',
+        location_age_seconds INTEGER,
+        location_accuracy_m REAL,
+        location_captured_at TEXT,
+        next_chunk_index INTEGER NOT NULL DEFAULT 1,
+        stealth_fake_idle INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  void markLocalTriggerInFlight(String localId, bool inFlight) {
+    if (inFlight) {
+      _pausedForTriggerLocalIds.add(localId);
+    } else {
+      _pausedForTriggerLocalIds.remove(localId);
+    }
+  }
+
+  Future<void> upsertActiveSosSession(ActiveSosSession session) async {
+    final db = await _database();
+    await db.insert(
+      'active_sos_session',
+      session.toDbMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  static String covertSessionKey(String userId) {
+    final cleaned = userId.trim();
+    return cleaned.isEmpty ? 'COVERT' : 'COVERT:$cleaned';
+  }
+
+  static bool isCovertSessionKey(String sessionKey) =>
+      sessionKey == 'COVERT' || sessionKey.startsWith('COVERT:');
+
+  Future<ActiveSosSession?> getActiveSosSession({
+    String sessionKey = 'PRIMARY',
+  }) async {
+    final db = await _database();
+    final rows = await db.query(
+      'active_sos_session',
+      where: 'session_key = ?',
+      whereArgs: [sessionKey],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) {
+      return ActiveSosSession.fromDbMap(rows.first);
+    }
+    if (sessionKey == 'COVERT') {
+      final coverts = await getCovertSosSessions();
+      return coverts.isNotEmpty ? coverts.first : null;
+    }
+    return null;
+  }
+
+  Future<List<ActiveSosSession>> getCovertSosSessions() async {
+    final db = await _database();
+    final rows = await db.query(
+      'active_sos_session',
+      where: "session_key = 'COVERT' OR session_key LIKE 'COVERT:%'",
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(ActiveSosSession.fromDbMap).toList();
+  }
+
+  Future<ActiveSosSession?> getLatestRecoverableSession() async {
+    final primary = await getActiveSosSession(sessionKey: 'PRIMARY');
+    if (primary != null) return primary;
+    final covert = await getCovertSosSessions();
+    return covert.isNotEmpty ? covert.first : null;
+  }
+
+  Future<void> updateActiveSosServerId({
+    required String localId,
+    required String serverIncidentId,
+    String? visualOtpCode,
+    String? visualOtpColor,
+    String? safeHavenName,
+    double? safeHavenDistanceM,
+    String? status,
+  }) async {
+    final db = await _database();
+    final values = <String, Object?>{
+      'server_incident_id': serverIncidentId,
+      'updated_at': _nowProvider().toIso8601String(),
+    };
+    if (visualOtpCode != null) values['visual_otp_code'] = visualOtpCode;
+    if (visualOtpColor != null) values['visual_otp_color'] = visualOtpColor;
+    if (safeHavenName != null) values['safe_haven_name'] = safeHavenName;
+    if (safeHavenDistanceM != null) {
+      values['safe_haven_distance_m'] = safeHavenDistanceM;
+    }
+    if (status != null) values['status'] = status;
+    await db.update(
+      'active_sos_session',
+      values,
+      where: 'local_id = ? OR server_incident_id = ?',
+      whereArgs: [localId, serverIncidentId],
+    );
+  }
+
+  Future<void> updateActiveSosNextChunkIndex(
+    String targetId,
+    int nextChunkIndex,
+  ) async {
+    final db = await _database();
+    final safeChunk = nextChunkIndex < 1 ? 1 : nextChunkIndex;
+    await db.update(
+      'active_sos_session',
+      {
+        'next_chunk_index': safeChunk,
+        'updated_at': _nowProvider().toIso8601String(),
+      },
+      where: 'local_id = ? OR server_incident_id = ?',
+      whereArgs: [targetId, targetId],
+    );
+  }
+
+  Future<void> movePrimarySosToCovert() async {
+    final db = await _database();
+    final primary = await getActiveSosSession(sessionKey: 'PRIMARY');
+    if (primary == null) return;
+    final covertKey = covertSessionKey(primary.userId);
+    await db.transaction((txn) async {
+      await txn.delete(
+        'active_sos_session',
+        where: "session_key = ? OR (session_key = 'COVERT' AND user_id = ?)",
+        whereArgs: [covertKey, primary.userId],
+      );
+      await txn.update(
+        'active_sos_session',
+        {
+          'session_key': covertKey,
+          'is_duress': 1,
+          'stealth_fake_idle': 1,
+          'status': 'DURESS_ACTIVE',
+          'updated_at': _nowProvider().toIso8601String(),
+        },
+        where: 'session_key = ?',
+        whereArgs: ['PRIMARY'],
+      );
+    });
+  }
+
+  Future<void> clearCovertSosSession({
+    String? userId,
+    String? incidentId,
+  }) async {
+    final db = await _database();
+    final cleanedUid = userId?.trim() ?? '';
+    final cleanedInc = incidentId?.trim() ?? '';
+    if (cleanedUid.isNotEmpty) {
+      final covertKey = covertSessionKey(cleanedUid);
+      if (cleanedInc.isNotEmpty) {
+        await db.delete(
+          'active_sos_session',
+          where:
+              "(session_key = ? OR (session_key = 'COVERT' AND user_id = ?)) AND (local_id = ? OR server_incident_id = ?)",
+          whereArgs: [covertKey, cleanedUid, cleanedInc, cleanedInc],
+        );
+      } else {
+        await db.delete(
+          'active_sos_session',
+          where: "session_key = ? OR (session_key = 'COVERT' AND user_id = ?)",
+          whereArgs: [covertKey, cleanedUid],
+        );
+      }
+      return;
+    }
+    if (cleanedInc.isNotEmpty) {
+      await db.delete(
+        'active_sos_session',
+        where:
+            "(session_key = 'COVERT' OR session_key LIKE 'COVERT:%') AND (local_id = ? OR server_incident_id = ?)",
+        whereArgs: [cleanedInc, cleanedInc],
+      );
+      return;
+    }
+    await db.delete(
+      'active_sos_session',
+      where: "session_key = 'COVERT' OR session_key LIKE 'COVERT:%'",
+    );
+  }
+
+  Future<void> clearActiveSosSession({
+    String sessionKey = 'PRIMARY',
+    String? incidentId,
+  }) async {
+    final db = await _database();
+    if (sessionKey == 'COVERT') {
+      await clearCovertSosSession(incidentId: incidentId);
+      return;
+    }
+    if (incidentId != null && incidentId.trim().isNotEmpty) {
+      await db.delete(
+        'active_sos_session',
+        where: 'session_key = ? AND (local_id = ? OR server_incident_id = ?)',
+        whereArgs: [sessionKey, incidentId.trim(), incidentId.trim()],
+      );
+    } else {
+      await db.delete(
+        'active_sos_session',
+        where: 'session_key = ?',
+        whereArgs: [sessionKey],
+      );
+    }
+  }
+
+  Future<void> clearAllActiveSosSessions() async {
+    final db = await _database();
+    await db.delete('active_sos_session');
   }
 
   Future<void> init() async {
@@ -354,6 +695,15 @@ class OfflineQueueService {
     _syncedLocalToServerIds[localId] = serverIncidentId;
     final db = await _database();
     final batch = db.batch();
+    batch.update(
+      'active_sos_session',
+      {
+        'server_incident_id': serverIncidentId,
+        'updated_at': _nowProvider().toIso8601String(),
+      },
+      where: 'local_id = ?',
+      whereArgs: [localId],
+    );
     if (userId != null && userId.trim().isNotEmpty) {
       batch.update(
         'pending_audio',
@@ -643,11 +993,17 @@ class OfflineQueueService {
     required String baseUrl,
     String? currentUserId,
     bool hasActiveToken = true,
+    String? authTokenOverride,
     http.Client? client,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
+    void Function(String incidentId)? onIncidentClosedByAudio,
   }) async {
     final normalizedUserId = currentUserId?.trim() ?? '';
-    if (normalizedUserId.isEmpty || !hasActiveToken) {
+    final effectiveAuth =
+        (authTokenOverride != null && authTokenOverride.trim().isNotEmpty)
+            ? authTokenOverride.trim()
+            : null;
+    if (normalizedUserId.isEmpty || (!hasActiveToken && effectiveAuth == null)) {
       await _refreshStatus();
       return 0;
     }
@@ -660,9 +1016,8 @@ class OfflineQueueService {
     try {
       final db = await _database();
 
-      // 1. Flush queued SOS triggers ONLY for the currently authenticated student.
-      // Rows with NULL user_id (triggered before any login) or belonging to a different
-      // student are left untouched in SQLite and never reassigned.
+      // 1. Flush queued SOS triggers ONLY for the specified student.
+      // Rows with NULL user_id or belonging to a different student are untouched.
       final pendingSosRows = await db.query(
         'pending_sos',
         where: 'server_incident_id IS NULL AND user_id = ?',
@@ -671,7 +1026,8 @@ class OfflineQueueService {
 
       for (final row in pendingSosRows) {
         final localId = row['local_id'] as String;
-        if (_pausedForCancelLocalIds.contains(localId) ||
+        if (_pausedForTriggerLocalIds.contains(localId) ||
+            _pausedForCancelLocalIds.contains(localId) ||
             _cancelledLocalIds.contains(localId)) {
           continue;
         }
@@ -701,6 +1057,7 @@ class OfflineQueueService {
             }
           }
 
+          final isDuressRow = ((row['is_duress'] as num?) ?? 0) == 1;
           final result = await ApiService.triggerSos(
             rawBaseUrl: baseUrl,
             clientSosId: localId,
@@ -711,7 +1068,8 @@ class OfflineQueueService {
             locationAgeSeconds: rowHasCoords ? resolvedAge : null,
             batteryLevel: rawBattery?.toInt(),
             timestamp: row['created_at'] as String?,
-            isDuress: ((row['is_duress'] as num?) ?? 0) == 1,
+            isDuress: isDuressRow,
+            authToken: effectiveAuth,
             client: client,
           );
 
@@ -722,6 +1080,20 @@ class OfflineQueueService {
             'pending_audio',
             {'incident_id': result.incidentId},
             where: 'local_sos_id = ? AND user_id = ?',
+            whereArgs: [localId, normalizedUserId],
+          );
+          batch.update(
+            'active_sos_session',
+            {
+              'server_incident_id': result.incidentId,
+              'visual_otp_code': result.visualOtpCode,
+              'visual_otp_color': result.visualOtpColor,
+              'safe_haven_name': result.nearestHaven?.name,
+              'safe_haven_distance_m': result.nearestHaven?.distanceM,
+              'status': isDuressRow ? 'DURESS_ACTIVE' : 'ACTIVE',
+              'updated_at': _nowProvider().toIso8601String(),
+            },
+            where: 'local_id = ? AND user_id = ?',
             whereArgs: [localId, normalizedUserId],
           );
           batch.delete(
@@ -783,6 +1155,7 @@ class OfflineQueueService {
             chunkIndex: chunkIndex,
             sha256Hash: sha256Hash,
             recordedAt: recordedAt,
+            authToken: effectiveAuth,
             client: client,
           );
 
@@ -796,6 +1169,9 @@ class OfflineQueueService {
               if (await file.exists()) await file.delete();
             } catch (_) {}
             syncedCount++;
+          }
+          if (uploadRes.incidentClosed) {
+            onIncidentClosedByAudio?.call(incidentId);
           }
         } catch (_) {
           // Keep file & SQLite row intact for next reconnect/re-login retry
@@ -858,6 +1234,7 @@ class OfflineQueueService {
               incidentId: targetInc,
               decision: 'confirm',
               offlineProof: proof,
+              authToken: effectiveAuth,
               client: client,
             );
           } else if (serverIncidentId != null &&
@@ -867,6 +1244,7 @@ class OfflineQueueService {
               baseUrl: baseUrl,
               incidentId: serverIncidentId,
               offlineProof: proof,
+              authToken: effectiveAuth,
               client: client,
             );
           } else {
@@ -878,6 +1256,7 @@ class OfflineQueueService {
               baseUrl: baseUrl,
               clientSosId: targetClientId,
               offlineProof: proof,
+              authToken: effectiveAuth,
               client: client,
             );
           }
@@ -930,6 +1309,12 @@ class OfflineQueueService {
   Future<List<Map<String, dynamic>>> debugDumpPendingCancels() async {
     final db = await _database();
     return db.query('pending_cancels', orderBy: 'created_at ASC');
+  }
+
+  @visibleForTesting
+  Future<List<Map<String, dynamic>>> debugDumpActiveSosSessions() async {
+    final db = await _database();
+    return db.query('active_sos_session', orderBy: 'session_key ASC');
   }
 
   Future<void> _refreshStatus() async {
