@@ -8,7 +8,7 @@
 
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
-| **Mobile App** | Flutter (Android), Kotlin (`AsapForegroundService`, `AsapAlarmHelper`, `AsapFirebaseMessagingService`), SQLite (`sqflite`) | 5s haptic countdown, slide-to-cancel, rolling 30s `.m4a` SHA-256 chunks, Duress stealth mode, offline Haversine routing, SQLite queue + `sms:` composer, Full-Screen Visual OTP, Guard lock-screen alarm |
+| **Mobile Apps** | Flutter (Android), Kotlin (`AsapForegroundService`, `GuardAlarmForegroundService`, `AsapGuardMessagingService`), SQLite (`sqflite`) | **Student app (`apps/student`)**: 5s countdown, hidden PIN cancel & Duress stealth mode, rolling 30s `.m4a` SHA-256 chunks, offline Haversine routing, SQLite queue + `sms:` composer, Full-Screen Visual OTP.<br>**Guard app (`apps/guard`)**: responder login, locked-screen `STREAM_ALARM` wakeup via FCM, setup checks, live incident map, signed-URL audio playback, and lifecycle controls |
 | **Backend API** | FastAPI + Uvicorn (`backend/main.py`) | Incident lifecycle, per-campus Redis GEO Safe Haven matching, SHA-256 audio verification, scoped FCM push dispatch, and static serving of `/dashboard` |
 | **Geospatial Cache** | Upstash Redis GEO (`sanctuaries:<campus_id>`) + per-campus Haversine fallback | Sub-10ms nearest Safe Haven lookup scoped by campus radius (`radius_m` / `min_radius_m`) |
 | **Database & Storage** | Supabase PostgreSQL + private `sos-audio` Storage bucket | Persistent campuses, incidents, users, sanctuaries, object paths + 10-minute signed audio URLs, and responder FCM tokens |
@@ -22,6 +22,7 @@
 ```text
 safe/
 ├── API_CONTRACT.md           # Authoritative REST schemas & auth contract
+├── CONTRIBUTING.md           # Contributor setup, testing, Firebase & security rules
 ├── render.yaml               # Render.com Blueprint config for FastAPI + /dashboard
 ├── Procfile                  # Process command for PaaS web hosting
 ├── backend/
@@ -29,23 +30,36 @@ safe/
 │   ├── auth.py               # Argon2id hashing, HS256 JWT auth (with campus_id), rate limiter
 │   ├── db.py                 # Supabase client + synthetic mock-only fixture store
 │   ├── redis_geo.py          # Per-campus Upstash Redis GEO + Haversine fallback
+│   ├── geo_math.py           # Pure-Python Haversine Safe Haven fallback
 │   ├── fcm_service.py        # Firebase Admin SDK push wake (JSON/Base64 or file)
+│   ├── observability.py      # Sentry SDK integration with strict PII scrubbing
+│   ├── schemas.py            # Pydantic request/response models
 │   ├── env_loader.py         # Loads backend/.env locally or host env vars in cloud
-│   ├── schema.sql            # Supabase Postgres tables (campuses, users, sanctuaries, incidents)
-│   ├── data/campuses/        # Campus & Safe Haven JSON source files (demo.json, lpu.json)
-│   ├── migrations/           # Idempotent SQL migrations (001_auth, 002_private_audio, 003_campus)
-│   ├── scripts/              # Module scripts (python -m backend.scripts.seed_campus / seed_users)
+│   ├── schema.sql            # Supabase Postgres schema (campuses, users, sanctuaries, incidents, incident_events, audio_evidence)
+│   ├── data/campuses/        # Campus & Safe Haven JSON source files (demo.json, lpu.json, pw_lko_demo.example.json)
+│   ├── migrations/           # Idempotent SQL migrations (001_auth .. 005_lifecycle)
+│   ├── scripts/              # Module scripts (seed_campus, seed_users, sentry_check)
 │   ├── requirements.txt      # Python dependencies
 │   └── tests/                # Isolated pytest suite
 ├── apps/
 │   ├── student/
-│   │   ├── lib/main.dart         # Student SOS UI (with temporary Guard / Haven toggle)
-│   │   ├── lib/services/         # audio_evidence_service, location_service,
-│   │   │                         # fcm_client_service, offline_queue_service,
-│   │   │                         # emergency_platform_service
-│   │   └── android/app/src/main/ # AndroidManifest, AsapAlarmHelper, AsapForegroundService,
-│   │                             # AsapFirebaseMessagingService, MainActivity
-│   └── guard/                    # Guard Flutter app scaffold (ASAP Guard)
+│   │   ├── lib/main.dart         # Student SOS UI (countdown, stealth duress, offline queue)
+│   │   ├── lib/screens/          # Student login screen (login_screen.dart)
+│   │   ├── lib/services/         # audio_evidence_service, auth_session_service,
+│   │   │                         # device_status_service, emergency_platform_service,
+│   │   │                         # fcm_client_service, location_service, offline_queue_service
+│   │   └── android/app/src/main/ # AndroidManifest, AsapForegroundService,
+│   │                             # AsapAlarmHelper, AsapFirebaseMessagingService, MainActivity
+│   └── guard/
+│       ├── lib/main.dart         # ASAP Guard responder app entry point
+│       ├── lib/screens/          # guard_login_screen, guard_setup_check_screen,
+│       │                         # guard_incidents_screen, guard_incident_detail_screen,
+│       │                         # guard_alarm_screen
+│       ├── lib/services/         # guard_app_controller, guard_alarm_platform,
+│       │                         # guard_fcm_service, guard_incident_poller,
+│       │                         # guard_audio_controller, guard_session_service
+│       └── android/app/src/main/ # AndroidManifest, GuardAlarmForegroundService,
+│                                 # AsapGuardMessagingService, MainActivity
 ├── packages/
 │   └── asap_core/                # Shared Dart models, ApiService, and LocalGeoMath
 └── web/
@@ -78,7 +92,7 @@ All cloud integrations run cleanly against synthetic in-memory fixtures ONLY whe
 | `FIREBASE_CREDENTIALS_PATH` | Optional (Local) | Local path to `firebase-service-account.json` (git-ignored) if not using `FIREBASE_CREDENTIALS_JSON`. |
 | `ASAP_USE_LOCAL_MOCK` | Tests only | Set to `1` in automated tests to guarantee zero external network calls (`Test Campus (mock)` fixture). |
 
-> **Firebase Android Note:** `apps/student/android/app/google-services.json` is intentionally git-ignored. Place your Firebase Android config there before building the Android APK locally.
+> **Firebase Android Note:** `apps/student/android/app/google-services.json` and `apps/guard/android/app/google-services.json` are intentionally git-ignored. Place your Firebase Android configs there before building the Android APKs locally (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 ---
 
@@ -107,29 +121,35 @@ ASAP_USE_LOCAL_MOCK=1 ASAP_MOCK_SEED_USERS=1 uvicorn backend.main:app --reload -
 
 This loads the synthetic `"Test Campus (mock)"` fixture and creates temporary in-memory `ADM_01`, `GRD_01`, and `STU_101` accounts at startup, printing their randomly generated one-time passwords and PINs to stdout once. The server refuses to start if `ASAP_MOCK_SEED_USERS=1` is set without `ASAP_USE_LOCAL_MOCK=1`.
 
-### 2. Run / Build the Android App
+### 2. Run / Build the Dart Package & Android Apps
+
 ```bash
+# Shared core package
+cd packages/asap_core && dart pub get && dart analyze && dart test
+
+# Student app (apps/student)
 cd apps/student
-flutter pub get
-flutter analyze
-flutter test
-
-# Run on connected emulator or USB phone
-flutter run
-
-# Build shareable APK
+flutter pub get && flutter analyze && flutter test
+flutter run --dart-define=ASAP_API_BASE_URL=http://10.0.2.2:8000
 flutter build apk --debug
 # Output: apps/student/build/app/outputs/flutter-apk/app-debug.apk
+
+# Guard app (apps/guard)
+cd apps/guard
+flutter pub get && flutter analyze && flutter test
+flutter run --dart-define=ASAP_API_BASE_URL=http://10.0.2.2:8000
+flutter build apk --debug
+# Output: apps/guard/build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-* **Default Emulator Backend URL:** `http://10.0.2.2:8000`
-* **Cloud Render URL:** `https://<your-service>.onrender.com` (enter in the top URL field and tap **Test Connection**)
+* **Local Emulator Backend URL:** pass `--dart-define=ASAP_API_BASE_URL=http://10.0.2.2:8000` (or enter `http://10.0.2.2:8000` in the server URL field on the login screen)
+* **Cloud Render URL:** `https://<your-service>.onrender.com` (default when `ASAP_API_BASE_URL` is omitted)
 
 ---
 
 ## Cloud Deploy on Render.com (Singapore)
 
-1. Push this repository to GitHub (confirm `backend/.env`, `backend/data/campuses/pw_lko_demo.json`, `backend/firebase-service-account.json`, and `apps/student/android/app/google-services.json` do **not** appear in `git status`).
+1. Push this repository to GitHub (confirm `backend/.env`, `backend/data/campuses/pw_lko_demo.json`, `backend/firebase-service-account.json`, `apps/student/android/app/google-services.json`, and `apps/guard/android/app/google-services.json` do **not** appear in `git status`).
 2. In the [Render Dashboard](https://dashboard.render.com), click **New + -> Blueprint** and select your repo. `render.yaml` configures:
    - `region: singapore` (closest Render region to India)
    - `plan: free` by default (switch to `starter`, ~\$7/month always-on, for a real campus pilot to eliminate the Free tier's 15-minute idle spin-down and 30–60s cold starts)
@@ -155,7 +175,7 @@ Public `tile.openstreetmap.org` servers are not meant for production apps and bl
 
 ## Provisioning Campuses, Users & Live Demo Flow
 
-Run all database migrations (`backend/migrations/001_auth.sql`, `002_private_audio.sql`, `003_campus.sql`) in Supabase first, then seed campuses and users from the repository root using module syntax:
+Run all database migrations (`backend/migrations/001_auth.sql` through `005_lifecycle.sql`, or `backend/schema.sql` + `service_role` grants on a fresh database) in Supabase first, then seed campuses and users from the repository root using module syntax:
 
 ```bash
 # 1. Fill real coordinates & phone numbers in backend/data/campuses/<campus>.json, then seed:
