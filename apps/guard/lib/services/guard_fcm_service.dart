@@ -242,6 +242,14 @@ class GuardFcmService {
   Stream<GuardPushRegistrationState> get onRegistrationStateChanged =>
       _regStateCtrl.stream;
 
+  Future<void> notifyUrgentAlert(GuardPushAlert alert) async {
+    try {
+      await _localNotifier.showEmergencyNotification(alert);
+    } catch (_) {
+      // Notification plugin unavailable in headless tests.
+    }
+  }
+
   void _setRegistrationState(GuardPushRegistrationState next) {
     _registrationState = next;
     if (!_regStateCtrl.isClosed) {
@@ -335,6 +343,11 @@ class GuardFcmService {
         final alert = GuardPushAlert.tryParse(data);
         if (alert != null) {
           _onOpenIncident?.call(alert.incidentId);
+          return;
+        }
+        final lifecyclePush = GuardLifecyclePush.tryParse(data);
+        if (lifecyclePush != null) {
+          _onOpenIncident?.call(lifecyclePush.incidentId);
         }
       });
 

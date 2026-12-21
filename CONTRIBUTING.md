@@ -10,7 +10,7 @@ Thanks for contributing to **Project ASAP**! Please read this guide before setti
 | :--- | :--- |
 | `backend/` | FastAPI API (`main.py`), Argon2id + HS256 JWT auth (`auth.py`), Supabase Postgres & signed-URL `sos-audio` storage (`db.py`), Upstash Redis GEO + Haversine fallback (`redis_geo.py`, `geo_math.py`), Firebase Admin FCM push dispatch (`fcm_service.py`), Sentry PII scrubbing (`observability.py`), SQL schema/migrations (`schema.sql`, `migrations/`), seeding modules (`scripts/`), and `pytest` suite (`tests/`). |
 | `apps/student/` | Student SOS Flutter + Kotlin Android app (`com.asap.mobile_app`): student login, 5s countdown, PIN-protected cancel & silent duress stealth mode, honest GPS capture, rolling 30s `.m4a` SHA-256 recording, SQLite offline store-and-forward + SMS fallback, and foreground wake service. |
-| `apps/guard/` | ASAP Guard Flutter + Kotlin Android responder app (`com.asap.guard`): guard/admin login, data-only FCM + locked-screen `STREAM_ALARM` alert (`GuardAlarmForegroundService.kt`), Android setup/permission checks, live incident list & map, signed-URL audio playback, and acknowledge/responding/resolve lifecycle controls. |
+| `apps/guard/` | ASAP Guard Flutter + Kotlin Android responder app (`com.asap.guard`): guard/admin login, data-only FCM + locked-screen `STREAM_ALARM` alert (`GuardAlarmForegroundService.kt`), Android setup/permission checks, live incident list & map, signed-URL audio playback, and acknowledge/en-route/request-resolve lifecycle controls. |
 | `packages/asap_core/` | Shared Dart package used by both Flutter apps: REST client (`ApiService`), shared data models, and offline Haversine + `sms:` URI builder (`LocalGeoMath`). |
 | `web/console/` | Single-file dark-mode Leaflet.js Guard Web Console (`index.html`), served at `/dashboard` by the FastAPI backend. |
 
@@ -51,14 +51,17 @@ Thanks for contributing to **Project ASAP**! Please read this guide before setti
    - `FIREBASE_CREDENTIALS_JSON` or `FIREBASE_CREDENTIALS_PATH`: Service-account JSON string (or base64) or path to a local git-ignored file (e.g. `backend/firebase-service-account.json`) from your Firebase project (**Project Settings -> Service accounts -> Generate new private key**). Leave blank if running without FCM pushes.
    - Optional: `MAP_TILE_URL`, `MAP_TILE_KEY`, `MAP_TILE_ATTRIBUTION` (from your own map tile provider, origin-restricted to `http://localhost:8000/*`), `SENTRY_DSN` (leave blank locally), `SEED_CAMPUS_ID`, and `SEED_*` overrides (leave `SEED_*` secrets blank to auto-generate random one-time dev credentials).
 
-3. **Initialize your dev Supabase database and private storage bucket**:
-   - In Supabase **SQL Editor**, run [`backend/schema.sql`](backend/schema.sql) to create all tables (`campuses`, `users`, `sanctuaries`, `incidents`, `incident_events`, `audio_evidence`) and indexes.
-   - Then run the `service_role` grants and schema reload (from `backend/migrations/005_lifecycle.sql`):
+3. **Initialize or migrate your dev Supabase database and private storage bucket**:
+   - **Fresh database:** In Supabase **SQL Editor**, run [`backend/schema.sql`](backend/schema.sql) to create all tables (`campuses`, `users`, `sanctuaries`, `incidents`, `cancelled_client_sos`, `incident_events`, `audio_evidence`), immutability triggers (`prevent_evidence_mutation`), and indexes.
+   - **Existing database upgrades:** Apply pending SQL migrations under `backend/migrations/` in numeric order (`001_auth.sql` through `007_guarded_resolve.sql`), including:
+     - [`backend/migrations/006_client_sos_id.sql`](backend/migrations/006_client_sos_id.sql): adds `incidents.client_sos_id` unique per-student index, `users.offline_pin_bundle`, and `cancelled_client_sos` tombstones for idempotent SOS retries and offline cancel sync.
+     - [`backend/migrations/007_guarded_resolve.sql`](backend/migrations/007_guarded_resolve.sql): adds guarded resolve-request / needs-admin-review / admin-close / requester-duress-mask columns and constraints, `'system'` actor role for timeout audit logs, and append-only/immutability triggers on `incident_events` and `audio_evidence` (cascade `DELETE FROM incidents ...`, `TRUNCATE ... CASCADE`, and `SET LOCAL asap.allow_cleanup = 'on'` cleanup remain supported).
+   - Ensure `service_role` grants and PostgREST schema reload are applied (included in `005`–`007`):
 
      ```sql
      GRANT USAGE ON SCHEMA public TO service_role;
      GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
-     GRANT USAGE, ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
+     GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
      NOTIFY pgrst, 'reload schema';
@@ -183,6 +186,6 @@ Changes touching any of the following areas require careful security review befo
 
 1. **Auth:** `backend/auth.py`, `backend/main.py` (login, RBAC, single-owner FCM registration), `packages/asap_core/lib/api_service.dart`, `apps/student/lib/services/auth_session_service.dart`, `apps/student/lib/screens/login_screen.dart`, `apps/guard/lib/services/guard_session_service.dart`, `apps/guard/lib/screens/guard_login_screen.dart`.
 2. **PIN handling:** `backend/auth.py` (Argon2id PIN hashing/verification and shared PIN attempt rate limiter), `backend/main.py` (`/api/v1/auth/verify-pin`), `backend/scripts/seed_users.py`.
-3. **Cancel and duress logic:** `backend/main.py` (`/api/v1/sos/{incident_id}/cancel`, `incident_events`), `backend/db.py`, `apps/student/lib/main.dart` (hidden cancel, fake-idle stealth mode, no PIN-free exits), `apps/student/lib/services/offline_queue_service.dart` (atomic offline-cancel cleanup), `web/console/index.html` (`CODE RED — DURESS` alerting).
+3. **Cancel, resolve-request, and duress logic:** `backend/main.py` (`/api/v1/sos/{incident_id}/cancel`, `/cancel-by-client`, `/resolve-request`, `/resolve-request/respond`, `/admin-close`, `/my-active`, `incident_events`), `backend/db.py`, `apps/student/lib/main.dart` (hidden cancel, confirm prompt, fake-idle stealth mode, no PIN-free exits), `apps/student/lib/services/offline_queue_service.dart` (atomic offline-cancel and offline duress confirm sync), `web/console/index.html` (`CODE RED — DURESS`, `NEEDS ADMIN REVIEW` banner/sound, and admin-only close).
 4. **Location handling:** `backend/main.py`, `backend/db.py`, `backend/redis_geo.py`, `backend/geo_math.py`, `backend/migrations/004_location_meta.sql`, `backend/observability.py` (PII coordinate scrubbing), `apps/student/lib/services/location_service.dart`, `packages/asap_core/lib/local_geo_math.dart` (never invent `(0, 0)` or fake coordinates; preserve `live` / `stale` / `unavailable` status).
 5. **Alarm service:** `apps/guard/android/app/src/main/kotlin/com/asap/guard/GuardAlarmForegroundService.kt`, `AsapGuardMessagingService.kt`, `MainActivity.kt`, `apps/guard/android/app/src/main/AndroidManifest.xml`, `apps/guard/lib/services/guard_alarm_platform.dart`, `apps/guard/lib/screens/guard_alarm_screen.dart`, `apps/guard/lib/screens/guard_setup_check_screen.dart`, `apps/student/android/app/src/main/kotlin/com/asap/mobile_app/AsapForegroundService.kt`, and `backend/fcm_service.py`.

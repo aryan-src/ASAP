@@ -143,6 +143,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
     required String? Function() getCurrentUserId,
     required bool Function() hasActiveToken,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
+    VoidCallback? onReconnected,
   }) async {
     _emitStatus();
   }
@@ -221,6 +222,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
     String? serverIncidentId,
     required String userId,
     required OfflineCancelProof proof,
+    bool isResolveConfirmDuress = false,
   }) async {
     final effectiveClientId =
         clientSosId ?? (targetId.startsWith('OFFLINE_') ? targetId : null);
@@ -240,7 +242,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
       'client_sos_id': effectiveClientId,
       'server_incident_id': serverIncidentId ?? _syncedIds[targetId],
       'user_id': userId,
-      'action': proof.action,
+      'action': isResolveConfirmDuress ? 'RESOLVE_CONFIRM_DURESS' : proof.action,
       'proof_nonce': proof.nonce,
       'proof_issued_at': proof.issuedAt,
       'proof_signature': proof.signature,
@@ -352,7 +354,12 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
         final targetId = row['target_id'] as String;
         final clientSosId = row['client_sos_id'] as String?;
         final serverId = row['server_incident_id'] as String?;
-        final action = row['action'] as String;
+        final rowAction = row['action'] as String;
+        final bool isResolveConfirmDuress =
+            rowAction == 'RESOLVE_CONFIRM_DURESS';
+        final String action = isResolveConfirmDuress
+            ? 'FAKE_CANCEL_CONTINUE_SILENTLY'
+            : rowAction;
         if (action == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
             serverId == null &&
             clientSosId != null &&
@@ -367,7 +374,15 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
           signature: row['proof_signature'] as String,
         );
         try {
-          if (serverId != null && targetId == serverId) {
+          if (isResolveConfirmDuress) {
+            await ApiService.respondToResolveRequest(
+              baseUrl: baseUrl,
+              incidentId: serverId ?? targetId,
+              decision: 'confirm',
+              offlineProof: proof,
+              client: client,
+            );
+          } else if (serverId != null && targetId == serverId) {
             await ApiService.cancelSos(
               baseUrl: baseUrl,
               incidentId: serverId,
@@ -3094,6 +3109,262 @@ void main() {
       );
       expect(serverIncidents['INC_UI_2']!['is_duress'], isTrue);
       expect(serverIncidents['INC_UI_2']!['status'], 'DURESS_ACTIVE');
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  testWidgets(
+      'Student confirm prompt: my-active never stops on no-active, offline real PIN says NOT closed, reject keeps active, duress looks identical',
+      (WidgetTester tester) async {
+    final bundleJson = _buildTestOfflinePinBundle(
+      userId: 'STU_101',
+      realPin: '4821',
+      duressPin: '7395',
+    );
+    final session = await _seedSignedInSession(
+      userId: 'STU_101',
+      token: 'tok_confirm_ui',
+      offlinePinBundle: bundleJson,
+    );
+    final queue = _InMemoryOfflineQueueService();
+    final tempDir = Directory.systemTemp.createTempSync('asap_confirm_ui_');
+    final recorder = _FakeAudioRecorderClient(
+      permissionGranted: true,
+      createAudioFileOnStart: true,
+    );
+
+    bool offlineMode = false;
+    bool returnPendingResolve = false;
+    bool returnExplicitClosed = false;
+    final sentRespondPayloads = <Map<String, dynamic>>[];
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({
+            'campus_id': 'test_campus',
+            'name': 'Test Safety Campus',
+            'center_lat': 10.0,
+            'center_lon': 10.0,
+            'radius_m': 500.0,
+            'sanctuaries': [],
+          }),
+          200,
+        );
+      }
+      if (offlineMode) {
+        throw const SocketException('Device offline');
+      }
+      if (request.url.path == '/api/v1/sos/trigger') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_CONF_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+          }),
+          201,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/my-active') {
+        if (returnExplicitClosed) {
+          return http.Response(
+            jsonEncode({
+              'has_active_incident': false,
+              'explicitly_closed': true,
+              'closed_incident_id': 'INC_CONF_1',
+            }),
+            200,
+          );
+        }
+        if (!returnPendingResolve) {
+          // Simulates "no active incident" (e.g. covert duress or mask) -> MUST NEVER stop recording
+          return http.Response(
+            jsonEncode({
+              'has_active_incident': false,
+              'explicitly_closed': false,
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'has_active_incident': true,
+            'explicitly_closed': false,
+            'incident_id': 'INC_CONF_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+            'resolve_request': {
+              'status': 'pending',
+              'requested_at': '2026-12-21T12:00:00Z',
+              'remaining_seconds': 90,
+            },
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_CONF_1/resolve-request/respond') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        sentRespondPayloads.add(body);
+        if (body['decision'] == 'reject') {
+          returnPendingResolve = false;
+          return http.Response(
+            jsonEncode({
+              'decision': 'reject',
+              'action': 'REJECTED',
+              'status': 'ACTIVE',
+              'incident_id': 'INC_CONF_1',
+            }),
+            200,
+          );
+        }
+        final pin = body['pin'] as String?;
+        final proof = body['offline_proof'] as Map<String, dynamic>?;
+        final isDuress = pin == '7395' ||
+            proof?['action'] == 'FAKE_CANCEL_CONTINUE_SILENTLY';
+        return http.Response(
+          jsonEncode({
+            'decision': 'confirm',
+            'action': isDuress ? 'FAKE_CANCEL_CONTINUE_SILENTLY' : 'STOP_ALL',
+            'status': isDuress ? 'ACTIVE' : 'RESOLVED',
+            'incident_id': 'INC_CONF_1',
+          }),
+          200,
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: session,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 88),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempDir,
+          audioFileReader: (p) async => utf8.encode('audio-bytes'),
+          audioFileDeleter: (_) async {},
+          httpClient: mockClient,
+          myActivePollInterval: const Duration(milliseconds: 50),
+          locationProvider: () async => SosLocationFix(
+            latitude: 10.0,
+            longitude: 10.0,
+            source: SosLocationFix.sourceLive,
+            capturedAt: DateTime.now().toUtc().toIso8601String(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Trigger SOS -> stays active even when my-active returns has_active_incident=false (Change 3)
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(find.text('INC_CONF_1'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+
+      // Guard sends resolve request -> my-active poll opens Confirm Prompt
+      returnPendingResolve = true;
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsOneWidget,
+      );
+
+      // Offline + Real PIN confirm -> MUST explicitly state alert is NOT closed yet (Change 4)
+      offlineMode = true;
+      await tester.enterText(
+        find.byKey(const ValueKey('resolve_confirm_pin_field')),
+        '4821',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('resolve_confirm_submit_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('NOT closed yet'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+
+      // Back online -> tap "I still need help" -> keeps SOS & recording active
+      offlineMode = false;
+      await tester.tap(
+        find.byKey(const ValueKey('resolve_confirm_reject_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsNothing,
+      );
+      expect(find.text('INC_CONF_1'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+      expect(sentRespondPayloads.last['decision'], 'reject');
+
+      // Explicit closed signal from server closes cleanly back to Idle
+      returnExplicitClosed = true;
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isFalse);
+
+      // Part B: Trigger again -> Guard requests resolve -> Offline Duress PIN looks identical & syncs proof
+      returnExplicitClosed = false;
+      returnPendingResolve = false;
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      returnPendingResolve = true;
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsOneWidget,
+      );
+
+      offlineMode = true;
+      await tester.enterText(
+        find.byKey(const ValueKey('resolve_confirm_pin_field')),
+        '7395',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('resolve_confirm_submit_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      // Identical UI to real confirm while stealth audio keeps running and offline proof queued!
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+      expect(find.text('Alert Cancelled — System Normal'), findsWidgets);
+      expect(recorder.isCurrentlyRecording, isTrue);
+      final cancels = await queue.debugDumpPendingCancels();
+      expect(cancels.length, 1);
+      expect(cancels.first['action'], 'RESOLVE_CONFIRM_DURESS');
+      expect(jsonEncode(cancels), isNot(contains('7395')));
+
+      // Reconnect flushes RESOLVE_CONFIRM_DURESS to /resolve-request/respond with offline_proof!
+      offlineMode = false;
+      await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: mockClient,
+      );
+      expect(await queue.debugDumpPendingCancels(), isEmpty);
+      expect(sentRespondPayloads.last['decision'], 'confirm');
+      expect(
+        sentRespondPayloads.last['offline_proof']['action'],
+        'FAKE_CANCEL_CONTINUE_SILENTLY',
+      );
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       if (tempDir.existsSync()) {

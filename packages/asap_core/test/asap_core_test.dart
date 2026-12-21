@@ -954,4 +954,162 @@ void main() {
       isFalse,
     );
   });
+
+  test('Guarded resolve models, push parsing, and API methods work cleanly',
+      () async {
+    final uploadClosed = AudioUploadResult.fromJson({
+      'status': 'saved',
+      'incident_id': 'INC_1',
+      'chunk_index': 2,
+      'storage_path': 'INC_1_chunk_2.m4a',
+      'hash_verified': true,
+      'incident_closed': true,
+    });
+    expect(uploadClosed.incidentClosed, isTrue);
+
+    final inc = ActiveIncident.fromJson({
+      'incident_id': 'INC_1',
+      'user_id': 'STU_1',
+      'status': 'ACTIVE',
+      'lifecycle_state': 'responding',
+      'resolve_request_status': 'pending',
+      'resolve_requested_by': 'GRD_01',
+      'resolve_requested_outcome': 'handled',
+      'needs_admin_review': false,
+      'is_duress': false,
+      'visual_otp_color': '#FFBF00',
+      'visual_otp_code': 'AMBER FALCON',
+      'created_at': '2026-12-21T10:00:00Z',
+    });
+    expect(inc.isResolvePending, isTrue);
+    expect(inc.canRequestResolve, isFalse);
+
+    final reviewPush = GuardLifecyclePush.tryParse({
+      'type': 'ASAP_NEEDS_ADMIN_REVIEW',
+      'incident_id': 'INC_1',
+      'student_id': 'STU_1',
+      'reason': 'timeout',
+      'excluded_guard_id': 'GRD_01',
+      'needs_admin_review': 'true',
+    });
+    expect(reviewPush, isNotNull);
+    expect(reviewPush!.isNeedsAdminReviewAlert, isTrue);
+    expect(reviewPush.shouldAlertGuard('GRD_01'), isFalse);
+    expect(reviewPush.shouldAlertGuard('GRD_02'), isTrue);
+
+    final duressPush = GuardLifecyclePush.tryParse({
+      'type': 'ASAP_DURESS_ALERT',
+      'incident_id': 'INC_1',
+      'student_id': 'STU_1',
+      'is_duress': 'true',
+      'excluded_guard_id': 'GRD_01',
+    });
+    expect(duressPush, isNotNull);
+    expect(duressPush!.isDuressAlert, isTrue);
+    expect(duressPush.shouldAlertGuard('GRD_01'), isFalse);
+    expect(duressPush.shouldAlertGuard('GRD_02'), isTrue);
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/sos/INC_1/resolve-request') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_1',
+            'status': 'ACTIVE',
+            'lifecycle_state': 'responding',
+            'actor_id': 'GRD_01',
+            'is_original_handler': true,
+            'resolve_request_status': 'pending',
+            'resolve_requested_by': 'GRD_01',
+            'resolve_requested_outcome': 'handled',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/my-active') {
+        expect(request.url.queryParameters['incident_id'], 'INC_1');
+        return http.Response(
+          jsonEncode({
+            'has_active_incident': true,
+            'explicitly_closed': false,
+            'incident_id': 'INC_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+            'resolve_request': {
+              'status': 'pending',
+              'requested_at': '2026-12-21T10:01:00Z',
+              'remaining_seconds': 95,
+            },
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_1/resolve-request/respond') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (body['decision'] == 'reject') {
+          return http.Response(
+            jsonEncode({
+              'decision': 'reject',
+              'action': 'REJECTED',
+              'status': 'ACTIVE',
+              'incident_id': 'INC_1',
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'decision': 'confirm',
+            'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+            'status': 'ACTIVE',
+            'incident_id': 'INC_1',
+          }),
+          200,
+          headers: {'x-asap-offline-bundle': '{"v":1}'},
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    final reqRes = await ApiService.requestResolveIncident(
+      'https://example.com',
+      incidentId: 'INC_1',
+      outcome: IncidentResolveOutcome.handled,
+      note: 'Checking safety',
+      authToken: 'grd_tok',
+      client: mockClient,
+    );
+    expect(reqRes.status, 'ACTIVE');
+    expect(reqRes.resolveRequestStatus, 'pending');
+
+    final myActive = await ApiService.fetchMyActiveSos(
+      'https://example.com',
+      currentIncidentId: 'INC_1',
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+    expect(myActive.hasActiveIncident, isTrue);
+    expect(myActive.resolveRequest?.isPending, isTrue);
+    expect(myActive.resolveRequest?.remainingSeconds, 95);
+
+    final rejRes = await ApiService.respondToResolveRequest(
+      baseUrl: 'https://example.com',
+      incidentId: 'INC_1',
+      decision: 'reject',
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+    expect(rejRes.isRejected, isTrue);
+
+    final duressRes = await ApiService.respondToResolveRequest(
+      baseUrl: 'https://example.com',
+      incidentId: 'INC_1',
+      decision: 'confirm',
+      pin: '7395',
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+    expect(duressRes.isDuressStealth, isTrue);
+    expect(duressRes.enrolledOfflinePinBundle, '{"v":1}');
+  });
 }

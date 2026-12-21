@@ -51,6 +51,8 @@ class GuardAppController extends ChangeNotifier {
   GuardSetupCheckStatus? _setupCheckStatus;
   bool _pollerBaselineDone = false;
   int _activeAlarmMissingPolls = 0;
+  final Set<String> _alertedReviewIds = <String>{};
+  final Set<String> _alertedDuressIds = <String>{};
 
   GuardAppController({
     required this.session,
@@ -394,6 +396,129 @@ class GuardAppController extends ChangeNotifier {
       return;
     }
 
+    if (push.isNeedsAdminReviewAlert) {
+      if (push.shouldAlertGuard(session.userId) &&
+          _alertedReviewIds.add(push.incidentId)) {
+        final reasonText = push.needsAdminReviewReason == 'timeout'
+            ? 'Confirmation timed out'
+            : 'Student still needs help';
+        _activeBanner = GuardAlertBanner(
+          incidentId: push.incidentId,
+          title: 'NEEDS ADMIN REVIEW: ${push.studentId}',
+          body: '$reasonText — Other guards alerted; admin closure required',
+          isDuress: false,
+        );
+        _lifecycleNoticeMessage =
+            'Needs Admin Review on ${push.incidentId} ($reasonText)';
+        unawaited(
+          fcmService.notifyUrgentAlert(
+            GuardPushAlert(
+              type: push.type,
+              incidentId: push.incidentId,
+              studentId: push.studentId,
+              visualOtpCode: push.visualOtpCode ?? 'ADMIN REVIEW',
+              visualOtpColor: push.visualOtpColor ?? '#F59E0B',
+              nearestHavenName:
+                  push.nearestHavenName ?? 'Needs Admin Review ($reasonText)',
+              locationStatus:
+                  push.locationStatus ?? SosLocationFix.sourceUnavailable,
+              locationAgeSeconds: push.locationAgeSeconds,
+              isDuress: false,
+            ),
+          ),
+        );
+        notifyListeners();
+      }
+      unawaited(poller.pollOnce());
+      return;
+    }
+
+    if (push.isDuressAlert) {
+      if (push.shouldAlertGuard(session.userId) &&
+          _alertedDuressIds.add(push.incidentId)) {
+        _activeBanner = GuardAlertBanner(
+          incidentId: push.incidentId,
+          title: 'DURESS ALERT: ${push.studentId}',
+          body: 'Covert duress PIN entered — Only an admin can close',
+          isDuress: true,
+        );
+        _lifecycleNoticeMessage =
+            'Duress alert on ${push.incidentId} — Admin closure required';
+        unawaited(
+          fcmService.notifyUrgentAlert(
+            GuardPushAlert(
+              type: push.type,
+              incidentId: push.incidentId,
+              studentId: push.studentId,
+              visualOtpCode: push.visualOtpCode ?? 'DURESS',
+              visualOtpColor: push.visualOtpColor ?? '#F59E0B',
+              nearestHavenName:
+                  push.nearestHavenName ?? 'Campus Security Dispatch',
+              locationStatus:
+                  push.locationStatus ?? SosLocationFix.sourceUnavailable,
+              locationAgeSeconds: push.locationAgeSeconds,
+              isDuress: true,
+            ),
+          ),
+        );
+        notifyListeners();
+      }
+      unawaited(poller.pollOnce());
+      return;
+    }
+
+    if (push.resolveRequestStatus == 'pending') {
+      _incidents = _incidents.map((inc) {
+        if (inc.incidentId != push.incidentId) return inc;
+        return ActiveIncident(
+          incidentId: inc.incidentId,
+          userId: inc.userId,
+          userName: inc.userName,
+          campusId: inc.campusId,
+          latitude: inc.latitude,
+          longitude: inc.longitude,
+          locationStatus: inc.locationStatus,
+          locationSource: inc.locationSource,
+          locationAgeSeconds: inc.locationAgeSeconds,
+          locationAccuracyM: inc.locationAccuracyM,
+          batteryLevel: inc.batteryLevel,
+          status: inc.status,
+          lifecycleState: push.lifecycleState,
+          acknowledgedBy: push.acknowledgedBy ?? inc.acknowledgedBy,
+          acknowledgedAt: inc.acknowledgedAt,
+          respondingBy: inc.respondingBy,
+          respondingAt: inc.respondingAt,
+          resolvedBy: inc.resolvedBy,
+          resolvedAt: inc.resolvedAt,
+          resolvedOutcome: inc.resolvedOutcome,
+          resolvedNote: inc.resolvedNote,
+          resolveRequestStatus: 'pending',
+          resolveRequestedBy: push.resolveRequestedBy ?? push.actorId,
+          resolveRequestedAt: push.timestamp ?? inc.resolveRequestedAt,
+          resolveRequestExpiresAt:
+              push.resolveRequestExpiresAt ?? inc.resolveRequestExpiresAt,
+          resolveRequestedOutcome: inc.resolveRequestedOutcome,
+          resolveRequestedNote: inc.resolveRequestedNote,
+          resolveRespondedAt: inc.resolveRespondedAt,
+          needsAdminReview: push.needsAdminReview,
+          needsAdminReviewReason: push.needsAdminReviewReason,
+          needsAdminReviewAt: inc.needsAdminReviewAt,
+          adminClosedBy: inc.adminClosedBy,
+          adminClosedAt: inc.adminClosedAt,
+          adminCloseReason: inc.adminCloseReason,
+          isDuress: inc.isDuress,
+          visualOtpColor: inc.visualOtpColor,
+          visualOtpCode: inc.visualOtpCode,
+          nearestHaven: inc.nearestHaven,
+          createdAt: inc.createdAt,
+          audioEvidence: inc.audioEvidence,
+        );
+      }).toList();
+      notifyListeners();
+      unawaited(poller.pollOnce());
+      return;
+    }
+
     if (push.lifecycleState != 'triggered') {
       unawaited(
         alarmPlatform.stopAlarm(
@@ -423,6 +548,7 @@ class GuardAppController extends ChangeNotifier {
 
   void _handlePolledIncidents(List<ActiveIncident> fetched) {
     if (!session.isAuthenticated) return;
+    final prevById = {for (final inc in _incidents) inc.incidentId: inc};
     _incidents = fetched;
     _pollError = null;
 
@@ -480,6 +606,43 @@ class GuardAppController extends ChangeNotifier {
           unawaited(alarmPlatform.triggerAlarmNow(fallbackAlarm));
           break;
         }
+      }
+    }
+    for (final inc in fetched) {
+      final isRequester = inc.resolveRequestedBy != null &&
+          inc.resolveRequestedBy == session.userId;
+      if (inc.needsAdminReview &&
+          !isRequester &&
+          _alertedReviewIds.add(inc.incidentId) &&
+          _pollerBaselineDone) {
+        final reasonText = inc.needsAdminReviewReason == 'timeout'
+            ? 'Confirmation timed out'
+            : 'Student still needs help';
+        _activeBanner = GuardAlertBanner(
+          incidentId: inc.incidentId,
+          title: 'NEEDS ADMIN REVIEW: ${inc.userId}',
+          body: '$reasonText — Admin closure required',
+          isDuress: inc.isDuress,
+        );
+      } else if (inc.needsAdminReview && !_pollerBaselineDone) {
+        _alertedReviewIds.add(inc.incidentId);
+      }
+
+      final prevInc = prevById[inc.incidentId];
+      if (prevInc != null &&
+          !prevInc.isDuress &&
+          inc.isDuress &&
+          !isRequester &&
+          _alertedDuressIds.add(inc.incidentId) &&
+          _pollerBaselineDone) {
+        _activeBanner = GuardAlertBanner(
+          incidentId: inc.incidentId,
+          title: 'DURESS ALERT: ${inc.userId}',
+          body: 'Covert duress active — Only an admin can close',
+          isDuress: true,
+        );
+      } else if (inc.isDuress && !_pollerBaselineDone) {
+        _alertedDuressIds.add(inc.incidentId);
       }
     }
     _pollerBaselineDone = true;
@@ -583,14 +746,14 @@ class GuardAppController extends ChangeNotifier {
     );
   }
 
-  Future<IncidentTransitionResult?> resolveIncident(
+  Future<IncidentTransitionResult?> requestResolveIncident(
     String incidentId, {
     required IncidentResolveOutcome outcome,
     String? note,
   }) async {
     return _runLifecycleAction(
       incidentId: incidentId,
-      onInvoke: () => ApiService.resolveIncident(
+      onInvoke: () => ApiService.requestResolveIncident(
         session.baseUrl,
         incidentId: incidentId,
         outcome: outcome,
@@ -599,12 +762,8 @@ class GuardAppController extends ChangeNotifier {
         client: httpClient,
       ),
       onSuccess: (res) async {
-        if (!res.isOriginalHandler) {
-          _lifecycleNoticeMessage =
-              'Resolved by ${res.actorId} (originally acknowledged by ${res.acknowledgedBy ?? "another guard"}).';
-        } else {
-          _lifecycleNoticeMessage = 'Incident resolved (${outcome.label}).';
-        }
+        _lifecycleNoticeMessage =
+            'Resolve confirmation sent (${outcome.label}) — waiting on student PIN.';
       },
     );
   }
@@ -683,6 +842,23 @@ class GuardAppController extends ChangeNotifier {
         resolvedAt: res.resolvedAt ?? inc.resolvedAt,
         resolvedOutcome: res.resolvedOutcome ?? inc.resolvedOutcome,
         resolvedNote: res.resolvedNote ?? inc.resolvedNote,
+        resolveRequestStatus: res.resolveRequestStatus,
+        resolveRequestedBy: res.resolveRequestedBy ?? inc.resolveRequestedBy,
+        resolveRequestedAt: res.resolveRequestedAt ?? inc.resolveRequestedAt,
+        resolveRequestExpiresAt:
+            res.resolveRequestExpiresAt ?? inc.resolveRequestExpiresAt,
+        resolveRequestedOutcome:
+            res.resolveRequestedOutcome ?? inc.resolveRequestedOutcome,
+        resolveRequestedNote:
+            res.resolveRequestedNote ?? inc.resolveRequestedNote,
+        resolveRespondedAt: res.resolveRespondedAt ?? inc.resolveRespondedAt,
+        needsAdminReview: res.needsAdminReview,
+        needsAdminReviewReason:
+            res.needsAdminReviewReason ?? inc.needsAdminReviewReason,
+        needsAdminReviewAt: res.needsAdminReviewAt ?? inc.needsAdminReviewAt,
+        adminClosedBy: res.adminClosedBy ?? inc.adminClosedBy,
+        adminClosedAt: res.adminClosedAt ?? inc.adminClosedAt,
+        adminCloseReason: res.adminCloseReason ?? inc.adminCloseReason,
         isDuress: inc.isDuress,
         visualOtpColor: inc.visualOtpColor,
         visualOtpCode: inc.visualOtpCode,
@@ -808,6 +984,8 @@ class GuardAppController extends ChangeNotifier {
   void _resetVolatileState({required bool clearAlarm}) {
     deduplicator.reset();
     _pollerBaselineDone = false;
+    _alertedReviewIds.clear();
+    _alertedDuressIds.clear();
     _incidents = const <ActiveIncident>[];
     _campusConfig = null;
     _activeBanner = null;

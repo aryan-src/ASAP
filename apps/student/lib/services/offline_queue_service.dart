@@ -392,6 +392,7 @@ class OfflineQueueService {
     String? serverIncidentId,
     required String userId,
     required OfflineCancelProof proof,
+    bool isResolveConfirmDuress = false,
   }) async {
     final normalizedUserId = userId.trim();
     if (normalizedUserId.isEmpty) return;
@@ -432,6 +433,9 @@ class OfflineQueueService {
     }
 
     final db = await _database();
+    final String dbAction = isResolveConfirmDuress
+        ? 'RESOLVE_CONFIRM_DURESS'
+        : proof.action;
     await db.insert(
       'pending_cancels',
       {
@@ -439,7 +443,7 @@ class OfflineQueueService {
         'client_sos_id': effectiveClientSosId,
         'server_incident_id': resolvedServerId,
         'user_id': normalizedUserId,
-        'action': proof.action,
+        'action': dbAction,
         'proof_nonce': proof.nonce,
         'proof_issued_at': proof.issuedAt,
         'proof_signature': proof.signature,
@@ -601,6 +605,7 @@ class OfflineQueueService {
     required String? Function() getCurrentUserId,
     required bool Function() hasActiveToken,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
+    VoidCallback? onReconnected,
   }) async {
     await init();
     if (Platform.environment['FLUTTER_TEST'] == 'true') {
@@ -621,6 +626,7 @@ class OfflineQueueService {
       unawaited(_refreshStatus());
 
       if (!offline) {
+        onReconnected?.call();
         unawaited(
           flushPending(
             baseUrl: getBaseUrl(),
@@ -809,11 +815,16 @@ class OfflineQueueService {
         final targetId = row['target_id'] as String;
         final clientSosId = row['client_sos_id'] as String?;
         final serverIncidentId = row['server_incident_id'] as String?;
-        final action = row['action'] as String;
+        final rowAction = row['action'] as String;
+        final bool isResolveConfirmDuress =
+            rowAction == 'RESOLVE_CONFIRM_DURESS';
+        final String proofAction = isResolveConfirmDuress
+            ? 'FAKE_CANCEL_CONTINUE_SILENTLY'
+            : rowAction;
 
         // If a queued duress SOS failed to trigger in step 1, wait until step 1
         // delivers it before sending a cancel-by-client duress sync.
-        if (action == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
+        if (proofAction == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
             serverIncidentId == null &&
             clientSosId != null) {
           final stillQueued = await db.query(
@@ -830,14 +841,26 @@ class OfflineQueueService {
 
         final proof = OfflineCancelProof(
           targetId: targetId,
-          action: action,
+          action: proofAction,
           nonce: row['proof_nonce'] as String,
           issuedAt: row['proof_issued_at'] as String,
           signature: row['proof_signature'] as String,
         );
 
         try {
-          if (serverIncidentId != null &&
+          if (isResolveConfirmDuress) {
+            final targetInc = (serverIncidentId != null &&
+                    serverIncidentId.trim().isNotEmpty)
+                ? serverIncidentId
+                : targetId;
+            await ApiService.respondToResolveRequest(
+              baseUrl: baseUrl,
+              incidentId: targetInc,
+              decision: 'confirm',
+              offlineProof: proof,
+              client: client,
+            );
+          } else if (serverIncidentId != null &&
               serverIncidentId.trim().isNotEmpty &&
               targetId == serverIncidentId) {
             await ApiService.cancelSos(
@@ -866,7 +889,7 @@ class OfflineQueueService {
           );
           syncedCount++;
         } on ApiHttpException catch (e) {
-          if (action == 'STOP_ALL' && (e.statusCode == 404 || e.statusCode == 409)) {
+          if (proofAction == 'STOP_ALL' && (e.statusCode == 404 || e.statusCode == 409)) {
             await db.delete(
               'pending_cancels',
               where: 'target_id = ? AND user_id = ?',

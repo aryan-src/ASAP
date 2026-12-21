@@ -302,6 +302,11 @@ def send_incident_update_push(
     actor_id: Optional[str] = None,
     resolved_outcome: Optional[str] = None,
     timestamp: Optional[str] = None,
+    resolve_request_status: Optional[str] = None,
+    resolve_requested_by: Optional[str] = None,
+    resolve_request_expires_at: Optional[str] = None,
+    needs_admin_review: Optional[bool] = None,
+    needs_admin_review_reason: Optional[str] = None,
 ) -> int:
     """
     Send high-priority data-only ASAP_INCIDENT_UPDATE push so other guards'
@@ -317,12 +322,107 @@ def send_incident_update_push(
         "actor_id": str(actor_id or ""),
         "resolved_outcome": str(resolved_outcome or ""),
         "timestamp": str(timestamp or ""),
+        "resolve_request_status": str(resolve_request_status or ""),
+        "resolve_requested_by": str(resolve_requested_by or ""),
+        "resolve_request_expires_at": str(resolve_request_expires_at or ""),
+        "needs_admin_review": (
+            "true" if needs_admin_review is True else ("false" if needs_admin_review is False else "")
+        ),
+        "needs_admin_review_reason": str(needs_admin_review_reason or ""),
     }
     return _send_multicast_data(
         tokens,
         data_payload,
         incident_id=incident_id,
         label=f"ASAP_INCIDENT_UPDATE({lifecycle_state})",
+    )
+
+
+def send_needs_admin_review_push(
+    tokens: List[str],
+    *,
+    incident_id: str,
+    student_id: str,
+    reason: str,
+    resolve_request_status: str,
+    excluded_guard_id: Optional[str] = None,
+    nearest_haven_name: Optional[str] = None,
+    location_status: str = "unavailable",
+    location_age_seconds: Optional[int] = None,
+    location_summary: str = "Location unavailable",
+    visual_otp_color: str = "#FFBF00",
+    visual_otp_code: str = "",
+    timestamp: Optional[str] = None,
+) -> int:
+    """
+    Alert other campus guards (never the requester) that a resolve request was
+    rejected by the student or timed out and now requires admin review.
+    Never includes raw coordinates.
+    """
+    data_payload = {
+        "type": "ASAP_NEEDS_ADMIN_REVIEW",
+        "incident_id": incident_id,
+        "student_id": str(student_id or ""),
+        "reason": str(reason or ""),
+        "resolve_request_status": str(resolve_request_status or ""),
+        "needs_admin_review": "true",
+        "excluded_guard_id": str(excluded_guard_id or ""),
+        "nearest_haven_name": str(nearest_haven_name or "Campus Security Dispatch"),
+        "location_status": str(location_status or "unavailable"),
+        "location_age_seconds": "" if location_age_seconds is None else str(location_age_seconds),
+        "location_summary": str(location_summary or "Location unavailable"),
+        "visual_otp_color": str(visual_otp_color or "#FFBF00"),
+        "visual_otp_code": str(visual_otp_code or ""),
+        "timestamp": str(timestamp or ""),
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label=f"ASAP_NEEDS_ADMIN_REVIEW({reason})",
+    )
+
+
+def send_duress_escalated_push(
+    tokens: List[str],
+    *,
+    incident_id: str,
+    student_id: str,
+    lifecycle_state: str,
+    excluded_guard_id: Optional[str] = None,
+    nearest_haven_name: Optional[str] = None,
+    location_status: str = "unavailable",
+    location_age_seconds: Optional[int] = None,
+    location_summary: str = "Location unavailable",
+    visual_otp_color: str = "#FFBF00",
+    visual_otp_code: str = "",
+    timestamp: Optional[str] = None,
+) -> int:
+    """
+    Alert other campus guards (never a masked resolve requester) that a student
+    entered their Duress PIN on resolve confirmation. Never includes raw coords.
+    """
+    data_payload = {
+        "type": "ASAP_DURESS_ALERT",
+        "incident_id": incident_id,
+        "student_id": str(student_id or ""),
+        "status": "DURESS_ACTIVE",
+        "lifecycle_state": str(lifecycle_state or "responding"),
+        "is_duress": "true",
+        "excluded_guard_id": str(excluded_guard_id or ""),
+        "nearest_haven_name": str(nearest_haven_name or "Campus Security Dispatch"),
+        "location_status": str(location_status or "unavailable"),
+        "location_age_seconds": "" if location_age_seconds is None else str(location_age_seconds),
+        "location_summary": str(location_summary or "Location unavailable"),
+        "visual_otp_color": str(visual_otp_color or "#FFBF00"),
+        "visual_otp_code": str(visual_otp_code or ""),
+        "timestamp": str(timestamp or ""),
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label="ASAP_DURESS_ALERT",
     )
 
 

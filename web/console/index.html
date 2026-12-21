@@ -137,6 +137,42 @@
     </div>
   </header>
 
+  <!-- Prominent Needs Admin Review Banner & Sound Alert -->
+  <div
+    id="adminReviewBanner"
+    role="alert"
+    aria-live="assertive"
+    class="hidden bg-red-900/95 border-b-2 border-red-400 px-5 py-3 text-white shadow-lg"
+  >
+    <div class="max-w-screen-2xl mx-auto flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <span class="px-2.5 py-1 rounded-md bg-red-600 text-xs font-black uppercase tracking-wider shrink-0">
+          Needs Admin Review
+        </span>
+        <div class="min-w-0">
+          <div id="adminReviewBannerTitle" class="text-sm font-bold text-white truncate"></div>
+          <div id="adminReviewBannerSummary" class="text-xs text-red-100 truncate"></div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          id="muteReviewSoundBtn"
+          type="button"
+          class="console-btn px-3 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-950 border border-red-400/60 text-xs font-semibold text-red-100 cursor-pointer"
+        >
+          Mute Alert Sound
+        </button>
+        <button
+          id="jumpReviewIncidentBtn"
+          type="button"
+          class="console-btn px-3 py-1.5 rounded-lg bg-white text-red-900 hover:bg-red-50 text-xs font-extrabold cursor-pointer"
+        >
+          Inspect First
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Authentication Gate (shown whenever token is absent in memory) -->
   <section id="loginSection" class="flex-1 flex items-center justify-center p-6">
     <div class="w-full max-w-md rounded-2xl border border-slate-800 bg-[#161b22] p-6 sm:p-8 shadow-2xl space-y-6">
@@ -277,11 +313,20 @@
       let authSession = null;
       let pollTimerId = null;
       let hasCenteredOnCampus = false;
+      let reviewAlertAudioCtx = null;
+      let reviewSoundMuted = false;
+      let lastReviewSoundAt = 0;
+      const seenAdminReviewIds = new Set();
 
       // DOM elements
       const consoleSubtitle = document.getElementById('consoleSubtitle');
       const mapTileNotice = document.getElementById('mapTileNotice');
       const headerControls = document.getElementById('headerControls');
+      const adminReviewBanner = document.getElementById('adminReviewBanner');
+      const adminReviewBannerTitle = document.getElementById('adminReviewBannerTitle');
+      const adminReviewBannerSummary = document.getElementById('adminReviewBannerSummary');
+      const muteReviewSoundBtn = document.getElementById('muteReviewSoundBtn');
+      const jumpReviewIncidentBtn = document.getElementById('jumpReviewIncidentBtn');
       const loginSection = document.getElementById('loginSection');
       const mainWorkspace = document.getElementById('mainWorkspace');
       const loginForm = document.getElementById('loginForm');
@@ -406,6 +451,11 @@
           pollTimerId = null;
         }
         hasCenteredOnCampus = false;
+        reviewSoundMuted = false;
+        lastReviewSoundAt = 0;
+        seenAdminReviewIds.clear();
+        adminReviewBanner.classList.add('hidden');
+        muteReviewSoundBtn.textContent = 'Mute Alert Sound';
         consoleSubtitle.textContent = DEFAULT_SUBTITLE;
         if (activeTileLayer) {
           map.removeLayer(activeTileLayer);
@@ -665,6 +715,9 @@
         const handlerRow = createEl('div', 'rounded-lg bg-[#0d1117] border border-slate-800 px-3 py-2 text-xs text-slate-300');
         body.append(handlerRow);
 
+        const resolveStatusBox = createEl('div', 'hidden rounded-lg px-3 py-2 text-xs');
+        body.append(resolveStatusBox);
+
         // Matched Nearest Safe Haven
         const havenBox = createEl('div', 'rounded-lg bg-emerald-950/30 border border-emerald-700/50 px-3 py-2 text-xs');
         if (locStatus === 'unavailable') {
@@ -718,15 +771,208 @@
         audioSection.append(audioHeader, audioList);
         body.append(audioSection);
 
+        // Admin-only Closure Panel (always enforced server-side on POST /api/v1/sos/{id}/admin-close)
+        if (authSession && authSession.role === 'admin') {
+          const adminPanel = createEl('div', 'pt-2 border-t border-slate-800 space-y-2');
+          adminPanel.dataset.role = 'admin-close-panel';
+
+          const openBtn = createEl(
+            'button',
+            'console-btn w-full rounded-lg bg-amber-600 hover:bg-amber-500 active:bg-amber-700 px-3 py-2 text-xs font-extrabold text-slate-950 uppercase tracking-wide cursor-pointer',
+            'Close Incident (Admin)',
+          );
+          openBtn.type = 'button';
+
+          const formWrap = createEl('div', 'hidden space-y-2 rounded-lg bg-[#0d1117] border border-amber-500/40 p-3');
+          const reasonLabel = createEl('label', 'block text-[11px] font-bold text-slate-200', 'Closure Reason (required)');
+          const reasonId = `adminCloseReason_${inc.incident_id}`;
+          reasonLabel.setAttribute('for', reasonId);
+
+          const reasonInput = createEl(
+            'textarea',
+            'console-input w-full rounded-lg border border-slate-700 bg-[#161b22] px-2.5 py-2 text-xs text-white placeholder-slate-500',
+          );
+          reasonInput.id = reasonId;
+          reasonInput.rows = 2;
+          reasonInput.maxLength = 1000;
+          reasonInput.placeholder = 'Document verification and reason for admin closure (min 3 chars)...';
+
+          const outcomeLabel = createEl('label', 'block text-[11px] font-semibold text-slate-300', 'Outcome');
+          const outcomeSelect = createEl(
+            'select',
+            'console-input w-full rounded-lg border border-slate-700 bg-[#161b22] px-2.5 py-1.5 text-xs text-white',
+          );
+          for (const [val, label] of [
+            ['', 'Admin Closed'],
+            ['handled', 'Handled'],
+            ['false_alarm', 'False Alarm'],
+            ['referred_112', 'Referred to 112'],
+            ['other', 'Other'],
+          ]) {
+            const opt = createEl('option', '', label);
+            opt.value = val;
+            outcomeSelect.append(opt);
+          }
+
+          const formError = createEl('div', 'hidden text-[11px] font-semibold text-red-400');
+          const btnRow = createEl('div', 'flex items-center justify-end gap-2 pt-1');
+          const cancelBtn = createEl(
+            'button',
+            'console-btn px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer',
+            'Cancel',
+          );
+          cancelBtn.type = 'button';
+
+          const submitBtn = createEl(
+            'button',
+            'console-btn px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-50 text-xs font-bold text-white cursor-pointer',
+            'Confirm Close',
+          );
+          submitBtn.type = 'button';
+
+          openBtn.addEventListener('click', () => {
+            openBtn.classList.add('hidden');
+            formWrap.classList.remove('hidden');
+            formError.classList.add('hidden');
+            reasonInput.focus();
+          });
+
+          cancelBtn.addEventListener('click', () => {
+            formWrap.classList.add('hidden');
+            openBtn.classList.remove('hidden');
+            formError.classList.add('hidden');
+          });
+
+          submitBtn.addEventListener('click', async () => {
+            const trimmedReason = reasonInput.value.trim();
+            if (trimmedReason.length < 3) {
+              formError.textContent = 'Reason is required (at least 3 characters).';
+              formError.classList.remove('hidden');
+              reasonInput.focus();
+              return;
+            }
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Closing...';
+            formError.classList.add('hidden');
+            try {
+              const payload = { reason: trimmedReason };
+              if (outcomeSelect.value) {
+                payload.outcome = outcomeSelect.value;
+              }
+              const res = await authedFetch(
+                `${API_BASE}/api/v1/sos/${encodeURIComponent(inc.incident_id)}/admin-close`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(payload),
+                  signal: AbortSignal.timeout(8000),
+                },
+              );
+              if (!res) return;
+              if (!res.ok) {
+                let errMsg = `Admin close failed (HTTP ${res.status}).`;
+                try {
+                  const errJson = await res.json();
+                  if (errJson && errJson.detail) errMsg = String(errJson.detail);
+                } catch (_) {}
+                formError.textContent = errMsg;
+                formError.classList.remove('hidden');
+                return;
+              }
+              await pollActiveIncidents();
+            } catch (_) {
+              formError.textContent = 'Network error while closing incident. Please retry.';
+              formError.classList.remove('hidden');
+            } finally {
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Confirm Close';
+            }
+          });
+
+          btnRow.append(cancelBtn, submitBtn);
+          formWrap.append(reasonLabel, reasonInput, outcomeLabel, outcomeSelect, formError, btnRow);
+          adminPanel.append(openBtn, formWrap);
+          body.append(adminPanel);
+        }
+
         card.append(body);
         card._audioList = audioList;
         card._audioCount = audioCount;
         card._lifecycleBadge = lifecycleBadge;
         card._handlerRow = handlerRow;
+        card._resolveStatusBox = resolveStatusBox;
         card._isDuress = Boolean(inc.is_duress);
         card._locStatus = locStatus;
         updateCardLifecycleDisplay(card, inc);
         return card;
+      }
+
+      function unlockReviewAlertAudio() {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          if (!reviewAlertAudioCtx) {
+            reviewAlertAudioCtx = new AudioCtx();
+          }
+          if (reviewAlertAudioCtx.state === 'suspended') {
+            void reviewAlertAudioCtx.resume();
+          }
+        } catch (_) {}
+      }
+
+      function playAdminReviewAlertSound() {
+        if (reviewSoundMuted) return;
+        try {
+          unlockReviewAlertAudio();
+          if (!reviewAlertAudioCtx || reviewAlertAudioCtx.state !== 'running') return;
+          const now = reviewAlertAudioCtx.currentTime;
+          const notes = [880, 660, 990];
+          notes.forEach((freq, idx) => {
+            const osc = reviewAlertAudioCtx.createOscillator();
+            const gain = reviewAlertAudioCtx.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+            gain.gain.setValueAtTime(0.001, now + idx * 0.16);
+            gain.gain.exponentialRampToValueAtTime(0.16, now + idx * 0.16 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.14);
+            osc.connect(gain);
+            gain.connect(reviewAlertAudioCtx.destination);
+            osc.start(now + idx * 0.16);
+            osc.stop(now + idx * 0.16 + 0.15);
+          });
+        } catch (_) {}
+      }
+
+      function syncNeedsAdminReviewBanner(incidents) {
+        const flagged = incidents.filter((i) => Boolean(i.needs_admin_review));
+        if (flagged.length === 0) {
+          adminReviewBanner.classList.add('hidden');
+          seenAdminReviewIds.clear();
+          return;
+        }
+
+        const first = flagged[0];
+        const reasonDesc = (inc) =>
+          inc.needs_admin_review_reason === 'timeout' ? 'Timed out' : 'Student still needs help';
+        adminReviewBannerTitle.textContent = `${flagged.length} incident${flagged.length === 1 ? '' : 's'} flagged NEEDS ADMIN REVIEW`;
+        adminReviewBannerSummary.textContent = flagged
+          .map((inc) => `${inc.incident_id} (${inc.user_id}: ${reasonDesc(inc)})`)
+          .join(' • ');
+        adminReviewBanner.dataset.firstIncidentId = String(first.incident_id);
+        adminReviewBanner.classList.remove('hidden');
+
+        let hasNewlyFlagged = false;
+        for (const inc of flagged) {
+          if (!seenAdminReviewIds.has(inc.incident_id)) {
+            seenAdminReviewIds.add(inc.incident_id);
+            hasNewlyFlagged = true;
+          }
+        }
+        const nowMs = Date.now();
+        if (hasNewlyFlagged || nowMs - lastReviewSoundAt >= 15000) {
+          lastReviewSoundAt = nowMs;
+          playAdminReviewAlertSound();
+        }
       }
 
       function updateCardLifecycleDisplay(card, inc) {
@@ -754,6 +1000,40 @@
           row.textContent = `Handler: ${ackBy} acknowledged`;
         } else {
           row.textContent = 'Handler: Awaiting guard acknowledgement';
+        }
+
+        const statusBox = card._resolveStatusBox;
+        if (!statusBox) return;
+        const reqStatus = String(inc.resolve_request_status || 'none');
+        if (inc.needs_admin_review) {
+          const reasonLabel = inc.needs_admin_review_reason === 'timeout'
+            ? 'Student did not confirm within timeout'
+            : 'Student rejected resolve ("I still need help")';
+          const reqBy = inc.resolve_requested_by ? ` • Requested by ${inc.resolve_requested_by}` : '';
+          statusBox.className = 'rounded-lg bg-red-950/60 border border-red-500/70 px-3 py-2 text-xs font-semibold text-red-200';
+          statusBox.textContent = `NEEDS ADMIN REVIEW: ${reasonLabel}${reqBy}. Incident stays ACTIVE.`;
+          statusBox.classList.remove('hidden');
+        } else if (reqStatus === 'pending') {
+          const reqBy = inc.resolve_requested_by ? String(inc.resolve_requested_by) : 'guard';
+          let remainingText = '';
+          if (inc.resolve_request_expires_at) {
+            const diffSec = Math.max(0, Math.ceil((Date.parse(inc.resolve_request_expires_at) - Date.now()) / 1000));
+            if (Number.isFinite(diffSec)) {
+              remainingText = ` (${diffSec}s left)`;
+            }
+          }
+          const outcomeText = inc.resolve_requested_outcome ? ` • Outcome: ${inc.resolve_requested_outcome}` : '';
+          const noteText = inc.resolve_requested_note ? ` • Note: ${inc.resolve_requested_note}` : '';
+          statusBox.className = 'rounded-lg bg-sky-950/60 border border-sky-500/60 px-3 py-2 text-xs font-semibold text-sky-200';
+          statusBox.textContent = `Awaiting Student Confirm${remainingText} — requested by ${reqBy}${outcomeText}${noteText}`;
+          statusBox.classList.remove('hidden');
+        } else if (inc.is_duress) {
+          statusBox.className = 'rounded-lg bg-amber-950/60 border border-amber-500/70 px-3 py-2 text-xs font-semibold text-amber-200';
+          statusBox.textContent = 'DURESS ACTIVE — Student phone shows nothing. Only an admin can close.';
+          statusBox.classList.remove('hidden');
+        } else {
+          statusBox.textContent = '';
+          statusBox.classList.add('hidden');
         }
       }
 
@@ -968,6 +1248,7 @@
               : 'px-3 py-1.5 rounded-full bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200';
 
           renderMapMarkers(incidents);
+          syncNeedsAdminReviewBanner(incidents);
 
           if (incidents.length === 0) {
             renderedCards.clear();
@@ -1047,6 +1328,7 @@
 
       loginForm.addEventListener('submit', async (event) => {
         event.preventDefault();
+        unlockReviewAlertAudio();
         const userId = loginUserId.value.trim();
         const password = loginPassword.value;
 
@@ -1113,7 +1395,24 @@
         }
       });
 
+      muteReviewSoundBtn.addEventListener('click', () => {
+        reviewSoundMuted = !reviewSoundMuted;
+        muteReviewSoundBtn.textContent = reviewSoundMuted ? 'Unmute Alert Sound' : 'Mute Alert Sound';
+        if (!reviewSoundMuted) {
+          unlockReviewAlertAudio();
+          playAdminReviewAlertSound();
+        }
+      });
+
+      jumpReviewIncidentBtn.addEventListener('click', () => {
+        const targetId = adminReviewBanner.dataset.firstIncidentId;
+        if (!targetId) return;
+        const card = renderedCards.get(targetId);
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+
       refreshBtn.addEventListener('click', () => {
+        unlockReviewAlertAudio();
         loadCampusConfig(true);
         pollActiveIncidents();
       });

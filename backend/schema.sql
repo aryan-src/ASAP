@@ -66,8 +66,24 @@ CREATE TABLE IF NOT EXISTS incidents (
     responding_at TIMESTAMPTZ,
     resolved_by TEXT,
     resolved_at TIMESTAMPTZ,
-    resolved_outcome TEXT CHECK (resolved_outcome IS NULL OR resolved_outcome IN ('handled', 'false_alarm', 'referred_112', 'other', 'student_cancelled')),
+    resolved_outcome TEXT CHECK (resolved_outcome IS NULL OR resolved_outcome IN ('handled', 'false_alarm', 'referred_112', 'other', 'student_cancelled', 'admin_closed')),
     resolved_note TEXT,
+    resolve_request_status TEXT NOT NULL DEFAULT 'none' CHECK (resolve_request_status IN ('none', 'pending', 'confirmed', 'rejected', 'timed_out')),
+    resolve_requested_by TEXT,
+    resolve_requested_at TIMESTAMPTZ,
+    resolve_request_expires_at TIMESTAMPTZ,
+    resolve_requested_outcome TEXT CHECK (resolve_requested_outcome IS NULL OR resolve_requested_outcome IN ('handled', 'false_alarm', 'referred_112', 'other')),
+    resolve_requested_note TEXT,
+    resolve_responded_at TIMESTAMPTZ,
+    needs_admin_review BOOLEAN NOT NULL DEFAULT FALSE,
+    needs_admin_review_reason TEXT CHECK (needs_admin_review_reason IS NULL OR needs_admin_review_reason IN ('rejected_by_student', 'timeout')),
+    needs_admin_review_at TIMESTAMPTZ,
+    admin_closed_by TEXT,
+    admin_closed_at TIMESTAMPTZ,
+    admin_close_reason TEXT,
+    duress_masked_for_guard TEXT,
+    duress_masked_at TIMESTAMPTZ,
+    duress_masked_outcome TEXT CHECK (duress_masked_outcome IS NULL OR duress_masked_outcome IN ('handled', 'false_alarm', 'referred_112', 'other', 'student_cancelled')),
     visual_otp_color TEXT NOT NULL,
     visual_otp_code TEXT NOT NULL,
     nearest_sanctuary_id TEXT REFERENCES sanctuaries(id),
@@ -89,9 +105,24 @@ CREATE TABLE IF NOT EXISTS cancelled_client_sos (
 CREATE TABLE IF NOT EXISTS incident_events (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
-    event_type TEXT NOT NULL CHECK (event_type IN ('triggered', 'acknowledged', 'responding', 'resolved', 'student_cancelled', 'duress_pin_entered')),
+    event_type TEXT NOT NULL CHECK (
+        event_type IN (
+            'triggered',
+            'acknowledged',
+            'responding',
+            'resolve_requested',
+            'resolve_request_confirmed',
+            'resolve_request_rejected',
+            'resolve_request_timed_out',
+            'needs_admin_review_flagged',
+            'admin_closed',
+            'resolved',
+            'student_cancelled',
+            'duress_pin_entered'
+        )
+    ),
     actor_id TEXT NOT NULL,
-    actor_role TEXT NOT NULL CHECK (actor_role IN ('student', 'guard', 'admin')),
+    actor_role TEXT NOT NULL CHECK (actor_role IN ('student', 'guard', 'admin', 'system')),
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -107,10 +138,52 @@ CREATE TABLE IF NOT EXISTS audio_evidence (
     recorded_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- Append-only / immutability protection (compatible with cascade deletes, TRUNCATE, and asap.allow_cleanup)
+CREATE OR REPLACE FUNCTION prevent_evidence_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF current_setting('asap.allow_cleanup', true) = 'on' THEN
+        IF TG_OP = 'UPDATE' THEN
+            RETURN NEW;
+        END IF;
+        RETURN OLD;
+    END IF;
+
+    IF TG_OP = 'DELETE' AND NOT EXISTS (
+        SELECT 1 FROM incidents WHERE id = OLD.incident_id
+    ) THEN
+        RETURN OLD;
+    END IF;
+
+    RAISE EXCEPTION '% is append-only / immutable (% blocked)', TG_TABLE_NAME, TG_OP
+        USING ERRCODE = '42501';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_incident_events_immutable ON incident_events;
+CREATE TRIGGER trg_incident_events_immutable
+    BEFORE UPDATE OR DELETE ON incident_events
+    FOR EACH ROW
+    EXECUTE FUNCTION prevent_evidence_mutation();
+
+DROP TRIGGER IF EXISTS trg_audio_evidence_immutable ON audio_evidence;
+CREATE TRIGGER trg_audio_evidence_immutable
+    BEFORE UPDATE OR DELETE ON audio_evidence
+    FOR EACH ROW
+    EXECUTE FUNCTION prevent_evidence_mutation();
+
 -- Indexes for lightning-fast queries
 CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
 CREATE INDEX IF NOT EXISTS idx_incidents_campus_status ON incidents(campus_id, status);
 CREATE INDEX IF NOT EXISTS idx_incidents_campus_lifecycle ON incidents(campus_id, lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_incidents_pending_resolve_expires
+    ON incidents(resolve_request_expires_at)
+    WHERE resolve_request_status = 'pending' AND status = 'ACTIVE';
+CREATE INDEX IF NOT EXISTS idx_incidents_needs_admin_review
+    ON incidents(campus_id, needs_admin_review)
+    WHERE status IN ('ACTIVE', 'DURESS_ACTIVE');
 CREATE INDEX IF NOT EXISTS idx_incident_events_incident_created ON incident_events(incident_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sanctuaries_campus_active ON sanctuaries(campus_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_users_campus_role ON users(campus_id, role);

@@ -274,6 +274,7 @@ class AudioUploadResult {
   final int chunkIndex;
   final String? storagePath;
   final bool hashVerified;
+  final bool incidentClosed;
 
   const AudioUploadResult({
     required this.status,
@@ -281,6 +282,7 @@ class AudioUploadResult {
     required this.chunkIndex,
     this.storagePath,
     required this.hashVerified,
+    this.incidentClosed = false,
   });
 
   factory AudioUploadResult.fromJson(Map<String, dynamic> json) {
@@ -291,6 +293,7 @@ class AudioUploadResult {
       chunkIndex: (json['chunk_index'] as num).toInt(),
       storagePath: rawPath?.toString(),
       hashVerified: json['hash_verified'] as bool,
+      incidentClosed: (json['incident_closed'] as bool?) ?? false,
     );
   }
 }
@@ -514,6 +517,19 @@ class IncidentTransitionResult {
   final String? resolvedAt;
   final String? resolvedOutcome;
   final String? resolvedNote;
+  final String resolveRequestStatus;
+  final String? resolveRequestedBy;
+  final String? resolveRequestedAt;
+  final String? resolveRequestExpiresAt;
+  final String? resolveRequestedOutcome;
+  final String? resolveRequestedNote;
+  final String? resolveRespondedAt;
+  final bool needsAdminReview;
+  final String? needsAdminReviewReason;
+  final String? needsAdminReviewAt;
+  final String? adminClosedBy;
+  final String? adminClosedAt;
+  final String? adminCloseReason;
 
   const IncidentTransitionResult({
     required this.incidentId,
@@ -529,6 +545,19 @@ class IncidentTransitionResult {
     this.resolvedAt,
     this.resolvedOutcome,
     this.resolvedNote,
+    this.resolveRequestStatus = 'none',
+    this.resolveRequestedBy,
+    this.resolveRequestedAt,
+    this.resolveRequestExpiresAt,
+    this.resolveRequestedOutcome,
+    this.resolveRequestedNote,
+    this.resolveRespondedAt,
+    this.needsAdminReview = false,
+    this.needsAdminReviewReason,
+    this.needsAdminReviewAt,
+    this.adminClosedBy,
+    this.adminClosedAt,
+    this.adminCloseReason,
   });
 
   factory IncidentTransitionResult.fromJson(Map<String, dynamic> json) {
@@ -546,6 +575,126 @@ class IncidentTransitionResult {
       resolvedAt: json['resolved_at'] as String?,
       resolvedOutcome: json['resolved_outcome'] as String?,
       resolvedNote: json['resolved_note'] as String?,
+      resolveRequestStatus:
+          (json['resolve_request_status'] as String?) ?? 'none',
+      resolveRequestedBy: json['resolve_requested_by'] as String?,
+      resolveRequestedAt: json['resolve_requested_at'] as String?,
+      resolveRequestExpiresAt: json['resolve_request_expires_at'] as String?,
+      resolveRequestedOutcome: json['resolve_requested_outcome'] as String?,
+      resolveRequestedNote: json['resolve_requested_note'] as String?,
+      resolveRespondedAt: json['resolve_responded_at'] as String?,
+      needsAdminReview: (json['needs_admin_review'] as bool?) ?? false,
+      needsAdminReviewReason: json['needs_admin_review_reason'] as String?,
+      needsAdminReviewAt: json['needs_admin_review_at'] as String?,
+      adminClosedBy: json['admin_closed_by'] as String?,
+      adminClosedAt: json['admin_closed_at'] as String?,
+      adminCloseReason: json['admin_close_reason'] as String?,
+    );
+  }
+}
+
+class StudentResolveRequest {
+  final String status;
+  final String? requestedAt;
+  final String? expiresAt;
+  final int? remainingSeconds;
+
+  const StudentResolveRequest({
+    this.status = 'none',
+    this.requestedAt,
+    this.expiresAt,
+    this.remainingSeconds,
+  });
+
+  bool get isPending => status == 'pending';
+
+  factory StudentResolveRequest.fromJson(Map<String, dynamic> json) {
+    return StudentResolveRequest(
+      status: (json['status'] as String?) ?? 'none',
+      requestedAt: json['requested_at'] as String?,
+      expiresAt: json['expires_at'] as String?,
+      remainingSeconds: (json['remaining_seconds'] as num?)?.toInt(),
+    );
+  }
+}
+
+class StudentMyActiveSos {
+  final bool hasActiveIncident;
+  final bool explicitlyClosed;
+  final String? closedIncidentId;
+  final String? incidentId;
+  final String? clientSosId;
+  final String? status;
+  final String? visualOtpColor;
+  final String? visualOtpCode;
+  final NearestHaven? nearestHaven;
+  final String? createdAt;
+  final StudentResolveRequest? resolveRequest;
+
+  const StudentMyActiveSos({
+    required this.hasActiveIncident,
+    this.explicitlyClosed = false,
+    this.closedIncidentId,
+    this.incidentId,
+    this.clientSosId,
+    this.status,
+    this.visualOtpColor,
+    this.visualOtpCode,
+    this.nearestHaven,
+    this.createdAt,
+    this.resolveRequest,
+  });
+
+  factory StudentMyActiveSos.fromJson(Map<String, dynamic> json) {
+    final havenJson = json['nearest_haven'] as Map<String, dynamic>?;
+    final reqJson = json['resolve_request'] as Map<String, dynamic>?;
+    return StudentMyActiveSos(
+      hasActiveIncident: (json['has_active_incident'] as bool?) ?? false,
+      explicitlyClosed: (json['explicitly_closed'] as bool?) ?? false,
+      closedIncidentId: json['closed_incident_id'] as String?,
+      incidentId: json['incident_id'] as String?,
+      clientSosId: json['client_sos_id'] as String?,
+      status: json['status'] as String?,
+      visualOtpColor: json['visual_otp_color'] as String?,
+      visualOtpCode: json['visual_otp_code'] as String?,
+      nearestHaven:
+          havenJson != null ? NearestHaven.fromJson(havenJson) : null,
+      createdAt: json['created_at'] as String?,
+      resolveRequest:
+          reqJson != null ? StudentResolveRequest.fromJson(reqJson) : null,
+    );
+  }
+}
+
+class ResolveRespondResult {
+  final String decision;
+  final String action;
+  final String status;
+  final String incidentId;
+  final String? enrolledOfflinePinBundle;
+
+  const ResolveRespondResult({
+    required this.decision,
+    required this.action,
+    required this.status,
+    required this.incidentId,
+    this.enrolledOfflinePinBundle,
+  });
+
+  bool get isStopAll => action == 'STOP_ALL';
+  bool get isDuressStealth => action == 'FAKE_CANCEL_CONTINUE_SILENTLY';
+  bool get isRejected => action == 'REJECTED';
+
+  factory ResolveRespondResult.fromJson(
+    Map<String, dynamic> json, {
+    String? enrolledOfflinePinBundle,
+  }) {
+    return ResolveRespondResult(
+      decision: (json['decision'] as String?) ?? 'confirm',
+      action: json['action'] as String,
+      status: json['status'] as String,
+      incidentId: json['incident_id'] as String,
+      enrolledOfflinePinBundle: enrolledOfflinePinBundle,
     );
   }
 }
@@ -572,6 +721,19 @@ class ActiveIncident {
   final String? resolvedAt;
   final String? resolvedOutcome;
   final String? resolvedNote;
+  final String resolveRequestStatus;
+  final String? resolveRequestedBy;
+  final String? resolveRequestedAt;
+  final String? resolveRequestExpiresAt;
+  final String? resolveRequestedOutcome;
+  final String? resolveRequestedNote;
+  final String? resolveRespondedAt;
+  final bool needsAdminReview;
+  final String? needsAdminReviewReason;
+  final String? needsAdminReviewAt;
+  final String? adminClosedBy;
+  final String? adminClosedAt;
+  final String? adminCloseReason;
   final bool isDuress;
   final String visualOtpColor;
   final String visualOtpCode;
@@ -601,6 +763,19 @@ class ActiveIncident {
     this.resolvedAt,
     this.resolvedOutcome,
     this.resolvedNote,
+    this.resolveRequestStatus = 'none',
+    this.resolveRequestedBy,
+    this.resolveRequestedAt,
+    this.resolveRequestExpiresAt,
+    this.resolveRequestedOutcome,
+    this.resolveRequestedNote,
+    this.resolveRespondedAt,
+    this.needsAdminReview = false,
+    this.needsAdminReviewReason,
+    this.needsAdminReviewAt,
+    this.adminClosedBy,
+    this.adminClosedAt,
+    this.adminCloseReason,
     required this.isDuress,
     required this.visualOtpColor,
     required this.visualOtpCode,
@@ -613,6 +788,15 @@ class ActiveIncident {
   bool get isAcknowledged => lifecycleState == 'acknowledged';
   bool get isResponding => lifecycleState == 'responding';
   bool get isResolved => lifecycleState == 'resolved';
+  bool get isResolvePending => resolveRequestStatus == 'pending';
+  bool get isResolveRejected => resolveRequestStatus == 'rejected';
+  bool get isResolveTimedOut => resolveRequestStatus == 'timed_out';
+  bool get canRequestResolve =>
+      !isDuress &&
+      status == 'ACTIVE' &&
+      (isAcknowledged || isResponding) &&
+      resolveRequestStatus == 'none' &&
+      !needsAdminReview;
   bool get hasHandoffHandler =>
       respondingBy != null &&
       acknowledgedBy != null &&
@@ -663,6 +847,20 @@ class ActiveIncident {
       resolvedAt: json['resolved_at'] as String?,
       resolvedOutcome: json['resolved_outcome'] as String?,
       resolvedNote: json['resolved_note'] as String?,
+      resolveRequestStatus:
+          (json['resolve_request_status'] as String?) ?? 'none',
+      resolveRequestedBy: json['resolve_requested_by'] as String?,
+      resolveRequestedAt: json['resolve_requested_at'] as String?,
+      resolveRequestExpiresAt: json['resolve_request_expires_at'] as String?,
+      resolveRequestedOutcome: json['resolve_requested_outcome'] as String?,
+      resolveRequestedNote: json['resolve_requested_note'] as String?,
+      resolveRespondedAt: json['resolve_responded_at'] as String?,
+      needsAdminReview: (json['needs_admin_review'] as bool?) ?? false,
+      needsAdminReviewReason: json['needs_admin_review_reason'] as String?,
+      needsAdminReviewAt: json['needs_admin_review_at'] as String?,
+      adminClosedBy: json['admin_closed_by'] as String?,
+      adminClosedAt: json['admin_closed_at'] as String?,
+      adminCloseReason: json['admin_close_reason'] as String?,
       isDuress: (json['is_duress'] as bool?) ?? false,
       visualOtpColor: (json['visual_otp_color'] as String?) ?? '#FFBF00',
       visualOtpCode: (json['visual_otp_code'] as String?) ?? '',
@@ -762,10 +960,12 @@ class GuardPushAlert {
   }
 }
 
-/// Represents `ASAP_INCIDENT_UPDATE` or `ASAP_SOS_CANCELLED` data-only pushes.
+/// Represents lifecycle, cancellation, admin-review, and covert duress pushes.
 class GuardLifecyclePush {
   static const String typeIncidentUpdate = 'ASAP_INCIDENT_UPDATE';
   static const String typeSosCancelled = 'ASAP_SOS_CANCELLED';
+  static const String typeNeedsAdminReview = 'ASAP_NEEDS_ADMIN_REVIEW';
+  static const String typeDuressAlert = 'ASAP_DURESS_ALERT';
 
   final String type;
   final String incidentId;
@@ -774,6 +974,18 @@ class GuardLifecyclePush {
   final String? acknowledgedBy;
   final String? actorId;
   final String? resolvedOutcome;
+  final String? resolveRequestStatus;
+  final String? resolveRequestedBy;
+  final String? resolveRequestExpiresAt;
+  final bool needsAdminReview;
+  final String? needsAdminReviewReason;
+  final String? excludedGuardId;
+  final bool isDuress;
+  final String? nearestHavenName;
+  final String? locationStatus;
+  final int? locationAgeSeconds;
+  final String? visualOtpCode;
+  final String? visualOtpColor;
   final String? timestamp;
 
   const GuardLifecyclePush({
@@ -784,16 +996,39 @@ class GuardLifecyclePush {
     this.acknowledgedBy,
     this.actorId,
     this.resolvedOutcome,
+    this.resolveRequestStatus,
+    this.resolveRequestedBy,
+    this.resolveRequestExpiresAt,
+    this.needsAdminReview = false,
+    this.needsAdminReviewReason,
+    this.excludedGuardId,
+    this.isDuress = false,
+    this.nearestHavenName,
+    this.locationStatus,
+    this.locationAgeSeconds,
+    this.visualOtpCode,
+    this.visualOtpColor,
     this.timestamp,
   });
 
   bool get isStudentCancelled =>
       type == typeSosCancelled || resolvedOutcome == 'student_cancelled';
+  bool get isNeedsAdminReviewAlert => type == typeNeedsAdminReview;
+  bool get isDuressAlert => type == typeDuressAlert || isDuress;
+
+  bool shouldAlertGuard(String? currentUserId) {
+    final excluded = excludedGuardId?.trim() ?? '';
+    if (excluded.isEmpty || currentUserId == null) return true;
+    return excluded != currentUserId.trim();
+  }
 
   static GuardLifecyclePush? tryParse(Map<String, dynamic> data) {
     final type = data['type']?.toString().trim() ?? '';
     final incidentId = data['incident_id']?.toString().trim() ?? '';
-    if ((type != typeIncidentUpdate && type != typeSosCancelled) ||
+    if ((type != typeIncidentUpdate &&
+            type != typeSosCancelled &&
+            type != typeNeedsAdminReview &&
+            type != typeDuressAlert) ||
         incidentId.isEmpty) {
       return null;
     }
@@ -803,16 +1038,34 @@ class GuardLifecyclePush {
       return raw.isEmpty ? null : raw;
     }
 
+    final rawAge = opt('location_age_seconds');
+    final parsedAge = rawAge != null ? int.tryParse(rawAge) : null;
+
     return GuardLifecyclePush(
       type: type,
       incidentId: incidentId,
       studentId: opt('student_id') ?? 'Unknown student',
       lifecycleState: opt('lifecycle_state') ??
-          (type == typeSosCancelled ? 'resolved' : 'acknowledged'),
+          (type == typeSosCancelled ? 'resolved' : 'responding'),
       acknowledgedBy: opt('acknowledged_by'),
       actorId: opt('actor_id'),
       resolvedOutcome: opt('resolved_outcome') ??
           (type == typeSosCancelled ? 'student_cancelled' : null),
+      resolveRequestStatus: opt('resolve_request_status'),
+      resolveRequestedBy: opt('resolve_requested_by'),
+      resolveRequestExpiresAt: opt('resolve_request_expires_at'),
+      needsAdminReview:
+          data['needs_admin_review']?.toString().toLowerCase() == 'true' ||
+              type == typeNeedsAdminReview,
+      needsAdminReviewReason: opt('needs_admin_review_reason') ?? opt('reason'),
+      excludedGuardId: opt('excluded_guard_id'),
+      isDuress: data['is_duress']?.toString().toLowerCase() == 'true' ||
+          type == typeDuressAlert,
+      nearestHavenName: opt('nearest_haven_name'),
+      locationStatus: opt('location_status'),
+      locationAgeSeconds: parsedAge,
+      visualOtpCode: opt('visual_otp_code'),
+      visualOtpColor: opt('visual_otp_color'),
       timestamp: opt('timestamp'),
     );
   }

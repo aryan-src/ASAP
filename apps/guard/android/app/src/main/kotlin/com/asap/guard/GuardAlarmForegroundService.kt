@@ -556,6 +556,7 @@ class GuardAlarmForegroundService : Service() {
         const val CANCELLED_CHANNEL_ID = "asap_guard_sos_alerts"
         const val ALARM_NOTIFICATION_ID = 4201
         const val CANCELLED_NOTIFICATION_ID = 4202
+        const val URGENT_REVIEW_NOTIFICATION_ID = 4203
 
         const val INITIAL_CONTINUOUS_RING_MS = 5 * 60 * 1000L
         const val RERING_BURST_MS = 30 * 1000L
@@ -681,6 +682,38 @@ class GuardAlarmForegroundService : Service() {
                 .build()
             appCtx.getSystemService(NotificationManager::class.java)
                 .notify(CANCELLED_NOTIFICATION_ID, notif)
+        }
+
+        fun showUrgentReviewNotification(
+            context: Context,
+            incidentId: String,
+            title: String,
+            body: String,
+        ) {
+            val appCtx = context.applicationContext
+            ensureCancelledChannel(appCtx)
+            val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_INCIDENT_ID, incidentId)
+            }
+            val pi = PendingIntent.getActivity(
+                appCtx,
+                URGENT_REVIEW_NOTIFICATION_ID + incidentId.hashCode(),
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(appCtx, CANCELLED_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            appCtx.getSystemService(NotificationManager::class.java)
+                .notify(URGENT_REVIEW_NOTIFICATION_ID + (incidentId.hashCode() and 0x0FFF), notif)
         }
 
         fun startAlarm(context: Context, payload: Map<String, String>) {

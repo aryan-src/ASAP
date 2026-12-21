@@ -53,6 +53,15 @@ class ConflictException extends ApiHttpException {
     if (conflictReason == 'already_resolved' || lifecycleState == 'resolved') {
       return 'Already resolved';
     }
+    if (conflictReason == 'resolve_request_pending') {
+      return 'Confirmation already pending from student';
+    }
+    if (conflictReason == 'needs_admin_review') {
+      return 'Needs Admin Review — only an admin can close this incident';
+    }
+    if (conflictReason == 'duress_active') {
+      return 'Duress incident — only an admin can close this incident';
+    }
     return message;
   }
 }
@@ -525,6 +534,114 @@ class ApiService {
     );
   }
 
+  /// Polls `GET <baseUrl>/api/v1/sos/my-active` for active non-duress SOS
+  /// state, pending resolve confirmation requests, or explicit closure.
+  static Future<StudentMyActiveSos> fetchMyActiveSos(
+    String rawBaseUrl, {
+    String? currentIncidentId,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+    final trimmedId = currentIncidentId?.trim() ?? '';
+    final query = (trimmedId.isNotEmpty && !trimmedId.startsWith('OFFLINE_'))
+        ? '?incident_id=${Uri.encodeQueryComponent(trimmedId)}'
+        : '';
+
+    try {
+      final headers = await _buildHeaders(authToken: authToken);
+      final response = await httpClient
+          .get(
+            Uri.parse('$baseUrl/api/v1/sos/my-active$query'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 6));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return StudentMyActiveSos.fromJson(data);
+      }
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'sos_my_active',
+        fallbackPrefix: 'Active SOS poll failed',
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Submits the student's response (`confirm` with PIN/proof or `reject`) to a
+  /// guard's resolve request via `POST <baseUrl>/api/v1/sos/<incidentId>/resolve-request/respond`.
+  static Future<ResolveRespondResult> respondToResolveRequest({
+    required String baseUrl,
+    required String incidentId,
+    required String decision,
+    String? pin,
+    OfflineCancelProof? offlineProof,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    if (decision == 'confirm') {
+      String? enrolledBundle;
+      final data = await _postStudentPinAction(
+        rawBaseUrl: baseUrl,
+        path: '/api/v1/sos/$incidentId/resolve-request/respond',
+        body: _buildCancelAuthBody(
+          pin: pin,
+          offlineProof: offlineProof,
+          extra: const {'decision': 'confirm'},
+        ),
+        source: 'resolve_request_respond',
+        fallbackPrefix: 'Resolve confirmation failed',
+        authToken: authToken,
+        client: client,
+        onEnrolledBundle: (val) => enrolledBundle = val,
+      );
+      return ResolveRespondResult.fromJson(
+        data,
+        enrolledOfflinePinBundle: enrolledBundle,
+      );
+    }
+
+    final normalizedBase = normalizeBaseUrl(baseUrl);
+    final httpClient = client ?? http.Client();
+    try {
+      final headers = await _buildHeaders(
+        authToken: authToken,
+        extra: const {'Content-Type': 'application/json'},
+      );
+      final response = await httpClient
+          .post(
+            Uri.parse(
+              '$normalizedBase/api/v1/sos/$incidentId/resolve-request/respond',
+            ),
+            headers: headers,
+            body: jsonEncode({'decision': decision}),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return ResolveRespondResult.fromJson(data);
+      }
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: 'resolve_request_respond',
+        fallbackPrefix: 'Resolve response failed',
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
   /// Registers this device's FCM token via `POST <baseUrl>/api/v1/users/fcm-token`.
   static Future<void> registerFcmToken({
     required String baseUrl,
@@ -725,7 +842,34 @@ class ApiService {
     );
   }
 
-  /// Resolves a `responding` incident via `POST <baseUrl>/api/v1/sos/<incidentId>/resolve`.
+  /// Requests student confirmation to resolve an `acknowledged` or `responding`
+  /// incident via `POST <baseUrl>/api/v1/sos/<incidentId>/resolve-request`.
+  /// Incident remains ACTIVE and recording continues until student confirms or admin closes.
+  static Future<IncidentTransitionResult> requestResolveIncident(
+    String rawBaseUrl, {
+    required String incidentId,
+    required IncidentResolveOutcome outcome,
+    String? note,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final trimmedNote = note?.trim();
+    return _postTransition(
+      rawBaseUrl: rawBaseUrl,
+      path: '/api/v1/sos/$incidentId/resolve-request',
+      source: 'request_resolve_sos',
+      fallbackPrefix: 'Resolve request failed',
+      body: {
+        'outcome': outcome.apiValue,
+        if (trimmedNote != null && trimmedNote.isNotEmpty) 'note': trimmedNote,
+      },
+      authToken: authToken,
+      client: client,
+    );
+  }
+
+  /// Legacy direct resolve endpoint (guards receive 403; retained for testing enforcement).
+  @Deprecated('Use requestResolveIncident instead')
   static Future<IncidentTransitionResult> resolveIncident(
     String rawBaseUrl, {
     required String incidentId,

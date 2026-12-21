@@ -546,6 +546,7 @@ class _IncidentCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Expanded(
                     child: Text(
@@ -560,18 +561,35 @@ class _IncidentCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (incident.isDuress) ...[
-                    const _BadgeChip(
-                      label: 'DURESS',
-                      backgroundColor: Color(0xFF78350F),
-                      borderColor: Color(0xFFF59E0B),
-                      textColor: Color(0xFFFDE68A),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  LifecycleStateChip(incident: incident),
-                  const SizedBox(width: 6),
-                  LocationStatusChip(incident: incident),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      if (incident.isDuress)
+                        const _BadgeChip(
+                          label: 'DURESS',
+                          backgroundColor: Color(0xFF78350F),
+                          borderColor: Color(0xFFF59E0B),
+                          textColor: Color(0xFFFDE68A),
+                        ),
+                      if (incident.needsAdminReview)
+                        const _BadgeChip(
+                          label: 'NEEDS ADMIN REVIEW',
+                          backgroundColor: Color(0xFF7F1D1D),
+                          borderColor: Color(0xFFF87171),
+                          textColor: Color(0xFFFECACA),
+                        ),
+                      if (incident.isResolvePending)
+                        const _BadgeChip(
+                          label: 'CONFIRM PENDING',
+                          backgroundColor: Color(0xFF0C4A6E),
+                          borderColor: Color(0xFF38BDF8),
+                          textColor: Color(0xFFBAE6FD),
+                        ),
+                      LifecycleStateChip(incident: incident),
+                      LocationStatusChip(incident: incident),
+                    ],
+                  ),
                 ],
               ),
               const SizedBox(height: 6),

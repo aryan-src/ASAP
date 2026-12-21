@@ -110,6 +110,7 @@ class AudioEvidenceService {
   String? _localSosId;
   String? _userId;
   void Function(AudioEvidenceState)? _onStatusChanged;
+  VoidCallback? _onIncidentClosed;
 
   AudioEvidenceService({
     OfflineQueueService? offlineQueue,
@@ -175,9 +176,11 @@ class AudioEvidenceService {
     String? localSosId,
     String? userId,
     required void Function(AudioEvidenceState) onStatusChanged,
+    VoidCallback? onIncidentClosed,
   }) async {
     await stop();
     _onStatusChanged = onStatusChanged;
+    _onIncidentClosed = onIncidentClosed;
 
     final bool hasPermission;
     try {
@@ -395,6 +398,9 @@ class AudioEvidenceService {
 
       if (result.status == 'saved') {
         await _deleteFileQuietly(path);
+      }
+      if (result.incidentClosed) {
+        _onIncidentClosed?.call();
       }
     } catch (_) {
       // Keep local .m4a clip and enqueue for auto-upload when signal returns

@@ -74,6 +74,40 @@ class AsapGuardMessagingService : FlutterFirebaseMessagingService() {
                     )
                 }
             }
+
+            "ASAP_NEEDS_ADMIN_REVIEW" -> {
+                if (!GuardAlarmForegroundService.isGuardLoggedIn(applicationContext)) {
+                    Log.i(TAG, "Ignored ASAP_NEEDS_ADMIN_REVIEW for $incidentId while logged out.")
+                    return
+                }
+                val studentId = data["student_id"]?.trim().orEmpty()
+                val reason = data["reason"]?.trim().orEmpty()
+                val detail = if (reason == "timeout") {
+                    "Confirmation timed out — Admin review required ($studentId)"
+                } else {
+                    "Student still needs help — Admin review required ($studentId)"
+                }
+                GuardAlarmForegroundService.showUrgentReviewNotification(
+                    applicationContext,
+                    incidentId = incidentId,
+                    title = "Needs Admin Review: $incidentId",
+                    body = detail,
+                )
+            }
+
+            "ASAP_DURESS_ALERT" -> {
+                if (!GuardAlarmForegroundService.isGuardLoggedIn(applicationContext)) {
+                    Log.i(TAG, "Ignored ASAP_DURESS_ALERT for $incidentId while logged out.")
+                    return
+                }
+                val studentId = data["student_id"]?.trim().orEmpty()
+                GuardAlarmForegroundService.showUrgentReviewNotification(
+                    applicationContext,
+                    incidentId = incidentId,
+                    title = "DURESS ALERT: $studentId",
+                    body = "Covert duress PIN entered on $incidentId — Admin close only",
+                )
+            }
         }
     }
 
