@@ -5,6 +5,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 
+import 'screens/guard_alarm_screen.dart';
 import 'screens/guard_incidents_screen.dart';
 import 'screens/guard_login_screen.dart';
 import 'services/guard_app_controller.dart';
@@ -57,11 +58,13 @@ class AsapGuardApp extends StatefulWidget {
 class _AsapGuardAppState extends State<AsapGuardApp> {
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   bool _wasAuthenticated = false;
+  bool _wasShowingAlarm = false;
 
   @override
   void initState() {
     super.initState();
     _wasAuthenticated = widget.controller.isAuthenticated;
+    _wasShowingAlarm = widget.controller.shouldShowFullScreenAlarm;
     widget.controller.addListener(_onControllerChanged);
   }
 
@@ -71,6 +74,7 @@ class _AsapGuardAppState extends State<AsapGuardApp> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
       _wasAuthenticated = widget.controller.isAuthenticated;
+      _wasShowingAlarm = widget.controller.shouldShowFullScreenAlarm;
       widget.controller.addListener(_onControllerChanged);
     }
   }
@@ -83,11 +87,15 @@ class _AsapGuardAppState extends State<AsapGuardApp> {
 
   void _onControllerChanged() {
     final isNowAuthenticated = widget.controller.isAuthenticated;
-    // Pop any pushed incident detail screen immediately upon logout or 401 expiry.
-    if (_wasAuthenticated && !isNowAuthenticated) {
+    final isNowShowingAlarm = widget.controller.shouldShowFullScreenAlarm;
+    // Pop pushed detail/setup screens immediately upon logout, 401 expiry, or
+    // whenever a locked-screen / urgent full-screen alarm activates.
+    if ((_wasAuthenticated && !isNowAuthenticated) ||
+        (!_wasShowingAlarm && isNowShowingAlarm)) {
       _navigatorKey.currentState?.popUntil((route) => route.isFirst);
     }
     _wasAuthenticated = isNowAuthenticated;
+    _wasShowingAlarm = isNowShowingAlarm;
     if (mounted) {
       setState(() {});
     }
@@ -112,13 +120,18 @@ class _AsapGuardAppState extends State<AsapGuardApp> {
           ? const Scaffold(
               body: Center(child: CircularProgressIndicator()),
             )
-          : (widget.controller.isAuthenticated
-              ? GuardIncidentsScreen(
+          : (widget.controller.shouldShowFullScreenAlarm
+              ? GuardAlarmScreen(
                   controller: widget.controller,
-                  mapTileProvider: widget.mapTileProvider,
-                  audioPlayerFactory: widget.audioPlayerFactory,
+                  alarm: widget.controller.activeAlarm!,
                 )
-              : GuardLoginScreen(controller: widget.controller)),
+              : (widget.controller.isAuthenticated
+                  ? GuardIncidentsScreen(
+                      controller: widget.controller,
+                      mapTileProvider: widget.mapTileProvider,
+                      audioPlayerFactory: widget.audioPlayerFactory,
+                    )
+                  : GuardLoginScreen(controller: widget.controller))),
     );
   }
 }

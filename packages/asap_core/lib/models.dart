@@ -441,6 +441,67 @@ class AudioSignedChunk {
   }
 }
 
+enum IncidentResolveOutcome {
+  handled('handled', 'Handled'),
+  falseAlarm('false_alarm', 'False alarm'),
+  referred112('referred_112', 'Referred to 112'),
+  other('other', 'Other');
+
+  final String apiValue;
+  final String label;
+  const IncidentResolveOutcome(this.apiValue, this.label);
+}
+
+class IncidentTransitionResult {
+  final String incidentId;
+  final String status;
+  final String lifecycleState;
+  final String actorId;
+  final bool isOriginalHandler;
+  final String? acknowledgedBy;
+  final String? acknowledgedAt;
+  final String? respondingBy;
+  final String? respondingAt;
+  final String? resolvedBy;
+  final String? resolvedAt;
+  final String? resolvedOutcome;
+  final String? resolvedNote;
+
+  const IncidentTransitionResult({
+    required this.incidentId,
+    required this.status,
+    required this.lifecycleState,
+    required this.actorId,
+    required this.isOriginalHandler,
+    this.acknowledgedBy,
+    this.acknowledgedAt,
+    this.respondingBy,
+    this.respondingAt,
+    this.resolvedBy,
+    this.resolvedAt,
+    this.resolvedOutcome,
+    this.resolvedNote,
+  });
+
+  factory IncidentTransitionResult.fromJson(Map<String, dynamic> json) {
+    return IncidentTransitionResult(
+      incidentId: json['incident_id'] as String,
+      status: json['status'] as String,
+      lifecycleState: json['lifecycle_state'] as String,
+      actorId: json['actor_id'] as String,
+      isOriginalHandler: (json['is_original_handler'] as bool?) ?? false,
+      acknowledgedBy: json['acknowledged_by'] as String?,
+      acknowledgedAt: json['acknowledged_at'] as String?,
+      respondingBy: json['responding_by'] as String?,
+      respondingAt: json['responding_at'] as String?,
+      resolvedBy: json['resolved_by'] as String?,
+      resolvedAt: json['resolved_at'] as String?,
+      resolvedOutcome: json['resolved_outcome'] as String?,
+      resolvedNote: json['resolved_note'] as String?,
+    );
+  }
+}
+
 class ActiveIncident {
   final String incidentId;
   final String userId;
@@ -454,6 +515,15 @@ class ActiveIncident {
   final double? locationAccuracyM;
   final int? batteryLevel;
   final String status;
+  final String lifecycleState;
+  final String? acknowledgedBy;
+  final String? acknowledgedAt;
+  final String? respondingBy;
+  final String? respondingAt;
+  final String? resolvedBy;
+  final String? resolvedAt;
+  final String? resolvedOutcome;
+  final String? resolvedNote;
   final bool isDuress;
   final String visualOtpColor;
   final String visualOtpCode;
@@ -474,6 +544,15 @@ class ActiveIncident {
     this.locationAccuracyM,
     this.batteryLevel,
     required this.status,
+    this.lifecycleState = 'triggered',
+    this.acknowledgedBy,
+    this.acknowledgedAt,
+    this.respondingBy,
+    this.respondingAt,
+    this.resolvedBy,
+    this.resolvedAt,
+    this.resolvedOutcome,
+    this.resolvedNote,
     required this.isDuress,
     required this.visualOtpColor,
     required this.visualOtpCode,
@@ -481,6 +560,15 @@ class ActiveIncident {
     required this.createdAt,
     this.audioEvidence = const <IncidentAudioEvidenceItem>[],
   });
+
+  bool get isTriggered => lifecycleState == 'triggered';
+  bool get isAcknowledged => lifecycleState == 'acknowledged';
+  bool get isResponding => lifecycleState == 'responding';
+  bool get isResolved => lifecycleState == 'resolved';
+  bool get hasHandoffHandler =>
+      respondingBy != null &&
+      acknowledgedBy != null &&
+      respondingBy != acknowledgedBy;
 
   bool get hasUsableCoordinates =>
       locationStatus != SosLocationFix.sourceUnavailable &&
@@ -518,6 +606,15 @@ class ActiveIncident {
       locationAccuracyM: (json['location_accuracy_m'] as num?)?.toDouble(),
       batteryLevel: (json['battery_level'] as num?)?.toInt(),
       status: (json['status'] as String?) ?? 'ACTIVE',
+      lifecycleState: (json['lifecycle_state'] as String?) ?? 'triggered',
+      acknowledgedBy: json['acknowledged_by'] as String?,
+      acknowledgedAt: json['acknowledged_at'] as String?,
+      respondingBy: json['responding_by'] as String?,
+      respondingAt: json['responding_at'] as String?,
+      resolvedBy: json['resolved_by'] as String?,
+      resolvedAt: json['resolved_at'] as String?,
+      resolvedOutcome: json['resolved_outcome'] as String?,
+      resolvedNote: json['resolved_note'] as String?,
       isDuress: (json['is_duress'] as bool?) ?? false,
       visualOtpColor: (json['visual_otp_color'] as String?) ?? '#FFBF00',
       visualOtpCode: (json['visual_otp_code'] as String?) ?? '',
@@ -614,5 +711,61 @@ class GuardPushAlert {
         ? 'Nearest Safe Haven: Unavailable'
         : 'Nearest Safe Haven: $nearestHavenName';
     return '$havenText • $locationStatusText';
+  }
+}
+
+/// Represents `ASAP_INCIDENT_UPDATE` or `ASAP_SOS_CANCELLED` data-only pushes.
+class GuardLifecyclePush {
+  static const String typeIncidentUpdate = 'ASAP_INCIDENT_UPDATE';
+  static const String typeSosCancelled = 'ASAP_SOS_CANCELLED';
+
+  final String type;
+  final String incidentId;
+  final String studentId;
+  final String lifecycleState;
+  final String? acknowledgedBy;
+  final String? actorId;
+  final String? resolvedOutcome;
+  final String? timestamp;
+
+  const GuardLifecyclePush({
+    required this.type,
+    required this.incidentId,
+    required this.studentId,
+    required this.lifecycleState,
+    this.acknowledgedBy,
+    this.actorId,
+    this.resolvedOutcome,
+    this.timestamp,
+  });
+
+  bool get isStudentCancelled =>
+      type == typeSosCancelled || resolvedOutcome == 'student_cancelled';
+
+  static GuardLifecyclePush? tryParse(Map<String, dynamic> data) {
+    final type = data['type']?.toString().trim() ?? '';
+    final incidentId = data['incident_id']?.toString().trim() ?? '';
+    if ((type != typeIncidentUpdate && type != typeSosCancelled) ||
+        incidentId.isEmpty) {
+      return null;
+    }
+
+    String? opt(String key) {
+      final raw = data[key]?.toString().trim() ?? '';
+      return raw.isEmpty ? null : raw;
+    }
+
+    return GuardLifecyclePush(
+      type: type,
+      incidentId: incidentId,
+      studentId: opt('student_id') ?? 'Unknown student',
+      lifecycleState: opt('lifecycle_state') ??
+          (type == typeSosCancelled ? 'resolved' : 'acknowledged'),
+      acknowledgedBy: opt('acknowledged_by'),
+      actorId: opt('actor_id'),
+      resolvedOutcome: opt('resolved_outcome') ??
+          (type == typeSosCancelled ? 'student_cancelled' : null),
+      timestamp: opt('timestamp'),
+    );
   }
 }

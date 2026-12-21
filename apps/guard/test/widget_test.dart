@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:asap_core/asap_core.dart';
 import 'package:asap_guard/main.dart';
 import 'package:asap_guard/screens/guard_incident_detail_screen.dart';
+import 'package:asap_guard/services/guard_alarm_platform.dart';
 import 'package:asap_guard/services/guard_app_controller.dart';
 import 'package:asap_guard/services/guard_audio_controller.dart';
 import 'package:asap_guard/services/guard_fcm_service.dart';
@@ -158,6 +159,61 @@ class _FakePlayer implements GuardAudioPlayerAdapter {
     await posCtrl.close();
     await durCtrl.close();
     await doneCtrl.close();
+  }
+}
+
+class _FakeAlarmPlatform implements GuardAlarmPlatform {
+  final StreamController<GuardAlarmState> _stateCtrl =
+      StreamController<GuardAlarmState>.broadcast();
+  final StreamController<AlarmStopEvent> _stopCtrl =
+      StreamController<AlarmStopEvent>.broadcast();
+  final StreamController<CancelledNoticeEvent> _cancelCtrl =
+      StreamController<CancelledNoticeEvent>.broadcast();
+
+  @override
+  Stream<GuardAlarmState> get onAlarmStateChanged => _stateCtrl.stream;
+  @override
+  Stream<AlarmStopEvent> get onAlarmStopped => _stopCtrl.stream;
+  @override
+  Stream<CancelledNoticeEvent> get onCancelledNotice => _cancelCtrl.stream;
+
+  @override
+  Future<void> setGuardLoggedIn(bool loggedIn) async {}
+  @override
+  Future<GuardAlarmState?> getActiveAlarmState() async => null;
+  @override
+  Future<CancelledNoticeEvent?> popPendingCancelledNotice() async => null;
+  @override
+  Future<void> triggerAlarmNow(GuardAlarmState state) async {}
+  @override
+  Future<void> silenceAlarm() async {}
+  @override
+  Future<void> stopAlarm({String? incidentId, String reason = 'stopped'}) async {}
+  @override
+  Future<GuardSetupCheckStatus> getSetupCheckStatus() async =>
+      const GuardSetupCheckStatus(
+        notificationsGranted: true,
+        fullScreenIntentGranted: true,
+        batteryOptimizationIgnored: true,
+        alarmVolumePercent: 100,
+        dndPolicyAccessGranted: true,
+        interruptionFilter: 'all',
+      );
+  @override
+  Future<bool> requestNotificationPermission() async => true;
+  @override
+  Future<void> openFullScreenIntentSettings() async {}
+  @override
+  Future<void> openBatteryOptimizationSettings() async {}
+  @override
+  Future<void> openAlarmVolumeSettings() async {}
+  @override
+  Future<void> openDndPolicySettings() async {}
+  @override
+  Future<void> dispose() async {
+    await _stateCtrl.close();
+    await _stopCtrl.close();
+    await _cancelCtrl.close();
   }
 }
 
@@ -354,6 +410,7 @@ void main() {
         httpClient: mockClient,
         observeLifecycle: false,
       ),
+      alarmPlatform: _FakeAlarmPlatform(),
       httpClient: mockClient,
     );
     addTearDown(controller.dispose);
@@ -409,10 +466,7 @@ void main() {
     expect(find.text('Stale GPS (2m old)'), findsOneWidget);
     expect(find.text('GPS unavailable'), findsOneWidget);
     expect(find.text('DURESS'), findsOneWidget);
-    // Ensure zero Step 8 lifecycle buttons are present
-    expect(find.text('Acknowledge'), findsNothing);
-    expect(find.text('En Route'), findsNothing);
-    expect(find.text('Resolve'), findsNothing);
+    expect(find.text('TRIGGERED'), findsNWidgets(3));
 
     // Open INC_LIVE detail -> configured tile layer + attribution + live pin + audio playback
     await tester.tap(find.byKey(const ValueKey('incident_card_INC_LIVE')));
@@ -431,7 +485,6 @@ void main() {
       find.byKey(const ValueKey('sos_marker_live_INC_LIVE')),
       findsOneWidget,
     );
-    expect(find.text('SHA-256 Verified'), findsOneWidget);
 
     final detailScrollable = find.descendant(
       of: find.byKey(const ValueKey('guard_detail_listview')),
@@ -446,6 +499,7 @@ void main() {
       find.byKey(const ValueKey('audio_play_button_1')),
     );
     await tester.pumpAndSettle();
+    expect(find.text('SHA-256 Verified'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('audio_play_button_1')));
     await tester.pumpAndSettle();
     expect(
@@ -487,7 +541,7 @@ void main() {
 
     // 401 on poll immediately stops poller & pops back to GuardLoginScreen
     force401 = true;
-    await controller.refreshIncidentsNow();
+    await tester.runAsync(() => controller.refreshIncidentsNow());
     await tester.pumpAndSettle();
 
     expect(controller.isAuthenticated, isFalse);
@@ -543,6 +597,7 @@ void main() {
         httpClient: mockClient,
         observeLifecycle: false,
       ),
+      alarmPlatform: _FakeAlarmPlatform(),
       httpClient: mockClient,
     );
     addTearDown(controller.dispose);
@@ -590,7 +645,22 @@ void main() {
     });
     await tester.pumpAndSettle();
 
-    // Exactly one banner for INC_DEDUP_9 and no raw coordinates inside it
+    // Full-screen alarm opens without raw coordinates
+    expect(
+      find.byKey(const ValueKey('guard_alarm_screen_INC_DEDUP_9')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('26.784113'), findsNothing);
+    expect(find.textContaining('80.992029'), findsNothing);
+
+    // Tap SILENCE SOUND ONLY -> sound stops while incident stays unacknowledged & banner appears once
+    await tester.tap(find.byKey(const ValueKey('guard_alarm_silence_button')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey('guard_unacknowledged_alarm_bar_INC_DEDUP_9')),
+      findsOneWidget,
+    );
     expect(
       find.byKey(const ValueKey('guard_urgent_banner_INC_DEDUP_9')),
       findsOneWidget,

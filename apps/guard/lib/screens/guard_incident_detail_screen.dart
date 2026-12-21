@@ -1,9 +1,9 @@
 import 'dart:async';
 
 import 'package:asap_core/asap_core.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../services/guard_app_controller.dart';
 import '../services/guard_audio_controller.dart';
@@ -35,6 +35,8 @@ class _GuardIncidentDetailScreenState extends State<GuardIncidentDetailScreen> {
   late ActiveIncident _incident;
   bool _incidentResolvedRemotely = false;
   int _lastKnownAudioCount = 0;
+  String? _actionMessage;
+  bool _actionIsError = false;
 
   @override
   void initState() {
@@ -101,6 +103,109 @@ class _GuardIncidentDetailScreenState extends State<GuardIncidentDetailScreen> {
     }
   }
 
+  Future<void> _handleAcknowledge() async {
+    setState(() {
+      _actionMessage = null;
+      _actionIsError = false;
+    });
+    try {
+      final res =
+          await widget.controller.acknowledgeIncident(_incident.incidentId);
+      if (!mounted || res == null) return;
+      setState(() {
+        _actionMessage = 'Acknowledged by ${res.actorId}.';
+        _actionIsError = false;
+      });
+    } on ConflictException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _actionMessage = e.toGuardFriendlyMessage();
+        _actionIsError = true;
+      });
+    } on ApiUnauthorizedException {
+      // Handled globally by handleUnauthorized().
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _actionMessage = 'Network error — tap Acknowledge to retry.';
+        _actionIsError = true;
+      });
+    }
+  }
+
+  Future<void> _handleEnRoute() async {
+    setState(() {
+      _actionMessage = null;
+      _actionIsError = false;
+    });
+    try {
+      final res =
+          await widget.controller.markIncidentEnRoute(_incident.incidentId);
+      if (!mounted || res == null) return;
+      setState(() {
+        _actionMessage = res.isOriginalHandler
+            ? 'Marked en route by ${res.actorId}.'
+            : 'Marked en route by ${res.actorId} (originally acknowledged by ${res.acknowledgedBy ?? "another guard"}).';
+        _actionIsError = false;
+      });
+    } on ConflictException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _actionMessage = e.toGuardFriendlyMessage();
+        _actionIsError = true;
+      });
+    } on ApiUnauthorizedException {
+      // Handled globally.
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _actionMessage = 'Network error — tap En route to retry.';
+        _actionIsError = true;
+      });
+    }
+  }
+
+  Future<void> _handleResolve() async {
+    final result = await _showResolveDialog();
+    if (result == null || !mounted) return;
+
+    setState(() {
+      _actionMessage = null;
+      _actionIsError = false;
+    });
+    try {
+      final res = await widget.controller.resolveIncident(
+        _incident.incidentId,
+        outcome: result.outcome,
+        note: result.note,
+      );
+      if (!mounted || res == null) return;
+      Navigator.of(context).pop();
+    } on ConflictException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _actionMessage = e.toGuardFriendlyMessage();
+        _actionIsError = true;
+      });
+    } on ApiUnauthorizedException {
+      // Handled globally.
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _actionMessage = 'Network error — tap Resolve to retry.';
+        _actionIsError = true;
+      });
+    }
+  }
+
+  Future<({IncidentResolveOutcome outcome, String? note})?>
+      _showResolveDialog() {
+    return showDialog<({IncidentResolveOutcome outcome, String? note})>(
+      context: context,
+      builder: (_) => const _ResolveIncidentDialog(),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final campus = widget.controller.campusConfig;
@@ -137,7 +242,7 @@ class _GuardIncidentDetailScreenState extends State<GuardIncidentDetailScreen> {
                 border: Border.all(color: const Color(0xFF22C55E)),
               ),
               child: const Text(
-                'This incident is no longer active (cancelled or resolved by student).',
+                'This incident is no longer active (cancelled by student or resolved).',
                 style: TextStyle(color: Color(0xFFBBF7D0), fontSize: 13),
               ),
             ),
@@ -175,6 +280,16 @@ class _GuardIncidentDetailScreenState extends State<GuardIncidentDetailScreen> {
             batteryText: batteryText,
           ),
           const SizedBox(height: 12),
+          _LifecycleControlsCard(
+            incident: _incident,
+            busy: widget.controller.isTransitionBusy,
+            actionMessage: _actionMessage,
+            actionIsError: _actionIsError,
+            onAcknowledge: _handleAcknowledge,
+            onEnRoute: _handleEnRoute,
+            onResolve: _handleResolve,
+          ),
+          const SizedBox(height: 12),
           _IncidentMapCard(
             incident: _incident,
             campus: campus,
@@ -187,6 +302,136 @@ class _GuardIncidentDetailScreenState extends State<GuardIncidentDetailScreen> {
             onRefresh: () => unawaited(_refreshAudioSafely()),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _LifecycleControlsCard extends StatelessWidget {
+  final ActiveIncident incident;
+  final bool busy;
+  final String? actionMessage;
+  final bool actionIsError;
+  final VoidCallback onAcknowledge;
+  final VoidCallback onEnRoute;
+  final VoidCallback onResolve;
+
+  const _LifecycleControlsCard({
+    required this.incident,
+    required this.busy,
+    this.actionMessage,
+    this.actionIsError = false,
+    required this.onAcknowledge,
+    required this.onEnRoute,
+    required this.onResolve,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      color: const Color(0xFF0F172A),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: Color(0xFF1E293B)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Response Lifecycle',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+                LifecycleStateChip(incident: incident),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              formatHandlerLine(incident),
+              style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 13),
+            ),
+            if (incident.hasHandoffHandler) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Note: ${incident.respondingBy} took over en route after ${incident.acknowledgedBy} acknowledged.',
+                style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 12),
+              ),
+            ],
+            if (actionMessage != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                key: const ValueKey('detail_lifecycle_feedback'),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: actionIsError
+                      ? const Color(0xFF7F1D1D).withValues(alpha: 0.65)
+                      : const Color(0xFF0C4A6E).withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: actionIsError
+                        ? const Color(0xFFF87171)
+                        : const Color(0xFF38BDF8),
+                  ),
+                ),
+                child: Text(
+                  actionMessage!,
+                  style: TextStyle(
+                    color: actionIsError
+                        ? const Color(0xFFFECACA)
+                        : const Color(0xFFBAE6FD),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            if (incident.isTriggered)
+              FilledButton.icon(
+                key: const ValueKey('detail_acknowledge_button'),
+                onPressed: busy ? null : onAcknowledge,
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF16A34A),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+                icon: const Icon(Icons.check_circle_outline),
+                label: Text(busy ? 'Updating...' : 'Acknowledge'),
+              )
+            else if (incident.isAcknowledged)
+              FilledButton.icon(
+                key: const ValueKey('detail_en_route_button'),
+                onPressed: busy ? null : onEnRoute,
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF0284C7),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+                icon: const Icon(Icons.directions_run),
+                label: Text(busy ? 'Updating...' : 'En route'),
+              )
+            else if (incident.isResponding)
+              FilledButton.icon(
+                key: const ValueKey('detail_resolve_button'),
+                onPressed: busy ? null : onResolve,
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF0D9488),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+                icon: const Icon(Icons.task_alt),
+                label: Text(busy ? 'Updating...' : 'Resolve'),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -673,6 +918,94 @@ class _AudioChunkTile extends StatelessWidget {
           ],
         ],
       ),
+    );
+  }
+}
+
+class _ResolveIncidentDialog extends StatefulWidget {
+  const _ResolveIncidentDialog();
+
+  @override
+  State<_ResolveIncidentDialog> createState() => _ResolveIncidentDialogState();
+}
+
+class _ResolveIncidentDialogState extends State<_ResolveIncidentDialog> {
+  final TextEditingController _noteController = TextEditingController();
+  IncidentResolveOutcome _selected = IncidentResolveOutcome.handled;
+
+  @override
+  void dispose() {
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Resolve Incident'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Select outcome category:',
+              style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
+            ),
+            const SizedBox(height: 8),
+            RadioGroup<IncidentResolveOutcome>(
+              groupValue: _selected,
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() {
+                    _selected = value;
+                  });
+                }
+              },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final outcome in IncidentResolveOutcome.values)
+                    RadioListTile<IncidentResolveOutcome>(
+                      key: ValueKey('resolve_outcome_${outcome.apiValue}'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(outcome.label),
+                      value: outcome,
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const ValueKey('resolve_note_field'),
+              controller: _noteController,
+              maxLength: 500,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                labelText: 'Optional note',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const ValueKey('resolve_confirm_button'),
+          onPressed: () {
+            Navigator.of(context).pop((
+              outcome: _selected,
+              note: _noteController.text.trim(),
+            ));
+          },
+          child: const Text('Confirm Resolve'),
+        ),
+      ],
     );
   }
 }

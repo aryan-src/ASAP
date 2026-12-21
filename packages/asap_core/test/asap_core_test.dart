@@ -702,4 +702,165 @@ void main() {
     );
     expect(unauthorizedCalls, ['incident_audio']);
   });
+
+  test('ApiService lifecycle transitions, 409 ConflictException variants, and GuardLifecyclePush parsing',
+      () async {
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/sos/INC_1/acknowledge') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_1',
+            'status': 'ACTIVE',
+            'lifecycle_state': 'acknowledged',
+            'actor_id': 'GRD_01',
+            'is_original_handler': true,
+            'acknowledged_by': 'GRD_01',
+            'acknowledged_at': '2026-12-20T12:00:00Z',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_1/en-route') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_1',
+            'status': 'ACTIVE',
+            'lifecycle_state': 'responding',
+            'actor_id': 'GRD_02',
+            'is_original_handler': false,
+            'acknowledged_by': 'GRD_01',
+            'responding_by': 'GRD_02',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_1/resolve') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(body['outcome'], 'referred_112');
+        expect(body['note'], 'Handed over');
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_1',
+            'status': 'RESOLVED',
+            'lifecycle_state': 'resolved',
+            'actor_id': 'GRD_02',
+            'is_original_handler': false,
+            'acknowledged_by': 'GRD_01',
+            'resolved_by': 'GRD_02',
+            'resolved_outcome': 'referred_112',
+            'resolved_note': 'Handed over',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_TAKEN/acknowledge') {
+        return http.Response(
+          jsonEncode({
+            'detail': 'Already acknowledged by GRD_03',
+            'conflict_reason': 'already_acknowledged',
+            'lifecycle_state': 'acknowledged',
+            'acknowledged_by': 'GRD_03',
+          }),
+          409,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_CANCELLED/acknowledge') {
+        return http.Response(
+          jsonEncode({
+            'detail': 'Cancelled by student',
+            'conflict_reason': 'student_cancelled',
+            'lifecycle_state': 'resolved',
+            'resolved_outcome': 'student_cancelled',
+          }),
+          409,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    final ack = await ApiService.acknowledgeIncident(
+      'https://example.com',
+      incidentId: 'INC_1',
+      authToken: 'jwt',
+      client: mockClient,
+    );
+    expect(ack.lifecycleState, 'acknowledged');
+    expect(ack.isOriginalHandler, isTrue);
+
+    final enRoute = await ApiService.markIncidentEnRoute(
+      'https://example.com',
+      incidentId: 'INC_1',
+      authToken: 'jwt',
+      client: mockClient,
+    );
+    expect(enRoute.lifecycleState, 'responding');
+    expect(enRoute.actorId, 'GRD_02');
+    expect(enRoute.isOriginalHandler, isFalse);
+
+    final resolved = await ApiService.resolveIncident(
+      'https://example.com',
+      incidentId: 'INC_1',
+      outcome: IncidentResolveOutcome.referred112,
+      note: 'Handed over',
+      authToken: 'jwt',
+      client: mockClient,
+    );
+    expect(resolved.lifecycleState, 'resolved');
+    expect(resolved.resolvedOutcome, 'referred_112');
+
+    await expectLater(
+      () => ApiService.acknowledgeIncident(
+        'https://example.com',
+        incidentId: 'INC_TAKEN',
+        authToken: 'jwt',
+        client: mockClient,
+      ),
+      throwsA(
+        predicate<ConflictException>(
+          (e) =>
+              e.isTakenByOtherGuard &&
+              e.acknowledgedBy == 'GRD_03' &&
+              e.toGuardFriendlyMessage() == 'Taken by GRD_03',
+        ),
+      ),
+    );
+
+    await expectLater(
+      () => ApiService.acknowledgeIncident(
+        'https://example.com',
+        incidentId: 'INC_CANCELLED',
+        authToken: 'jwt',
+        client: mockClient,
+      ),
+      throwsA(
+        predicate<ConflictException>(
+          (e) =>
+              e.isStudentCancelled &&
+              e.toGuardFriendlyMessage() == 'Cancelled by student',
+        ),
+      ),
+    );
+
+    final upd = GuardLifecyclePush.tryParse({
+      'type': 'ASAP_INCIDENT_UPDATE',
+      'incident_id': 'INC_1',
+      'student_id': 'STU_101',
+      'lifecycle_state': 'acknowledged',
+      'acknowledged_by': 'GRD_01',
+      'actor_id': 'GRD_01',
+    });
+    expect(upd, isNotNull);
+    expect(upd!.isStudentCancelled, isFalse);
+    expect(upd.acknowledgedBy, 'GRD_01');
+
+    final cancelled = GuardLifecyclePush.tryParse({
+      'type': 'ASAP_SOS_CANCELLED',
+      'incident_id': 'INC_1',
+      'student_id': 'STU_101',
+      'lifecycle_state': 'resolved',
+      'resolved_outcome': 'student_cancelled',
+    });
+    expect(cancelled, isNotNull);
+    expect(cancelled!.isStudentCancelled, isTrue);
+  });
 }

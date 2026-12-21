@@ -130,6 +130,26 @@ class _GuardLoginScreenState extends State<GuardLoginScreen> {
                           ],
                         ),
                         const SizedBox(height: 20),
+                        if (widget.controller.pendingAcknowledgeIncidentId != null) ...[
+                          Container(
+                            key: const ValueKey('guard_login_pending_ack_banner'),
+                            padding: const EdgeInsets.all(12),
+                            margin: const EdgeInsets.only(bottom: 16),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF7F1D1D),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: const Color(0xFFF87171)),
+                            ),
+                            child: const Text(
+                              'ACTIVE SOS ALARM RINGING — Sign in to complete acknowledging this incident.',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ],
                         if (notice != null && notice.isNotEmpty) ...[
                           _StatusNoticeBox(
                             message: notice,

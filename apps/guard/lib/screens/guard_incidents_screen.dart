@@ -5,6 +5,7 @@ import 'package:flutter_map/flutter_map.dart';
 import '../services/guard_app_controller.dart';
 import '../services/guard_audio_controller.dart';
 import 'guard_incident_detail_screen.dart';
+import 'guard_setup_check_screen.dart';
 
 class GuardIncidentsScreen extends StatefulWidget {
   final GuardAppController controller;
@@ -84,6 +85,11 @@ class _GuardIncidentsScreenState extends State<GuardIncidentsScreen> {
     final controller = widget.controller;
     final incidents = controller.incidents;
     final banner = controller.activeBanner;
+    final cancelledNotice = controller.cancelledNoticeMessage;
+    final lifecycleNotice = controller.lifecycleNoticeMessage;
+    final unackAlarm = controller.activeAlarm;
+    final setupStatus = controller.setupCheckStatus;
+    final missingSetup = setupStatus?.missingCount ?? 0;
     final guardId = controller.session.userId ?? 'Guard';
     final campusName = controller.campusDisplayName;
 
@@ -108,6 +114,50 @@ class _GuardIncidentsScreenState extends State<GuardIncidentsScreen> {
         ),
         actions: [
           IconButton(
+            key: const ValueKey('guard_setup_check_button'),
+            tooltip: missingSetup > 0
+                ? 'Alarm readiness ($missingSetup issue(s))'
+                : 'Alarm readiness check',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => GuardSetupCheckScreen(controller: controller),
+                ),
+              );
+            },
+            icon: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(
+                  Icons.verified_user_outlined,
+                  color: missingSetup > 0
+                      ? const Color(0xFFFBBF24)
+                      : const Color(0xFF4ADE80),
+                ),
+                if (missingSetup > 0)
+                  Positioned(
+                    right: -4,
+                    top: -4,
+                    child: Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFEF4444),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Text(
+                        '$missingSetup',
+                        style: const TextStyle(
+                          fontSize: 9,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          IconButton(
             key: const ValueKey('guard_refresh_button'),
             tooltip: 'Refresh active alerts',
             onPressed: () => controller.refreshIncidentsNow(),
@@ -129,6 +179,110 @@ class _GuardIncidentsScreenState extends State<GuardIncidentsScreen> {
             pollError: controller.pollError,
             campusError: controller.campusError,
           ),
+          if (cancelledNotice != null)
+            Container(
+              key: const ValueKey('guard_cancelled_banner'),
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 10, 12, 2),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E293B),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFF38BDF8)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.cancel_outlined, color: Color(0xFF38BDF8)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      cancelledNotice,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('guard_cancelled_dismiss_button'),
+                    onPressed: controller.dismissCancelledNotice,
+                    child: const Text('DISMISS'),
+                  ),
+                ],
+              ),
+            ),
+          if (lifecycleNotice != null)
+            Container(
+              key: const ValueKey('guard_lifecycle_notice_banner'),
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFF60A5FA)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.info_outline, color: Color(0xFF60A5FA), size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      lifecycleNotice,
+                      style: const TextStyle(
+                        color: Color(0xFFE2E8F0),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Dismiss notice',
+                    onPressed: controller.dismissLifecycleNotice,
+                    icon: const Icon(Icons.close, size: 16),
+                  ),
+                ],
+              ),
+            ),
+          if (unackAlarm != null)
+            Container(
+              key: ValueKey('guard_unacknowledged_alarm_bar_${unackAlarm.incidentId}'),
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF78350F).withValues(alpha: 0.75),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFF59E0B)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.volume_off, color: Color(0xFFFBBF24)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      unackAlarm.silenced
+                          ? 'Alarm silenced — ${unackAlarm.studentId} SOS still UNACKNOWLEDGED'
+                          : 'Unacknowledged SOS alarm active — ${unackAlarm.studentId}',
+                      style: const TextStyle(
+                        color: Color(0xFFFEF3C7),
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  FilledButton(
+                    onPressed: controller.reopenSilencedAlarm,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF16A34A),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    child: const Text('OPEN ALARM', style: TextStyle(fontSize: 11)),
+                  ),
+                ],
+              ),
+            ),
           if (banner != null)
             Container(
               key: ValueKey('guard_urgent_banner_${banner.incidentId}'),
@@ -366,8 +520,19 @@ class _IncidentCard extends StatelessWidget {
                     ),
                     const SizedBox(width: 6),
                   ],
+                  LifecycleStateChip(incident: incident),
+                  const SizedBox(width: 6),
                   LocationStatusChip(incident: incident),
                 ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                formatHandlerLine(incident),
+                style: const TextStyle(
+                  color: Color(0xFF93C5FD),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
               const SizedBox(height: 10),
               Wrap(
@@ -465,6 +630,65 @@ class LocationStatusChip extends StatelessWidget {
           isAmber ? const Color(0xFFFDE68A) : const Color(0xFFBBF7D0),
     );
   }
+}
+
+class LifecycleStateChip extends StatelessWidget {
+  final ActiveIncident incident;
+
+  const LifecycleStateChip({super.key, required this.incident});
+
+  @override
+  Widget build(BuildContext context) {
+    final String label;
+    final Color bg;
+    final Color border;
+    final Color fg;
+
+    switch (incident.lifecycleState) {
+      case 'acknowledged':
+        label = 'ACKNOWLEDGED';
+        bg = const Color(0xFF0C4A6E);
+        border = const Color(0xFF38BDF8);
+        fg = const Color(0xFFBAE6FD);
+      case 'responding':
+        label = 'EN ROUTE';
+        bg = const Color(0xFF064E3B);
+        border = const Color(0xFF34D399);
+        fg = const Color(0xFFA7F3D0);
+      case 'resolved':
+        label = 'RESOLVED';
+        bg = const Color(0xFF1E293B);
+        border = const Color(0xFF94A3B8);
+        fg = const Color(0xFFE2E8F0);
+      default:
+        label = 'TRIGGERED';
+        bg = const Color(0xFF7F1D1D);
+        border = const Color(0xFFF87171);
+        fg = const Color(0xFFFECACA);
+    }
+
+    return _BadgeChip(
+      label: label,
+      backgroundColor: bg,
+      borderColor: border,
+      textColor: fg,
+    );
+  }
+}
+
+String formatHandlerLine(ActiveIncident incident) {
+  final ackBy = incident.acknowledgedBy?.trim() ?? '';
+  final respBy = incident.respondingBy?.trim() ?? '';
+  if (incident.isResponding && respBy.isNotEmpty) {
+    if (ackBy.isNotEmpty && ackBy != respBy) {
+      return 'En route: $respBy (originally acknowledged by $ackBy)';
+    }
+    return 'En route: $respBy';
+  }
+  if (ackBy.isNotEmpty) {
+    return 'Acknowledged by $ackBy';
+  }
+  return 'Awaiting guard acknowledgement';
 }
 
 class VisualOtpBadge extends StatelessWidget {

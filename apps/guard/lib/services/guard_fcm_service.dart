@@ -166,17 +166,9 @@ Future<void> guardFirebaseMessagingBackgroundHandler(RemoteMessage message) asyn
       await Firebase.initializeApp();
     }
   } catch (_) {}
-
-  final alert = GuardPushAlert.tryParse(message.data);
-  if (alert == null) return;
-
-  final notifier = FlutterGuardLocalNotifier();
-  try {
-    await notifier.initialize(onNotificationTap: (_) {});
-    await notifier.showEmergencyNotification(alert);
-  } catch (_) {
-    // Background isolate must never crash on notification setup failures.
-  }
+  // On Android, native AsapGuardMessagingService starts/stops GuardAlarmForegroundService
+  // directly (full-screen intent + USAGE_ALARM audio + persistent state) before
+  // Flutter background isolate wakes up, avoiding duplicate notifications.
 }
 
 /// Manages guard FCM lifecycle: token registration on login & app launch,
@@ -195,6 +187,7 @@ class GuardFcmService {
   int _generation = 0;
   bool _running = false;
   void Function(GuardPushAlert alert)? _onForegroundAlert;
+  void Function(GuardLifecyclePush event)? _onLifecyclePush;
   void Function(String incidentId)? _onOpenIncident;
 
   GuardFcmService({
@@ -210,6 +203,7 @@ class GuardFcmService {
     required String userId,
     required String authToken,
     required void Function(GuardPushAlert alert) onForegroundAlert,
+    void Function(GuardLifecyclePush event)? onLifecyclePush,
     required void Function(String incidentId) onOpenIncident,
   }) async {
     await _cancelSubscriptions();
@@ -217,6 +211,7 @@ class GuardFcmService {
     final gen = ++_generation;
     _running = true;
     _onForegroundAlert = onForegroundAlert;
+    _onLifecyclePush = onLifecyclePush;
     _onOpenIncident = onOpenIncident;
 
     try {
@@ -241,9 +236,14 @@ class GuardFcmService {
 
       _onMessageSub = messaging.onForegroundMessageData.listen((data) {
         if (!_running || gen != _generation) return;
-        final alert = GuardPushAlert.tryParse(data);
-        if (alert != null) {
-          _onForegroundAlert?.call(alert);
+        final sosAlert = GuardPushAlert.tryParse(data);
+        if (sosAlert != null) {
+          _onForegroundAlert?.call(sosAlert);
+          return;
+        }
+        final lifecyclePush = GuardLifecyclePush.tryParse(data);
+        if (lifecyclePush != null) {
+          _onLifecyclePush?.call(lifecyclePush);
         }
       });
 
@@ -328,6 +328,7 @@ class GuardFcmService {
     _running = false;
     _generation++;
     _onForegroundAlert = null;
+    _onLifecyclePush = null;
     _onOpenIncident = null;
     await _cancelSubscriptions();
 

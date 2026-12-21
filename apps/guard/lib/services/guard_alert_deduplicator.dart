@@ -46,10 +46,19 @@ class GuardAlertBanner {
 /// incident ID regardless of arrival order.
 class GuardAlertDeduplicator {
   final Set<String> _alertedIncidentIds = <String>{};
+  final Set<String> _alarmedIncidentIds = <String>{};
   bool _initialBaselineCaptured = false;
 
   bool hasAlerted(String incidentId) =>
       _alertedIncidentIds.contains(incidentId);
+
+  bool hasAlarmed(String incidentId) =>
+      _alarmedIncidentIds.contains(incidentId);
+
+  /// Records that the native alarm / full-screen alert has been triggered for
+  /// [incidentId]. Returns `true` the first time only so foreground push and
+  /// 5-second poll never ring twice for the same incident.
+  bool markAlarmed(String incidentId) => _alarmedIncidentIds.add(incidentId);
 
   /// Records a foreground FCM push. Returns a [GuardAlertBanner] if this
   /// `incidentId` has not yet been surfaced; returns `null` if suppressed.
@@ -62,11 +71,9 @@ class GuardAlertDeduplicator {
 
   /// Processes a polled list of active incidents.
   ///
-  /// The first poll (`seedBaseline: true` on launch/login) records currently
-  /// active IDs without popping an unexpected banner for pre-existing incidents
-  /// unless desired, preventing delayed pushes from duplicating already-loaded
-  /// rows. Subsequent polls emit banners only for newly discovered IDs that were
-  /// not already surfaced by an FCM push.
+  /// The first poll records currently active IDs in [_alertedIncidentIds] so
+  /// pre-existing rows do not pop duplicate banners at launch, while leaving
+  /// [_alarmedIncidentIds] untouched unless an alarm actually triggers.
   List<GuardAlertBanner> onPolledIncidents(
     List<ActiveIncident> incidents, {
     bool emitOnInitialPoll = false,
@@ -85,6 +92,7 @@ class GuardAlertDeduplicator {
 
   void reset() {
     _alertedIncidentIds.clear();
+    _alarmedIncidentIds.clear();
     _initialBaselineCaptured = false;
   }
 }

@@ -18,6 +18,45 @@ class ApiUnauthorizedException extends ApiHttpException {
       : super(401, message);
 }
 
+class ConflictException extends ApiHttpException {
+  final String? conflictReason;
+  final String? acknowledgedBy;
+  final String? lifecycleState;
+  final String? resolvedOutcome;
+  final String? resolvedBy;
+
+  const ConflictException(
+    String message, {
+    this.conflictReason,
+    this.acknowledgedBy,
+    this.lifecycleState,
+    this.resolvedOutcome,
+    this.resolvedBy,
+  }) : super(409, message);
+
+  bool get isStudentCancelled =>
+      conflictReason == 'student_cancelled' ||
+      resolvedOutcome == 'student_cancelled';
+
+  bool get isTakenByOtherGuard =>
+      conflictReason == 'already_acknowledged' &&
+      acknowledgedBy != null &&
+      acknowledgedBy!.isNotEmpty;
+
+  String toGuardFriendlyMessage() {
+    if (isStudentCancelled) {
+      return 'Cancelled by student';
+    }
+    if (isTakenByOtherGuard) {
+      return 'Taken by $acknowledgedBy';
+    }
+    if (conflictReason == 'already_resolved' || lifecycleState == 'resolved') {
+      return 'Already resolved';
+    }
+    return message;
+  }
+}
+
 class ApiService {
   static const String defaultBaseUrl = String.fromEnvironment(
     'ASAP_API_BASE_URL',
@@ -72,6 +111,21 @@ class ApiService {
       onUnauthorized?.call(source);
       throw ApiUnauthorizedException(
         _extractDetail(body, 'Session expired (401)'),
+      );
+    }
+    if (statusCode == 409) {
+      Map<String, dynamic>? decoded;
+      try {
+        final raw = jsonDecode(body);
+        if (raw is Map<String, dynamic>) decoded = raw;
+      } catch (_) {}
+      throw ConflictException(
+        _extractDetail(body, '$fallbackPrefix (409)'),
+        conflictReason: decoded?['conflict_reason']?.toString(),
+        acknowledgedBy: decoded?['acknowledged_by']?.toString(),
+        lifecycleState: decoded?['lifecycle_state']?.toString(),
+        resolvedOutcome: decoded?['resolved_outcome']?.toString(),
+        resolvedBy: decoded?['resolved_by']?.toString(),
       );
     }
     throw ApiHttpException(
@@ -569,6 +623,110 @@ class ApiService {
         response.body,
         source: 'incident_audio',
         fallbackPrefix: 'Audio evidence fetch failed',
+      );
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Atomically acknowledges a `triggered` incident via
+  /// `POST <baseUrl>/api/v1/sos/<incidentId>/acknowledge`.
+  static Future<IncidentTransitionResult> acknowledgeIncident(
+    String rawBaseUrl, {
+    required String incidentId,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    return _postTransition(
+      rawBaseUrl: rawBaseUrl,
+      path: '/api/v1/sos/$incidentId/acknowledge',
+      source: 'acknowledge_sos',
+      fallbackPrefix: 'Acknowledge failed',
+      authToken: authToken,
+      client: client,
+    );
+  }
+
+  /// Marks an `acknowledged` incident as `responding` (`en-route`) via
+  /// `POST <baseUrl>/api/v1/sos/<incidentId>/en-route`.
+  static Future<IncidentTransitionResult> markIncidentEnRoute(
+    String rawBaseUrl, {
+    required String incidentId,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    return _postTransition(
+      rawBaseUrl: rawBaseUrl,
+      path: '/api/v1/sos/$incidentId/en-route',
+      source: 'en_route_sos',
+      fallbackPrefix: 'En route update failed',
+      authToken: authToken,
+      client: client,
+    );
+  }
+
+  /// Resolves a `responding` incident via `POST <baseUrl>/api/v1/sos/<incidentId>/resolve`.
+  static Future<IncidentTransitionResult> resolveIncident(
+    String rawBaseUrl, {
+    required String incidentId,
+    required IncidentResolveOutcome outcome,
+    String? note,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final trimmedNote = note?.trim();
+    return _postTransition(
+      rawBaseUrl: rawBaseUrl,
+      path: '/api/v1/sos/$incidentId/resolve',
+      source: 'resolve_sos',
+      fallbackPrefix: 'Resolve failed',
+      body: {
+        'outcome': outcome.apiValue,
+        if (trimmedNote != null && trimmedNote.isNotEmpty) 'note': trimmedNote,
+      },
+      authToken: authToken,
+      client: client,
+    );
+  }
+
+  static Future<IncidentTransitionResult> _postTransition({
+    required String rawBaseUrl,
+    required String path,
+    required String source,
+    required String fallbackPrefix,
+    Map<String, dynamic>? body,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    final baseUrl = normalizeBaseUrl(rawBaseUrl);
+    final httpClient = client ?? http.Client();
+
+    try {
+      final headers = await _buildHeaders(
+        authToken: authToken,
+        extra: body != null
+            ? const {'Content-Type': 'application/json'}
+            : null,
+      );
+      final response = await httpClient
+          .post(
+            Uri.parse('$baseUrl$path'),
+            headers: headers,
+            body: body != null ? jsonEncode(body) : null,
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return IncidentTransitionResult.fromJson(data);
+      }
+      _throwForStatus(
+        response.statusCode,
+        response.body,
+        source: source,
+        fallbackPrefix: fallbackPrefix,
       );
     } finally {
       if (client == null) {
