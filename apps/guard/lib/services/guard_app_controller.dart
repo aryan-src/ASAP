@@ -25,6 +25,7 @@ class GuardAppController extends ChangeNotifier {
 
   final List<StreamSubscription<dynamic>> _alarmSubs =
       <StreamSubscription<dynamic>>[];
+  StreamSubscription<GuardPushRegistrationState>? _fcmRegSub;
   bool _alarmListenersAttached = false;
 
   bool _initializing = true;
@@ -84,6 +85,8 @@ class GuardAppController extends ChangeNotifier {
   String? get cancelledNoticeMessage => _cancelledNoticeMessage;
   String? get lifecycleNoticeMessage => _lifecycleNoticeMessage;
   GuardSetupCheckStatus? get setupCheckStatus => _setupCheckStatus;
+  GuardPushRegistrationState get pushRegistrationState =>
+      fcmService.registrationState;
 
   String get campusDisplayName =>
       _campusConfig?.name ?? session.campusName ?? session.campusId ?? 'Campus';
@@ -98,6 +101,10 @@ class GuardAppController extends ChangeNotifier {
   void _attachAlarmPlatformListeners() {
     if (_alarmListenersAttached) return;
     _alarmListenersAttached = true;
+
+    _fcmRegSub ??= fcmService.onRegistrationStateChanged.listen((_) {
+      notifyListeners();
+    });
 
     _alarmSubs.add(
       alarmPlatform.onAlarmStateChanged.listen((state) {
@@ -304,6 +311,11 @@ class GuardAppController extends ChangeNotifier {
   Future<void> refreshSetupCheck() async {
     _setupCheckStatus = await alarmPlatform.getSetupCheckStatus();
     notifyListeners();
+  }
+
+  Future<void> retryPushRegistration() async {
+    if (!session.isAuthenticated) return;
+    await fcmService.retryRegistration();
   }
 
   Future<void> refreshCampusConfig() async {
@@ -819,8 +831,10 @@ class GuardAppController extends ChangeNotifier {
       unawaited(sub.cancel());
     }
     _alarmSubs.clear();
+    unawaited(_fcmRegSub?.cancel());
+    _fcmRegSub = null;
     unawaited(alarmPlatform.dispose());
-    unawaited(fcmService.stop(unregisterFromBackend: false));
+    unawaited(fcmService.dispose());
     super.dispose();
   }
 }

@@ -3,9 +3,10 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/guard_app_controller.dart';
+import '../services/guard_fcm_service.dart';
 
-/// Readiness check verifying all 5 Android prerequisites for reliable
-/// locked-screen SOS alarm delivery.
+/// Readiness check verifying Android prerequisites and FCM registration for
+/// reliable locked-screen SOS alarm delivery.
 class GuardSetupCheckScreen extends StatefulWidget {
   final GuardAppController controller;
 
@@ -43,6 +44,10 @@ class _GuardSetupCheckScreenState extends State<GuardSetupCheckScreen>
       listenable: widget.controller,
       builder: (context, _) {
         final status = widget.controller.setupCheckStatus;
+        final pushState = widget.controller.pushRegistrationState;
+        final totalMissing =
+            (status?.missingCount ?? 0) + (pushState.isReady ? 0 : 1);
+        final allReady = (status?.isAllReady ?? false) && pushState.isReady;
 
         return Scaffold(
           appBar: AppBar(
@@ -52,7 +57,14 @@ class _GuardSetupCheckScreenState extends State<GuardSetupCheckScreen>
               IconButton(
                 key: const ValueKey('setup_check_refresh_button'),
                 tooltip: 'Re-check permissions',
-                onPressed: () => widget.controller.refreshSetupCheck(),
+                onPressed: () async {
+                  await widget.controller.refreshSetupCheck();
+                  if (!widget.controller.pushRegistrationState.isReady &&
+                      widget.controller.pushRegistrationState.phase !=
+                          GuardPushRegistrationPhase.registering) {
+                    await widget.controller.retryPushRegistration();
+                  }
+                },
                 icon: const Icon(Icons.refresh),
               ),
             ],
@@ -65,12 +77,12 @@ class _GuardSetupCheckScreenState extends State<GuardSetupCheckScreen>
                     Container(
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
-                        color: status.isAllReady
+                        color: allReady
                             ? const Color(0xFF14532D).withValues(alpha: 0.45)
                             : const Color(0xFF78350F).withValues(alpha: 0.55),
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
-                          color: status.isAllReady
+                          color: allReady
                               ? const Color(0xFF22C55E)
                               : const Color(0xFFF59E0B),
                         ),
@@ -78,19 +90,19 @@ class _GuardSetupCheckScreenState extends State<GuardSetupCheckScreen>
                       child: Row(
                         children: [
                           Icon(
-                            status.isAllReady
+                            allReady
                                 ? Icons.verified_user
                                 : Icons.warning_amber_rounded,
-                            color: status.isAllReady
+                            color: allReady
                                 ? const Color(0xFF4ADE80)
                                 : const Color(0xFFFBBF24),
                           ),
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              status.isAllReady
-                                  ? 'All 5 locked-screen alarm checks passed.'
-                                  : '${status.missingCount} item(s) need attention before relying on locked-screen alarms.',
+                              allReady
+                                  ? 'All 6 locked-screen alarm & push checks passed.'
+                                  : '$totalMissing item(s) need attention before relying on locked-screen alarms.',
                               style: const TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.w600,
@@ -159,11 +171,44 @@ class _GuardSetupCheckScreenState extends State<GuardSetupCheckScreen>
                       onFix: () => widget.controller.alarmPlatform
                           .openDndPolicySettings(),
                     ),
+                    _CheckTile(
+                      itemKey: const ValueKey('setup_item_push_registration'),
+                      title: '6. Background Push Registration (FCM)',
+                      subtitle: _pushRegistrationSubtitle(pushState),
+                      ready: pushState.isReady,
+                      buttonLabel: pushState.phase ==
+                              GuardPushRegistrationPhase.registering
+                          ? 'Syncing...'
+                          : 'Retry',
+                      onFix: pushState.phase ==
+                              GuardPushRegistrationPhase.registering
+                          ? () async {}
+                          : () => widget.controller.retryPushRegistration(),
+                    ),
                   ],
                 ),
         );
       },
     );
+  }
+}
+
+String _pushRegistrationSubtitle(GuardPushRegistrationState state) {
+  if (state.isReady) {
+    return 'Synced — Firebase push ID registered and confirmed by backend.';
+  }
+  switch (state.phase) {
+    case GuardPushRegistrationPhase.registering:
+      return state.tokenAcquired
+          ? 'Push token acquired on device — waiting for backend confirmation...'
+          : 'Registering device with Firebase Cloud Messaging...';
+    case GuardPushRegistrationPhase.failed:
+      return state.errorMessage ??
+          'Push registration failed — no token reached backend.';
+    case GuardPushRegistrationPhase.registered:
+      return 'Synced — Firebase push ID registered and confirmed by backend.';
+    case GuardPushRegistrationPhase.uninitialized:
+      return 'Not registered — no push token has reached the backend.';
   }
 }
 

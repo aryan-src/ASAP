@@ -126,6 +126,7 @@ class GuardAlarmForegroundService : Service() {
             "ring_phase" to "initial_ring",
             "started_at_ms" to startedAtMs.toString(),
         )
+        Log.i(TAG, "Starting locked-screen alarm for $incidentId")
         saveActiveAlarmState(applicationContext, fullState)
 
         acquireWakeLocks()
@@ -338,11 +339,12 @@ class GuardAlarmForegroundService : Service() {
         val locSummary = payload["location_summary"] ?: "location status pending"
         val otpCode = payload["visual_otp_code"] ?: ""
 
-        val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
+        val targetActivity = if (silenced) MainActivity::class.java else GuardAlarmActivity::class.java
+        val launchIntent = Intent(applicationContext, targetActivity).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_ASAP_ALARM, true)
+            putExtra(EXTRA_ASAP_ALARM, !silenced)
             putExtra(EXTRA_INCIDENT_ID, incidentId)
         }
         val fullScreenPendingIntent = PendingIntent.getActivity(
@@ -620,7 +622,7 @@ class GuardAlarmForegroundService : Service() {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_ACTIVE_ALARM_JSON, obj.toString())
-                .apply()
+                .commit()
         }
 
         private fun clearActiveAlarmState(context: Context) {
@@ -628,7 +630,7 @@ class GuardAlarmForegroundService : Service() {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .remove(KEY_ACTIVE_ALARM_JSON)
-                .apply()
+                .commit()
         }
 
         fun recordCancelledNotice(context: Context, incidentId: String, studentId: String) {

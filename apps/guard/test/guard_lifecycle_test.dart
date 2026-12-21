@@ -41,6 +41,8 @@ class _FakeMessaging implements GuardMessagingClient {
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<String> regCtrl = StreamController<String>.broadcast();
 
+  bool throwOnRegister = false;
+
   @override
   Stream<Map<String, dynamic>> get onForegroundMessageData => fgCtrl.stream;
 
@@ -55,6 +57,9 @@ class _FakeMessaging implements GuardMessagingClient {
 
   @override
   Future<void> register() async {
+    if (throwOnRegister) {
+      throw StateError('API disabled');
+    }
     if (!regCtrl.isClosed) regCtrl.add('fid_test_guard');
   }
 
@@ -767,5 +772,121 @@ void main() {
     await tester.tap(find.text('Allow Override'));
     await tester.pumpAndSettle();
     expect(alarmPlatform.dndSettingsCalls, 1);
+
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('setup_item_push_registration')),
+      200,
+    );
+    expect(
+      find.byKey(const ValueKey('setup_item_push_registration')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+      'Setup Check clearly surfaces push registration and backend sync failures and supports retry',
+      timeout: const Timeout(Duration(seconds: 15)),
+      (tester) async {
+    final store = _MemStore()
+      ..values.addAll({
+        'asap_guard_access_token': 'guard_jwt',
+        'asap_guard_user_id': 'GRD_01',
+        'asap_guard_role': 'guard',
+        'asap_guard_campus_id': 'pw_lko_demo',
+        'asap_guard_api_base_url': 'https://guard.example.com',
+      });
+    final alarmPlatform = _FakeAlarmPlatform()
+      ..setupStatus = const GuardSetupCheckStatus(
+        notificationsGranted: true,
+        fullScreenIntentGranted: true,
+        batteryOptimizationIgnored: true,
+        alarmVolumePercent: 100,
+        dndPolicyAccessGranted: true,
+        interruptionFilter: 'all',
+      );
+    final messaging = _FakeMessaging()..throwOnRegister = true;
+    addTearDown(messaging.dispose);
+
+    var failBackendSync = true;
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/users/fcm-token') {
+        if (failBackendSync) {
+          return http.Response(jsonEncode({'detail': 'Backend unavailable'}), 503);
+        }
+        return http.Response(
+          jsonEncode({
+            'status': 'registered',
+            'campus_reg_id': 'GRD_01',
+            'role': 'guard',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(jsonEncode(_mockCampusJson()), 200);
+      }
+      if (request.url.path == '/api/v1/sos/active') {
+        return http.Response('[]', 200);
+      }
+      return http.Response('[]', 200);
+    });
+
+    final controller = GuardAppController(
+      session: GuardSessionService(store: store),
+      fcmService: GuardFcmService(
+        messagingFactory: () => messaging,
+        localNotifier: _FakeLocalNotifier(),
+        httpClient: mockClient,
+      ),
+      poller: GuardIncidentPoller(
+        httpClient: mockClient,
+        observeLifecycle: false,
+      ),
+      alarmPlatform: alarmPlatform,
+      httpClient: mockClient,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(AsapGuardApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('guard_push_failed_banner')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('guard_setup_check_button')));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('setup_item_push_registration')),
+      200,
+    );
+    expect(find.byKey(const ValueKey('setup_item_push_registration')), findsOneWidget);
+    expect(find.textContaining('Push registration failed'), findsAtLeastNWidgets(1));
+
+    // Allow register() to succeed, while backend token sync still fails -> surface backend error
+    messaging.throwOnRegister = false;
+    await tester.ensureVisible(find.text('Retry'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('No push token reached backend'), findsAtLeastNWidgets(1));
+
+    // Backend recovers -> Retry succeeds -> all 6 checks pass
+    failBackendSync = false;
+    await tester.ensureVisible(find.text('Retry'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Synced — Firebase push ID registered and confirmed by backend.'),
+      findsOneWidget,
+    );
+    await tester.scrollUntilVisible(
+      find.text('All 6 locked-screen alarm & push checks passed.'),
+      -200,
+    );
+    expect(
+      find.text('All 6 locked-screen alarm & push checks passed.'),
+      findsOneWidget,
+    );
   });
 }

@@ -4,6 +4,7 @@ import 'package:flutter_map/flutter_map.dart';
 
 import '../services/guard_app_controller.dart';
 import '../services/guard_audio_controller.dart';
+import '../services/guard_fcm_service.dart';
 import 'guard_incident_detail_screen.dart';
 import 'guard_setup_check_screen.dart';
 
@@ -89,7 +90,9 @@ class _GuardIncidentsScreenState extends State<GuardIncidentsScreen> {
     final lifecycleNotice = controller.lifecycleNoticeMessage;
     final unackAlarm = controller.activeAlarm;
     final setupStatus = controller.setupCheckStatus;
-    final missingSetup = setupStatus?.missingCount ?? 0;
+    final pushState = controller.pushRegistrationState;
+    final missingSetup =
+        (setupStatus?.missingCount ?? 0) + (pushState.isReady ? 0 : 1);
     final guardId = controller.session.userId ?? 'Guard';
     final campusName = controller.campusDisplayName;
 
@@ -179,6 +182,50 @@ class _GuardIncidentsScreenState extends State<GuardIncidentsScreen> {
             pollError: controller.pollError,
             campusError: controller.campusError,
           ),
+          if (pushState.phase == GuardPushRegistrationPhase.failed)
+            Container(
+              key: const ValueKey('guard_push_failed_banner'),
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF7F1D1D).withValues(alpha: 0.75),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFF87171)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.notifications_off_outlined,
+                    color: Color(0xFFFCA5A5),
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      pushState.errorMessage ??
+                          'Push alerts not registered — locked-screen wake unavailable.',
+                      style: const TextStyle(
+                        color: Color(0xFFFEE2E2),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              GuardSetupCheckScreen(controller: controller),
+                        ),
+                      );
+                    },
+                    child: const Text('Setup Check'),
+                  ),
+                ],
+              ),
+            ),
           if (cancelledNotice != null)
             Container(
               key: const ValueKey('guard_cancelled_banner'),
@@ -470,9 +517,11 @@ class _IncidentCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final havenText = incident.nearestHaven == null
-        ? 'Unavailable (no GPS)'
-        : '${incident.nearestHaven!.name} (${_formatDistance(incident.nearestHaven!.distanceM)})';
+    final havenText =
+        incident.locationStatus == SosLocationFix.sourceUnavailable ||
+                incident.nearestHaven == null
+            ? 'Unavailable (no GPS)'
+            : '${incident.nearestHaven!.name} (${_formatDistance(incident.nearestHaven!.distanceM)})';
     final batteryText = incident.batteryLevel != null
         ? '${incident.batteryLevel}%'
         : 'N/A';

@@ -274,7 +274,8 @@ class _GuardIncidentDetailScreenState extends State<GuardIncidentDetailScreen> {
             ),
           _DetailSummaryCard(
             incident: _incident,
-            havenText: haven == null
+            havenText: _incident.locationStatus == SosLocationFix.sourceUnavailable ||
+                    haven == null
                 ? 'Unavailable (no GPS)'
                 : '${haven.name} (${haven.distanceM.round()} m)',
             batteryText: batteryText,

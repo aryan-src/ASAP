@@ -4,6 +4,7 @@ import 'package:asap_core/asap_core.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 
@@ -11,6 +12,32 @@ const String kGuardSosNotificationChannelId = 'asap_guard_sos_alerts';
 const String kGuardSosNotificationChannelName = 'ASAP SOS Emergency Alerts';
 const String kGuardSosNotificationChannelDescription =
     'Urgent campus SOS alerts for patrolling guards';
+
+enum GuardPushRegistrationPhase {
+  uninitialized,
+  registering,
+  registered,
+  failed,
+}
+
+class GuardPushRegistrationState {
+  final GuardPushRegistrationPhase phase;
+  final bool tokenAcquired;
+  final bool backendSynced;
+  final String? errorMessage;
+
+  const GuardPushRegistrationState({
+    this.phase = GuardPushRegistrationPhase.uninitialized,
+    this.tokenAcquired = false,
+    this.backendSynced = false,
+    this.errorMessage,
+  });
+
+  bool get isReady =>
+      phase == GuardPushRegistrationPhase.registered &&
+      tokenAcquired &&
+      backendSynced;
+}
 
 /// Abstraction over FirebaseMessaging so tests can verify token registration,
 /// refresh, push delivery, and complete shutdown on logout or 401.
@@ -178,14 +205,27 @@ class GuardFcmService {
   final GuardMessagingClient Function()? messagingFactory;
   final GuardLocalNotifier _localNotifier;
   final http.Client? httpClient;
+  final Duration registrationTimeout;
+
+  final StreamController<GuardPushRegistrationState> _regStateCtrl =
+      StreamController<GuardPushRegistrationState>.broadcast();
 
   GuardMessagingClient? _messaging;
   StreamSubscription<Map<String, dynamic>>? _onMessageSub;
   StreamSubscription<Map<String, dynamic>>? _onOpenedSub;
   StreamSubscription<String>? _onRegisteredSub;
+  Timer? _registrationTimer;
 
   int _generation = 0;
   bool _running = false;
+  String? _baseUrl;
+  String? _userId;
+  String? _authToken;
+  String? _lastAcquiredToken;
+  bool _tokenReceivedForAttempt = false;
+  GuardPushRegistrationState _registrationState =
+      const GuardPushRegistrationState();
+
   void Function(GuardPushAlert alert)? _onForegroundAlert;
   void Function(GuardLifecyclePush event)? _onLifecyclePush;
   void Function(String incidentId)? _onOpenIncident;
@@ -194,9 +234,39 @@ class GuardFcmService {
     this.messagingFactory,
     GuardLocalNotifier? localNotifier,
     this.httpClient,
+    this.registrationTimeout = const Duration(seconds: 8),
   }) : _localNotifier = localNotifier ?? FlutterGuardLocalNotifier();
 
   bool get isRunning => _running;
+  GuardPushRegistrationState get registrationState => _registrationState;
+  Stream<GuardPushRegistrationState> get onRegistrationStateChanged =>
+      _regStateCtrl.stream;
+
+  void _setRegistrationState(GuardPushRegistrationState next) {
+    _registrationState = next;
+    if (!_regStateCtrl.isClosed) {
+      _regStateCtrl.add(next);
+    }
+  }
+
+  String _describeRegistrationError(Object error) {
+    if (error is ApiHttpException) {
+      return 'HTTP ${error.statusCode}: ${error.message}';
+    }
+    if (error is FirebaseException) {
+      final msg = error.message?.trim();
+      return msg != null && msg.isNotEmpty
+          ? '${error.code}: $msg'
+          : error.code;
+    }
+    if (error is PlatformException) {
+      final msg = error.message?.trim();
+      return msg != null && msg.isNotEmpty
+          ? '${error.code}: $msg'
+          : error.code;
+    }
+    return '${error.runtimeType}';
+  }
 
   Future<void> start({
     required String baseUrl,
@@ -207,12 +277,25 @@ class GuardFcmService {
     required void Function(String incidentId) onOpenIncident,
   }) async {
     await _cancelSubscriptions();
+    _registrationTimer?.cancel();
+    _registrationTimer = null;
 
     final gen = ++_generation;
     _running = true;
+    _baseUrl = baseUrl;
+    _userId = userId;
+    _authToken = authToken;
+    _lastAcquiredToken = null;
+    _tokenReceivedForAttempt = false;
     _onForegroundAlert = onForegroundAlert;
     _onLifecyclePush = onLifecyclePush;
     _onOpenIncident = onOpenIncident;
+
+    _setRegistrationState(
+      const GuardPushRegistrationState(
+        phase: GuardPushRegistrationPhase.registering,
+      ),
+    );
 
     try {
       await _localNotifier.initialize(
@@ -259,6 +342,17 @@ class GuardFcmService {
         if (!_running || gen != _generation) return;
         final trimmed = newToken.trim();
         if (trimmed.isEmpty) return;
+        _tokenReceivedForAttempt = true;
+        _registrationTimer?.cancel();
+        _registrationTimer = null;
+        _lastAcquiredToken = trimmed;
+        _setRegistrationState(
+          const GuardPushRegistrationState(
+            phase: GuardPushRegistrationPhase.registering,
+            tokenAcquired: true,
+            backendSynced: false,
+          ),
+        );
         unawaited(
           _syncToken(
             gen: gen,
@@ -269,10 +363,27 @@ class GuardFcmService {
           ),
         );
       });
+    } catch (e) {
+      if (!_running || gen != _generation) return;
+      final desc = _describeRegistrationError(e);
+      debugPrint('[ASAP Guard FCM] Setup failed ($desc).');
+      _setRegistrationState(
+        GuardPushRegistrationState(
+          phase: GuardPushRegistrationPhase.failed,
+          tokenAcquired: false,
+          backendSynced: false,
+          errorMessage: 'Push setup failed ($desc).',
+        ),
+      );
+      return;
+    }
 
-      await messaging.register();
+    await _performRegister(gen);
 
-      if (_running && gen == _generation) {
+    if (!_running || gen != _generation) return;
+    try {
+      final messaging = _messaging;
+      if (messaging != null) {
         final initialData = await messaging.getInitialMessageData();
         if (_running && gen == _generation && initialData != null) {
           final alert = GuardPushAlert.tryParse(initialData);
@@ -289,8 +400,93 @@ class GuardFcmService {
         }
       }
     } catch (e) {
-      debugPrint('[ASAP Guard FCM] Setup skipped or failed (${e.runtimeType}).');
+      debugPrint('[ASAP Guard FCM] Launch message check skipped (${e.runtimeType}).');
     }
+  }
+
+  Future<void> retryRegistration() async {
+    if (!_running) return;
+    await _performRegister(_generation);
+  }
+
+  Future<void> _performRegister(int gen) async {
+    final messaging = _messaging;
+    final baseUrl = _baseUrl;
+    final userId = _userId;
+    final authToken = _authToken;
+    if (!_running ||
+        gen != _generation ||
+        messaging == null ||
+        baseUrl == null ||
+        userId == null ||
+        authToken == null) {
+      return;
+    }
+
+    _registrationTimer?.cancel();
+    _registrationTimer = null;
+    _tokenReceivedForAttempt = false;
+    _setRegistrationState(
+      GuardPushRegistrationState(
+        phase: GuardPushRegistrationPhase.registering,
+        tokenAcquired: _lastAcquiredToken != null,
+        backendSynced: false,
+      ),
+    );
+
+    try {
+      await messaging.register();
+    } catch (e) {
+      if (!_running || gen != _generation) return;
+      final desc = _describeRegistrationError(e);
+      debugPrint('[ASAP Guard FCM] Firebase register() failed ($desc).');
+      _setRegistrationState(
+        GuardPushRegistrationState(
+          phase: GuardPushRegistrationPhase.failed,
+          tokenAcquired: false,
+          backendSynced: false,
+          errorMessage: 'Push registration failed ($desc).',
+        ),
+      );
+      return;
+    }
+
+    if (!_running || gen != _generation) return;
+    await Future<void>.delayed(Duration.zero);
+    if (!_running || gen != _generation || _tokenReceivedForAttempt) return;
+
+    final existingToken = _lastAcquiredToken;
+    if (existingToken != null) {
+      _setRegistrationState(
+        const GuardPushRegistrationState(
+          phase: GuardPushRegistrationPhase.registering,
+          tokenAcquired: true,
+          backendSynced: false,
+        ),
+      );
+      await _syncToken(
+        gen: gen,
+        baseUrl: baseUrl,
+        userId: userId,
+        authToken: authToken,
+        fcmToken: existingToken,
+      );
+      return;
+    }
+
+    _registrationTimer = Timer(registrationTimeout, () {
+      if (!_running || gen != _generation || _tokenReceivedForAttempt) return;
+      debugPrint('[ASAP Guard FCM] Timed out waiting for onRegistered FID.');
+      _setRegistrationState(
+        const GuardPushRegistrationState(
+          phase: GuardPushRegistrationPhase.failed,
+          tokenAcquired: false,
+          backendSynced: false,
+          errorMessage:
+              'Push registration timed out — no token received from Firebase or uploaded to backend.',
+        ),
+      );
+    });
   }
 
   Future<void> _syncToken({
@@ -310,10 +506,28 @@ class GuardFcmService {
         authToken: authToken,
         client: httpClient,
       );
+      if (!_running || gen != _generation) return;
+      _setRegistrationState(
+        const GuardPushRegistrationState(
+          phase: GuardPushRegistrationPhase.registered,
+          tokenAcquired: true,
+          backendSynced: true,
+        ),
+      );
     } on ApiUnauthorizedException {
       // ApiService.onUnauthorized notifies controller to stop all services cleanly.
     } catch (e) {
-      debugPrint('[ASAP Guard FCM] Token sync failed (${e.runtimeType}).');
+      if (!_running || gen != _generation) return;
+      final desc = _describeRegistrationError(e);
+      debugPrint('[ASAP Guard FCM] Token sync failed ($desc).');
+      _setRegistrationState(
+        GuardPushRegistrationState(
+          phase: GuardPushRegistrationPhase.failed,
+          tokenAcquired: true,
+          backendSynced: false,
+          errorMessage: 'No push token reached backend ($desc).',
+        ),
+      );
     }
   }
 
@@ -327,10 +541,18 @@ class GuardFcmService {
   }) async {
     _running = false;
     _generation++;
+    _registrationTimer?.cancel();
+    _registrationTimer = null;
+    _tokenReceivedForAttempt = false;
+    _baseUrl = null;
+    _userId = null;
+    _authToken = null;
+    _lastAcquiredToken = null;
     _onForegroundAlert = null;
     _onLifecyclePush = null;
     _onOpenIncident = null;
     await _cancelSubscriptions();
+    _setRegistrationState(const GuardPushRegistrationState());
 
     if (unregisterFromBackend) {
       if (baseUrl != null &&
@@ -362,6 +584,13 @@ class GuardFcmService {
     try {
       await _localNotifier.cancelAll();
     } catch (_) {}
+  }
+
+  Future<void> dispose() async {
+    await stop(unregisterFromBackend: false);
+    if (!_regStateCtrl.isClosed) {
+      await _regStateCtrl.close();
+    }
   }
 
   Future<void> _cancelSubscriptions() async {
