@@ -1,6 +1,6 @@
 # Project ASAP — Campus SOS Network
 
-**Project ASAP** is an Android-first campus personal safety MVP engineered around sub-second **Asymmetric Routing** to verified 24/7 Safe Havens, tamper-evident `.m4a` SHA-256 audio forensics, silent **Duress PIN** protection, high-priority Firebase Cloud Messaging (**FCM**) lock-screen responder wakeups, and dead-zone **SQLite Store-and-Forward + SMS fallback**.
+**Project ASAP** is an Android-first campus personal safety MVP engineered around sub-second **Asymmetric Routing** to verified 24/7 Safe Havens, tamper-evident `.m4a` SHA-256 audio forensics, silent **Duress PIN** protection, high-priority Firebase Cloud Messaging (**FCM**) lock-screen responder wakeups, and dead-zone **SQLite Store-and-Forward + SMS fallback**. 
 
 ---
 
