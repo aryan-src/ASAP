@@ -1,18 +1,20 @@
 # Environment and Secrets (CRITICAL: Never commit these!)
 .env
-backend/.env
+**/.env
 *.env
 .env.*
+**/.env.*
 !.env.example
-!backend/.env.example
+!**/.env.example
 *.json.secret
 *firebase*.json
 *firebase-adminsdk*.json
 firebase-service-account.json
-backend/firebase-service-account.json
+**/firebase-service-account.json
 *service_account*.json
 *serviceAccount*.json
-mobile_app/android/app/google-services.json
+**/google-services.json
+backend/data/campuses/pw_lko_demo.json
 
 # Python
 __pycache__/
@@ -52,14 +54,17 @@ wheels/
 *.sqlite3
 *.db
 
-# Flutter / Dart (future-proofing)
-.dart_tool/
-.packages
-.pub-cache/
-.pub/
-mobile_app/build/
-mobile_app/.flutter-plugins
-mobile_app/.flutter-plugins-dependencies
+# Flutter / Dart / Android (monorepo wildcards)
+**/.dart_tool/
+**/.packages
+**/.pub-cache/
+**/.pub/
+**/build/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/.gradle/
+**/.kotlin/
+**/local.properties
 
 # Operating System & Editors
 .DS_Store

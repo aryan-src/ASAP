@@ -298,6 +298,8 @@ CREATE TABLE incident_evidence (
 
 ## 6. API Specifications (REST, WebSocket, FCM)
 
+*Note (Step 6): The student app should call `GET /health` on launch to warm the server before any SOS trigger.*
+
 ### 6.1 Core Endpoints
 1. `POST /api/v1/sos/trigger`
    - **Payload:**
@@ -376,3 +378,11 @@ CREATE TABLE incident_evidence (
 | **Network Dead Zones (No Data)** | High (Inability to reach API) | Automatic cellular failover to **Encrypted SMS Relay** carrying base64-encoded, compressed coordinate strings directly to inbound SMS gateways (e.g., Twilio/AWS SNS webhook). |
 | **Aggressive OS Background Killers** | High (Service terminated by Android OEM optimizations) | Foreground service with persistent high-priority notification, proper battery optimization exemption (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), and WorkManager scheduled keep-alive. |
 | **Bystander Apathy / Crowdsource Noise** | Medium | Bounded pilot strictly targeting vetted sanctuaries (pharmacies, security posts, wardens), eliminating unauthenticated public broadcasts. |
+
+---
+
+## 9. Next Phase Backlog (Post-Pilot / Future Hardening)
+
+* **Auth & Offline PIN Security:** Refresh tokens, server-side user/token revocation, and an encrypted offline PIN verifier so queued SOS incidents can be cancelled cleanly without network access.
+* **Offline Audit Fidelity:** Mark late-flushed offline SOS triggers with their original client-side trigger timestamp on the backend (separating trigger time from sync arrival time).
+* **Tier-2 & Hardware Scope (Deferred):** Witness/peer alerts, Walk With Me, 112 integration, heatmap analytics, BLE fob trigger, false-alarm controls, full DPDP compliance, and Hindi support.

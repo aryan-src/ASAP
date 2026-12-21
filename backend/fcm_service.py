@@ -156,43 +156,52 @@ def _log_batch_failures(incident_id: str, batch_response: Any) -> int:
     return failures
 
 
-def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int:
-    """
-    Send a high-priority data-only FCM message to responder devices so locked
-    Android phones wake up immediately via AsapFirebaseMessagingService.
-    """
-    incident_id = str(incident_data.get("incident_id", "UNKNOWN"))
+def build_fcm_location_summary(incident_data: Dict[str, Any]) -> str:
+    """Format explicit location freshness/availability text for guard FCM pushes."""
+    loc_status = str(incident_data.get("location_status") or "").strip().lower()
+    lat = incident_data.get("latitude")
+    lon = incident_data.get("longitude")
+    if loc_status == "unavailable" or lat is None or lon is None:
+        return "location unavailable"
+
+    if loc_status == "stale":
+        age = incident_data.get("location_age_seconds")
+        if age is None:
+            return "stale location"
+        age_int = max(0, int(age))
+        if age_int >= 60:
+            return f"stale location ({max(1, round(age_int / 60))}m old)"
+        return f"stale location ({age_int}s old)"
+
+    return "live"
+
+
+def _send_multicast_data(
+    tokens: List[str],
+    data_payload: Dict[str, str],
+    *,
+    incident_id: str,
+    label: str,
+) -> int:
+    """Shared high-priority data-only FCM multicast helper (fids + legacy tokens)."""
     unique_tokens = list(dict.fromkeys(t.strip() for t in tokens if t and t.strip()))
     if not unique_tokens:
-        logger.info("FCM push skipped for %s: zero responder tokens provided.", incident_id)
+        logger.info("%s skipped for %s: zero responder tokens provided.", label, incident_id)
         return 0
 
     app = get_fcm_app()
     if app is None:
         logger.warning(
-            "FCM push skipped for %s (%d token(s) queued): Firebase Admin SDK not initialized.",
+            "%s skipped for %s (%d token(s)): Firebase Admin SDK not initialized.",
+            label,
             incident_id,
             len(unique_tokens),
         )
         print(
-            f"[ASAP FCM] Skipped push for {incident_id} ({len(unique_tokens)} token(s)): "
+            f"[ASAP FCM] Skipped {label} for {incident_id} ({len(unique_tokens)} token(s)): "
             "Firebase Admin SDK not initialized."
         )
         return 0
-
-    nearest = incident_data.get("nearest_haven") or {}
-    data_payload = {
-        "type": "ASAP_SOS",
-        "incident_id": incident_id,
-        "student_id": str(incident_data.get("user_id", "")),
-        "visual_otp_code": str(incident_data.get("visual_otp_code", "")),
-        "visual_otp_color": str(incident_data.get("visual_otp_color", "#FFBF00")),
-        "nearest_haven_name": str(nearest.get("name", "Campus Security Dispatch")),
-        "distance_m": str(nearest.get("distance_m", "0")),
-        "latitude": str(incident_data.get("latitude", "")),
-        "longitude": str(incident_data.get("longitude", "")),
-        "is_duress": "true" if incident_data.get("is_duress") else "false",
-    }
 
     fids = [t for t in unique_tokens if ":" not in t]
     legacy_tokens = [t for t in unique_tokens if ":" in t]
@@ -221,18 +230,124 @@ def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int
             total_failed += _log_batch_failures(incident_id, batch_response)
 
         logger.info(
-            "Dispatched FCM emergency push for %s: %d/%d succeeded (%d failed).",
+            "Dispatched %s for %s: %d/%d succeeded (%d failed).",
+            label,
             incident_id,
             total_sent,
             len(unique_tokens),
             total_failed,
         )
         print(
-            f"[ASAP FCM] Dispatched emergency push for {incident_id}: "
+            f"[ASAP FCM] Dispatched {label} for {incident_id}: "
             f"{total_sent}/{len(unique_tokens)} succeeded ({total_failed} failed)."
         )
         return total_sent
     except Exception as exc:
-        logger.error("FCM push dispatch failed for %s: %s", incident_id, exc, exc_info=True)
-        print(f"[ASAP FCM] Dispatch exception for {incident_id}: {exc}")
+        logger.error("%s dispatch failed for %s: %s", label, incident_id, exc, exc_info=True)
+        print(f"[ASAP FCM] {label} dispatch exception for {incident_id}: {exc}")
         return total_sent
+
+
+def send_emergency_push(tokens: List[str], incident_data: Dict[str, Any]) -> int:
+    """
+    Send a high-priority data-only ASAP_SOS push to campus responders.
+    Never includes raw coordinates.
+    """
+    incident_id = str(incident_data.get("incident_id", "UNKNOWN"))
+    nearest = incident_data.get("nearest_haven") or {}
+    loc_status = str(incident_data.get("location_status") or "").strip().lower()
+    lat = incident_data.get("latitude")
+    lon = incident_data.get("longitude")
+    if not loc_status:
+        loc_status = "unavailable" if (lat is None or lon is None) else "live"
+
+    location_summary = build_fcm_location_summary(incident_data)
+    base_haven_name = str(nearest.get("name") or "Campus Security Dispatch")
+    if loc_status == "unavailable":
+        display_haven = f"Campus Security Dispatch ({location_summary})"
+    elif loc_status == "stale":
+        display_haven = f"{base_haven_name} ({location_summary})"
+    else:
+        display_haven = base_haven_name
+
+    raw_age = incident_data.get("location_age_seconds")
+    data_payload = {
+        "type": "ASAP_SOS",
+        "incident_id": incident_id,
+        "student_id": str(incident_data.get("user_id", "")),
+        "visual_otp_code": str(incident_data.get("visual_otp_code", "")),
+        "visual_otp_color": str(incident_data.get("visual_otp_color", "#FFBF00")),
+        "nearest_haven_name": display_haven,
+        "distance_m": str(nearest.get("distance_m", "0")) if loc_status != "unavailable" else "0",
+        "location_status": loc_status,
+        "location_age_seconds": "" if raw_age is None else str(raw_age),
+        "location_summary": location_summary,
+        "is_duress": "true" if incident_data.get("is_duress") else "false",
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label="ASAP_SOS",
+    )
+
+
+def send_incident_update_push(
+    tokens: List[str],
+    *,
+    incident_id: str,
+    student_id: str,
+    lifecycle_state: str,
+    acknowledged_by: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    resolved_outcome: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> int:
+    """
+    Send high-priority data-only ASAP_INCIDENT_UPDATE push so other guards'
+    alarms stop immediately on acknowledge/resolve and responder UIs update.
+    Never includes raw coordinates.
+    """
+    data_payload = {
+        "type": "ASAP_INCIDENT_UPDATE",
+        "incident_id": incident_id,
+        "student_id": str(student_id or ""),
+        "lifecycle_state": str(lifecycle_state),
+        "acknowledged_by": str(acknowledged_by or ""),
+        "actor_id": str(actor_id or ""),
+        "resolved_outcome": str(resolved_outcome or ""),
+        "timestamp": str(timestamp or ""),
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label=f"ASAP_INCIDENT_UPDATE({lifecycle_state})",
+    )
+
+
+def send_sos_cancelled_push(
+    tokens: List[str],
+    *,
+    incident_id: str,
+    student_id: str,
+    timestamp: Optional[str] = None,
+) -> int:
+    """
+    Send high-priority data-only ASAP_SOS_CANCELLED push when a student enters
+    their real deactivation PIN. Never called on duress PIN. No raw coords.
+    """
+    data_payload = {
+        "type": "ASAP_SOS_CANCELLED",
+        "incident_id": incident_id,
+        "student_id": str(student_id or ""),
+        "lifecycle_state": "resolved",
+        "resolved_outcome": "student_cancelled",
+        "timestamp": str(timestamp or ""),
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label="ASAP_SOS_CANCELLED",
+    )
