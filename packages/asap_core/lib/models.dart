@@ -12,6 +12,7 @@ class AuthSession {
   final String userId;
   final String? campusId;
   final String? campusName;
+  final String? offlinePinBundle;
 
   const AuthSession({
     required this.accessToken,
@@ -19,6 +20,7 @@ class AuthSession {
     required this.userId,
     this.campusId,
     this.campusName,
+    this.offlinePinBundle,
   });
 
   factory AuthSession.fromJson(Map<String, dynamic> json) {
@@ -28,12 +30,14 @@ class AuthSession {
       userId: json['user_id'] as String,
       campusId: json['campus_id'] as String?,
       campusName: json['campus_name'] as String?,
+      offlinePinBundle: json['offline_pin_bundle'] as String?,
     );
   }
 
   AuthSession copyWith({
     String? campusId,
     String? campusName,
+    String? offlinePinBundle,
   }) {
     return AuthSession(
       accessToken: accessToken,
@@ -41,6 +45,7 @@ class AuthSession {
       userId: userId,
       campusId: campusId ?? this.campusId,
       campusName: campusName ?? this.campusName,
+      offlinePinBundle: offlinePinBundle ?? this.offlinePinBundle,
     );
   }
 }
@@ -290,36 +295,79 @@ class AudioUploadResult {
   }
 }
 
+class OfflineCancelProof {
+  final String targetId;
+  final String action;
+  final String nonce;
+  final String issuedAt;
+  final String signature;
+
+  const OfflineCancelProof({
+    required this.targetId,
+    required this.action,
+    required this.nonce,
+    required this.issuedAt,
+    required this.signature,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'target_id': targetId,
+        'action': action,
+        'nonce': nonce,
+        'issued_at': issuedAt,
+        'signature': signature,
+      };
+}
+
 class SosCancelResult {
   final String action;
   final String status;
+  final String? incidentId;
+  final String? enrolledOfflinePinBundle;
 
   const SosCancelResult({
     required this.action,
     required this.status,
+    this.incidentId,
+    this.enrolledOfflinePinBundle,
   });
 
   bool get isStopAll => action == 'STOP_ALL';
   bool get isDuressStealth => action == 'FAKE_CANCEL_CONTINUE_SILENTLY';
 
-  factory SosCancelResult.fromJson(Map<String, dynamic> json) {
+  factory SosCancelResult.fromJson(
+    Map<String, dynamic> json, {
+    String? enrolledOfflinePinBundle,
+  }) {
     return SosCancelResult(
       action: json['action'] as String,
       status: json['status'] as String,
+      incidentId: json['incident_id'] as String?,
+      enrolledOfflinePinBundle: enrolledOfflinePinBundle,
     );
   }
 }
 
 class PinVerifyResult {
   final String action;
+  final String? enrolledOfflinePinBundle;
 
-  const PinVerifyResult({required this.action});
+  const PinVerifyResult({
+    required this.action,
+    this.enrolledOfflinePinBundle,
+  });
 
   bool get isStopAll => action == 'STOP_ALL';
   bool get isDuressStealth => action == 'FAKE_CANCEL_CONTINUE_SILENTLY';
 
-  factory PinVerifyResult.fromJson(Map<String, dynamic> json) {
-    return PinVerifyResult(action: json['action'] as String);
+  factory PinVerifyResult.fromJson(
+    Map<String, dynamic> json, {
+    String? enrolledOfflinePinBundle,
+  }) {
+    return PinVerifyResult(
+      action: json['action'] as String,
+      enrolledOfflinePinBundle: enrolledOfflinePinBundle,
+    );
   }
 }
 

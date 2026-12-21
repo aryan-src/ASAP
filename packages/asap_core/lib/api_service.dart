@@ -208,13 +208,15 @@ class ApiService {
     }
   }
 
-  /// Calls `POST <baseUrl>/api/v1/auth/verify-pin` (student only) to verify PIN
-  /// server-side without mutating an incident (used for offline/queued SOS cancel).
-  static Future<PinVerifyResult> verifyPin({
+  static Future<Map<String, dynamic>> _postStudentPinAction({
     required String rawBaseUrl,
-    required String pin,
+    required String path,
+    required Map<String, dynamic> body,
+    required String source,
+    required String fallbackPrefix,
     String? authToken,
     http.Client? client,
+    void Function(String? enrolledBundle)? onEnrolledBundle,
   }) async {
     final baseUrl = normalizeBaseUrl(rawBaseUrl);
     final httpClient = client ?? http.Client();
@@ -226,15 +228,18 @@ class ApiService {
       );
       final response = await httpClient
           .post(
-            Uri.parse('$baseUrl/api/v1/auth/verify-pin'),
+            Uri.parse('$baseUrl$path'),
             headers: headers,
-            body: jsonEncode({'pin': pin}),
+            body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 8));
 
       if (response.statusCode == 200) {
-        final data = jsonDecode(response.body) as Map<String, dynamic>;
-        return PinVerifyResult.fromJson(data);
+        final enrolled = response.headers['x-asap-offline-bundle']?.trim();
+        onEnrolledBundle?.call(
+          (enrolled != null && enrolled.isNotEmpty) ? enrolled : null,
+        );
+        return jsonDecode(response.body) as Map<String, dynamic>;
       }
       if (response.statusCode == 403 || response.statusCode == 400) {
         throw ApiHttpException(
@@ -245,14 +250,39 @@ class ApiService {
       _throwForStatus(
         response.statusCode,
         response.body,
-        source: 'verify_pin',
-        fallbackPrefix: 'PIN verification failed',
+        source: source,
+        fallbackPrefix: fallbackPrefix,
       );
     } finally {
       if (client == null) {
         httpClient.close();
       }
     }
+  }
+
+  /// Calls `POST <baseUrl>/api/v1/auth/verify-pin` (student only) to verify PIN
+  /// server-side without mutating an incident (used for offline/queued SOS cancel).
+  static Future<PinVerifyResult> verifyPin({
+    required String rawBaseUrl,
+    required String pin,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    String? enrolledBundle;
+    final data = await _postStudentPinAction(
+      rawBaseUrl: rawBaseUrl,
+      path: '/api/v1/auth/verify-pin',
+      body: {'pin': pin},
+      source: 'verify_pin',
+      fallbackPrefix: 'PIN verification failed',
+      authToken: authToken,
+      client: client,
+      onEnrolledBundle: (val) => enrolledBundle = val,
+    );
+    return PinVerifyResult.fromJson(
+      data,
+      enrolledOfflinePinBundle: enrolledBundle,
+    );
   }
 
   /// Fetches `GET <baseUrl>/api/v1/campus/config` for the authenticated user's campus.
@@ -298,6 +328,7 @@ class ApiService {
   /// Student identity comes from the Bearer JWT; `user_id` is not sent in the body.
   static Future<SosTriggerResult> triggerSos({
     required String rawBaseUrl,
+    String? clientSosId,
     double? latitude,
     double? longitude,
     String locationSource = SosLocationFix.sourceLive,
@@ -331,6 +362,10 @@ class ApiService {
         'battery_level': batteryLevel,
         'is_duress': isDuress,
       };
+      final trimmedClientSosId = clientSosId?.trim();
+      if (trimmedClientSosId != null && trimmedClientSosId.isNotEmpty) {
+        payload['client_sos_id'] = trimmedClientSosId;
+      }
       if (hasCoords) {
         payload['latitude'] = latitude;
         payload['longitude'] = longitude;
@@ -348,7 +383,7 @@ class ApiService {
             headers: headers,
             body: jsonEncode(payload),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 15));
 
       if (response.statusCode == 201 || response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
@@ -417,54 +452,77 @@ class ApiService {
     }
   }
 
-  /// Calls `POST <baseUrl>/api/v1/sos/<incidentId>/cancel` with the student's PIN.
-  /// Student identity comes from the Bearer JWT; `user_id` is not sent in the body.
+  static Map<String, dynamic> _buildCancelAuthBody({
+    String? pin,
+    OfflineCancelProof? offlineProof,
+    Map<String, dynamic>? extra,
+  }) {
+    if (pin == null && offlineProof == null) {
+      throw ArgumentError('Either pin or offlineProof must be provided');
+    }
+    return {
+      ...?extra,
+      'pin': ?pin,
+      if (offlineProof != null) 'offline_proof': offlineProof.toJson(),
+    };
+  }
+
+  /// Calls `POST <baseUrl>/api/v1/sos/<incidentId>/cancel` with the student's
+  /// live PIN or an offline-signed [OfflineCancelProof].
   static Future<SosCancelResult> cancelSos({
     required String baseUrl,
     required String incidentId,
-    required String pin,
+    String? pin,
+    OfflineCancelProof? offlineProof,
     String? authToken,
     http.Client? client,
   }) async {
-    final normalizedBase = normalizeBaseUrl(baseUrl);
-    final httpClient = client ?? http.Client();
+    String? enrolledBundle;
+    final data = await _postStudentPinAction(
+      rawBaseUrl: baseUrl,
+      path: '/api/v1/sos/$incidentId/cancel',
+      body: _buildCancelAuthBody(pin: pin, offlineProof: offlineProof),
+      source: 'cancel_sos',
+      fallbackPrefix: 'Cancel failed',
+      authToken: authToken,
+      client: client,
+      onEnrolledBundle: (val) => enrolledBundle = val,
+    );
+    return SosCancelResult.fromJson(
+      data,
+      enrolledOfflinePinBundle: enrolledBundle,
+    );
+  }
 
-    try {
-      final headers = await _buildHeaders(
-        authToken: authToken,
-        extra: const {'Content-Type': 'application/json'},
-      );
-      final response = await httpClient
-          .post(
-            Uri.parse('$normalizedBase/api/v1/sos/$incidentId/cancel'),
-            headers: headers,
-            body: jsonEncode({
-              'pin': pin,
-            }),
-          )
-          .timeout(const Duration(seconds: 8));
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body) as Map<String, dynamic>;
-        return SosCancelResult.fromJson(data);
-      }
-      if (response.statusCode == 403 || response.statusCode == 400) {
-        throw ApiHttpException(
-          response.statusCode,
-          _extractDetail(response.body, 'Invalid PIN'),
-        );
-      }
-      _throwForStatus(
-        response.statusCode,
-        response.body,
-        source: 'cancel_sos',
-        fallbackPrefix: 'Cancel failed',
-      );
-    } finally {
-      if (client == null) {
-        httpClient.close();
-      }
-    }
+  /// Calls `POST <baseUrl>/api/v1/sos/cancel-by-client` to reconcile a queued or
+  /// unconfirmed SOS by `client_sos_id` using either live PIN or offline proof.
+  static Future<SosCancelResult> cancelSosByClient({
+    required String baseUrl,
+    required String clientSosId,
+    String? pin,
+    OfflineCancelProof? offlineProof,
+    String? authToken,
+    http.Client? client,
+  }) async {
+    String? enrolledBundle;
+    final data = await _postStudentPinAction(
+      rawBaseUrl: baseUrl,
+      path: '/api/v1/sos/cancel-by-client',
+      body: _buildCancelAuthBody(
+        pin: pin,
+        offlineProof: offlineProof,
+        extra: {'client_sos_id': clientSosId.trim()},
+      ),
+      source: 'cancel_sos_by_client',
+      fallbackPrefix: 'Cancel failed',
+      authToken: authToken,
+      client: client,
+      onEnrolledBundle: (val) => enrolledBundle = val,
+    );
+    return SosCancelResult.fromJson(
+      data,
+      enrolledOfflinePinBundle: enrolledBundle,
+    );
   }
 
   /// Registers this device's FCM token via `POST <baseUrl>/api/v1/users/fcm-token`.

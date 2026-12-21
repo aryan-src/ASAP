@@ -1,10 +1,12 @@
+import 'dart:convert';
+
 import 'package:asap_core/asap_core.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// Persists the student's JWT and campus metadata in hardware-backed / encrypted
-/// storage (`flutter_secure_storage`), keeping [lastKnownUserId] across token
-/// expiries so queued offline SOS rows stay attributable without ever assigning
-/// another student's identity.
+/// storage (`flutter_secure_storage`), keeping [lastKnownUserId] and the salted
+/// offline PIN verifier bundle across token expiries so queued offline SOS/cancel
+/// flows stay attributable without ever storing plaintext PINs.
 class AuthSessionService {
   static const String _keyAccessToken = 'asap_access_token';
   static const String _keyUserId = 'asap_user_id';
@@ -14,6 +16,10 @@ class AuthSessionService {
   static const String _keyCampusRadiusM = 'asap_campus_radius_m';
   static const String _keyLastKnownUserId = 'asap_last_known_user_id';
   static const String _keyBaseUrl = 'asap_api_base_url';
+  static const String _offlinePinBundlePrefix = 'asap_offline_pin_bundle_';
+  static const String _offlinePinLockPrefix = 'asap_offline_pin_lock_';
+  static const int _maxOfflinePinAttempts = 5;
+  static const int _offlinePinLockWindowSeconds = 600;
 
   final FlutterSecureStorage _storage;
 
@@ -25,6 +31,8 @@ class AuthSessionService {
   double? _campusRadiusM;
   String? _lastKnownUserId;
   String? _savedBaseUrl;
+  final Map<String, String> _offlinePinBundles = {};
+  final Map<String, List<int>> _offlinePinFailures = {};
   bool _loaded = false;
 
   AuthSessionService({FlutterSecureStorage? storage})
@@ -61,6 +69,29 @@ class AuthSessionService {
       _campusRadiusM = rawRadius != null ? double.tryParse(rawRadius) : null;
       _lastKnownUserId = _nonEmptyOrNull(values[_keyLastKnownUserId]);
       _savedBaseUrl = _nonEmptyOrNull(values[_keyBaseUrl]);
+
+      _offlinePinBundles.clear();
+      _offlinePinFailures.clear();
+      values.forEach((key, value) {
+        if (key.startsWith(_offlinePinBundlePrefix)) {
+          final uid = key.substring(_offlinePinBundlePrefix.length);
+          final cleaned = _nonEmptyOrNull(value);
+          if (uid.isNotEmpty && cleaned != null) {
+            _offlinePinBundles[uid] = cleaned;
+          }
+        } else if (key.startsWith(_offlinePinLockPrefix)) {
+          final uid = key.substring(_offlinePinLockPrefix.length);
+          if (uid.isNotEmpty) {
+            try {
+              final decoded = jsonDecode(value);
+              if (decoded is List) {
+                _offlinePinFailures[uid] =
+                    decoded.map((e) => (e as num).toInt()).toList();
+              }
+            } catch (_) {}
+          }
+        }
+      });
 
       // Reject stale non-student sessions loaded from prior builds cleanly.
       if (_role != null && _role != 'student') {
@@ -112,7 +143,66 @@ class AuthSessionService {
     if (_campusName != null) {
       await _storage.write(key: _keyCampusName, value: _campusName!);
     }
+    final offlineBundle = _nonEmptyOrNull(session.offlinePinBundle);
+    if (offlineBundle != null) {
+      await saveOfflinePinBundle(session.userId, offlineBundle);
+    }
     _loaded = true;
+  }
+
+  String? getOfflinePinBundle(String? userId) {
+    final uid = _nonEmptyOrNull(userId) ?? _nonEmptyOrNull(_userId) ?? _lastKnownUserId;
+    if (uid == null) return null;
+    return _offlinePinBundles[uid];
+  }
+
+  Future<void> saveOfflinePinBundle(String userId, String bundleJson) async {
+    final uid = _nonEmptyOrNull(userId);
+    final cleaned = _nonEmptyOrNull(bundleJson);
+    if (uid == null || cleaned == null) return;
+    _offlinePinBundles[uid] = cleaned;
+    await _storage.write(
+      key: '$_offlinePinBundlePrefix$uid',
+      value: cleaned,
+    );
+  }
+
+  bool isOfflinePinLockedOut(String userId, {DateTime? nowUtc}) {
+    final uid = _nonEmptyOrNull(userId);
+    if (uid == null) return false;
+    final cutoff = ((nowUtc ?? DateTime.now().toUtc()).millisecondsSinceEpoch ~/
+            1000) -
+        _offlinePinLockWindowSeconds;
+    final recent = (_offlinePinFailures[uid] ?? const <int>[])
+        .where((ts) => ts >= cutoff)
+        .toList();
+    _offlinePinFailures[uid] = recent;
+    return recent.length >= _maxOfflinePinAttempts;
+  }
+
+  Future<bool> recordOfflinePinFailure(String userId, {DateTime? nowUtc}) async {
+    final uid = _nonEmptyOrNull(userId);
+    if (uid == null) return false;
+    final nowSec =
+        (nowUtc ?? DateTime.now().toUtc()).millisecondsSinceEpoch ~/ 1000;
+    final cutoff = nowSec - _offlinePinLockWindowSeconds;
+    final updated = (_offlinePinFailures[uid] ?? const <int>[])
+        .where((ts) => ts >= cutoff)
+        .toList()
+      ..add(nowSec);
+    _offlinePinFailures[uid] = updated;
+    await _storage.write(
+      key: '$_offlinePinLockPrefix$uid',
+      value: jsonEncode(updated),
+    );
+    return updated.length >= _maxOfflinePinAttempts;
+  }
+
+  Future<void> resetOfflinePinFailures(String userId) async {
+    final uid = _nonEmptyOrNull(userId);
+    if (uid == null) return;
+    _offlinePinFailures.remove(uid);
+    await _storage.delete(key: '$_offlinePinLockPrefix$uid');
   }
 
   Future<void> saveCampusConfig(CampusConfig config) async {

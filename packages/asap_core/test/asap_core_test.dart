@@ -863,4 +863,95 @@ void main() {
     expect(cancelled, isNotNull);
     expect(cancelled!.isStudentCancelled, isTrue);
   });
+
+  test('triggerSos sends client_sos_id, and cancelSos/cancelSosByClient support offline_proof and X-ASAP-Offline-Bundle',
+      () async {
+    final seenBodies = <String, Map<String, dynamic>>{};
+    final mockClient = MockClient((request) async {
+      seenBodies[request.url.path] =
+          jsonDecode(request.body) as Map<String, dynamic>;
+      if (request.url.path == '/api/v1/sos/trigger') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_CID_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+          }),
+          201,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/cancel-by-client') {
+        return http.Response(
+          jsonEncode({
+            'action': 'STOP_ALL',
+            'status': 'RESOLVED',
+            'incident_id': 'INC_CID_1',
+          }),
+          200,
+          headers: {'x-asap-offline-bundle': '{"v":1,"stub":true}'},
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_CID_1/cancel') {
+        return http.Response(
+          jsonEncode({
+            'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+            'status': 'ACTIVE',
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    final trig = await ApiService.triggerSos(
+      rawBaseUrl: 'https://example.com',
+      clientSosId: 'OFFLINE_STABLE_99',
+      latitude: 10.0,
+      longitude: 10.0,
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+    expect(trig.incidentId, 'INC_CID_1');
+    expect(seenBodies['/api/v1/sos/trigger']?['client_sos_id'], 'OFFLINE_STABLE_99');
+
+    const proof = OfflineCancelProof(
+      targetId: 'OFFLINE_STABLE_99',
+      action: 'STOP_ALL',
+      nonce: '0123456789abcdef',
+      issuedAt: '2026-12-21T05:00:00Z',
+      signature: 'deadbeef0123456789abcdef01234567',
+    );
+    final cancelClientRes = await ApiService.cancelSosByClient(
+      baseUrl: 'https://example.com',
+      clientSosId: 'OFFLINE_STABLE_99',
+      offlineProof: proof,
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+    expect(cancelClientRes.isStopAll, isTrue);
+    expect(cancelClientRes.incidentId, 'INC_CID_1');
+    expect(cancelClientRes.enrolledOfflinePinBundle, '{"v":1,"stub":true}');
+    expect(
+      seenBodies['/api/v1/sos/cancel-by-client']?.containsKey('pin'),
+      isFalse,
+    );
+    expect(
+      seenBodies['/api/v1/sos/cancel-by-client']?['offline_proof']['target_id'],
+      'OFFLINE_STABLE_99',
+    );
+
+    final cancelIncRes = await ApiService.cancelSos(
+      baseUrl: 'https://example.com',
+      incidentId: 'INC_CID_1',
+      offlineProof: proof,
+      authToken: 'stu_tok',
+      client: mockClient,
+    );
+    expect(cancelIncRes.isDuressStealth, isTrue);
+    expect(
+      seenBodies['/api/v1/sos/INC_CID_1/cancel']?.containsKey('pin'),
+      isFalse,
+    );
+  });
 }
