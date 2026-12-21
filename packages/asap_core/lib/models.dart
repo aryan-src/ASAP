@@ -618,6 +618,31 @@ class StudentResolveRequest {
   }
 }
 
+/// Maps server-confirmed non-duress lifecycle states to user-facing student copy.
+/// Returns `null` when the incident has not yet been confirmed by the server
+/// (e.g. `OFFLINE_` local queue IDs).
+String? studentStatusMessageForLifecycle(
+  String? lifecycleState, {
+  String? incidentId,
+}) {
+  final cleanedId = incidentId?.trim() ?? '';
+  if (cleanedId.isEmpty || cleanedId.startsWith('OFFLINE_')) {
+    return null;
+  }
+  switch (lifecycleState?.trim().toLowerCase()) {
+    case 'triggered':
+      return 'Alert sent';
+    case 'acknowledged':
+      return 'Guard has seen your alert';
+    case 'responding':
+      return 'Guard is on the way';
+    case 'resolved':
+      return 'Resolved';
+    default:
+      return null;
+  }
+}
+
 class StudentMyActiveSos {
   final bool hasActiveIncident;
   final bool explicitlyClosed;
@@ -625,6 +650,9 @@ class StudentMyActiveSos {
   final String? incidentId;
   final String? clientSosId;
   final String? status;
+  final String? lifecycleState;
+  final String? acknowledgedAt;
+  final String? respondingAt;
   final String? visualOtpColor;
   final String? visualOtpCode;
   final NearestHaven? nearestHaven;
@@ -638,6 +666,9 @@ class StudentMyActiveSos {
     this.incidentId,
     this.clientSosId,
     this.status,
+    this.lifecycleState,
+    this.acknowledgedAt,
+    this.respondingAt,
     this.visualOtpColor,
     this.visualOtpCode,
     this.nearestHaven,
@@ -655,6 +686,9 @@ class StudentMyActiveSos {
       incidentId: json['incident_id'] as String?,
       clientSosId: json['client_sos_id'] as String?,
       status: json['status'] as String?,
+      lifecycleState: json['lifecycle_state'] as String?,
+      acknowledgedAt: json['acknowledged_at'] as String?,
+      respondingAt: json['responding_at'] as String?,
       visualOtpColor: json['visual_otp_color'] as String?,
       visualOtpCode: json['visual_otp_code'] as String?,
       nearestHaven:
@@ -791,12 +825,14 @@ class ActiveIncident {
   bool get isResolvePending => resolveRequestStatus == 'pending';
   bool get isResolveRejected => resolveRequestStatus == 'rejected';
   bool get isResolveTimedOut => resolveRequestStatus == 'timed_out';
+  bool get isBlockingAdminReview =>
+      needsAdminReview && needsAdminReviewReason != 'unacknowledged_timeout';
   bool get canRequestResolve =>
       !isDuress &&
       status == 'ACTIVE' &&
       (isAcknowledged || isResponding) &&
       resolveRequestStatus == 'none' &&
-      !needsAdminReview;
+      !isBlockingAdminReview;
   bool get hasHandoffHandler =>
       respondingBy != null &&
       acknowledgedBy != null &&
@@ -980,6 +1016,7 @@ class GuardLifecyclePush {
   final bool needsAdminReview;
   final String? needsAdminReviewReason;
   final String? excludedGuardId;
+  final List<String> excludedGuardIds;
   final bool isDuress;
   final String? nearestHavenName;
   final String? locationStatus;
@@ -1002,6 +1039,7 @@ class GuardLifecyclePush {
     this.needsAdminReview = false,
     this.needsAdminReviewReason,
     this.excludedGuardId,
+    this.excludedGuardIds = const [],
     this.isDuress = false,
     this.nearestHavenName,
     this.locationStatus,
@@ -1017,9 +1055,12 @@ class GuardLifecyclePush {
   bool get isDuressAlert => type == typeDuressAlert || isDuress;
 
   bool shouldAlertGuard(String? currentUserId) {
+    if (currentUserId == null) return true;
+    final cleanUid = currentUserId.trim();
+    if (cleanUid.isEmpty) return true;
     final excluded = excludedGuardId?.trim() ?? '';
-    if (excluded.isEmpty || currentUserId == null) return true;
-    return excluded != currentUserId.trim();
+    if (excluded.isNotEmpty && excluded == cleanUid) return false;
+    return !excludedGuardIds.contains(cleanUid);
   }
 
   static GuardLifecyclePush? tryParse(Map<String, dynamic> data) {
@@ -1040,6 +1081,25 @@ class GuardLifecyclePush {
 
     final rawAge = opt('location_age_seconds');
     final parsedAge = rawAge != null ? int.tryParse(rawAge) : null;
+    final excludedIds = <String>[];
+    void addExcluded(String? rawVal) {
+      final clean = rawVal?.trim() ?? '';
+      if (clean.isNotEmpty && !excludedIds.contains(clean)) {
+        excludedIds.add(clean);
+      }
+    }
+
+    addExcluded(opt('excluded_guard_id'));
+    final rawExcludedList = data['excluded_guard_ids'];
+    if (rawExcludedList is Iterable) {
+      for (final item in rawExcludedList) {
+        addExcluded(item?.toString());
+      }
+    } else if (rawExcludedList != null) {
+      for (final part in rawExcludedList.toString().split(',')) {
+        addExcluded(part);
+      }
+    }
 
     return GuardLifecyclePush(
       type: type,
@@ -1058,7 +1118,8 @@ class GuardLifecyclePush {
           data['needs_admin_review']?.toString().toLowerCase() == 'true' ||
               type == typeNeedsAdminReview,
       needsAdminReviewReason: opt('needs_admin_review_reason') ?? opt('reason'),
-      excludedGuardId: opt('excluded_guard_id'),
+      excludedGuardId: excludedIds.isNotEmpty ? excludedIds.first : null,
+      excludedGuardIds: excludedIds,
       isDuress: data['is_duress']?.toString().toLowerCase() == 'true' ||
           type == typeDuressAlert,
       nearestHavenName: opt('nearest_haven_name'),

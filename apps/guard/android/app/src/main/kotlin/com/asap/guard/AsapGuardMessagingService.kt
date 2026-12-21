@@ -82,10 +82,10 @@ class AsapGuardMessagingService : FlutterFirebaseMessagingService() {
                 }
                 val studentId = data["student_id"]?.trim().orEmpty()
                 val reason = data["reason"]?.trim().orEmpty()
-                val detail = if (reason == "timeout") {
-                    "Confirmation timed out — Admin review required ($studentId)"
-                } else {
-                    "Student still needs help — Admin review required ($studentId)"
+                val detail = when (reason) {
+                    "timeout" -> "Confirmation timed out — Admin review required ($studentId)"
+                    "unacknowledged_timeout" -> "Unacknowledged within timeout — Respond now ($studentId)"
+                    else -> "Student still needs help — Admin review required ($studentId)"
                 }
                 GuardAlarmForegroundService.showUrgentReviewNotification(
                     applicationContext,

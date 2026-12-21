@@ -66,10 +66,22 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        AsapFirebaseMessagingService.onSosClosedListener = { incidentId ->
+        AsapFirebaseMessagingService.onStatusUpdatedListener = { payload ->
+            runOnUiThread {
+                methodChannel?.invokeMethod("onStudentStatus", payload)
+            }
+        }
+
+        AsapFirebaseMessagingService.onSosClosedListener = { incidentId, isDuress ->
             runOnUiThread {
                 applyLockScreenFlags(wakeScreenOn = false)
-                methodChannel?.invokeMethod("onSosClosed", mapOf("incident_id" to incidentId))
+                methodChannel?.invokeMethod(
+                    "onSosClosed",
+                    mapOf(
+                        "incident_id" to incidentId,
+                        "is_duress" to isDuress,
+                    ),
+                )
             }
         }
 
@@ -137,6 +149,7 @@ class MainActivity : FlutterActivity() {
                     val activeIncidentId = call.argument<String>("active_incident_id")
                     val covertIncidentId = call.argument<String>("covert_incident_id")
                     val covertIncidentIds = call.argument<List<String>>("covert_incident_ids")
+                    val unsyncedDuressIds = call.argument<List<String>>("unsynced_duress_ids")
                     val wakeScreen = call.argument<Boolean>("wake_screen") ?: false
                     AsapStudentState.updatePolicy(
                         this,
@@ -148,6 +161,7 @@ class MainActivity : FlutterActivity() {
                         activeIncidentId = activeIncidentId,
                         covertIncidentId = covertIncidentId,
                         covertIncidentIds = covertIncidentIds,
+                        unsyncedDuressIds = unsyncedDuressIds,
                     )
                     if (!pendingResolve || stealthDuress || !loggedIn) {
                         AsapStudentState.cancelResolveRequestNotification(this)
@@ -185,6 +199,33 @@ class MainActivity : FlutterActivity() {
                         applyLockScreenFlags(wakeScreenOn = false)
                     }
                     result.success(true)
+                }
+
+                "syncStudentStatusNotification" -> {
+                    val incidentId = call.argument<String>("incident_id") ?: ""
+                    val lifecycleState = call.argument<String>("lifecycle_state") ?: ""
+                    val statusMessage = call.argument<String>("status_message")
+                    val shown = AsapStudentState.recordStudentStatus(
+                        this,
+                        incidentId = incidentId,
+                        lifecycleState = lifecycleState,
+                        statusMessage = statusMessage,
+                    )
+                    result.success(shown)
+                }
+
+                "clearStudentStatusNotification" -> {
+                    AsapStudentState.clearStudentStatusAndNotification(this)
+                    result.success(true)
+                }
+
+                "consumePendingStatusEvent" -> {
+                    result.success(AsapStudentState.readPendingStatusEvent(this))
+                }
+
+                "consumePendingClosedIncident" -> {
+                    val incidentId = call.argument<String>("incident_id")
+                    result.success(AsapStudentState.consumePendingClosedIncident(this, incidentId))
                 }
 
                 else -> result.notImplemented()
@@ -347,6 +388,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         AsapAlarmHelper.onActiveAlertListener = null
         AsapFirebaseMessagingService.onResolveRequestListener = null
+        AsapFirebaseMessagingService.onStatusUpdatedListener = null
         AsapFirebaseMessagingService.onSosClosedListener = null
         super.onDestroy()
     }

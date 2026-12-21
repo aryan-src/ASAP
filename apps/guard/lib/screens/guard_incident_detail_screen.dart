@@ -444,26 +444,62 @@ class _LifecycleControlsCard extends StatelessWidget {
                   label: Text(busy ? 'Updating...' : 'En route'),
                 ),
               ],
-            ] else if (incident.needsAdminReview) ...[
-              Container(
-                key: const ValueKey('detail_needs_admin_review_banner'),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF7F1D1D).withValues(alpha: 0.8),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0xFFF87171)),
-                ),
-                child: Text(
-                  'NEEDS ADMIN REVIEW (${incident.needsAdminReviewReason == 'timeout' ? 'Confirmation timed out' : 'Student still needs help'}). Incident stays active; only an admin can close it.',
-                  style: const TextStyle(
-                    color: Color(0xFFFECACA),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
+            ] else ...[
+              if (incident.needsAdminReview) ...[
+                Container(
+                  key: const ValueKey('detail_needs_admin_review_banner'),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF7F1D1D).withValues(alpha: 0.8),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFFF87171)),
+                  ),
+                  child: Text(
+                    incident.needsAdminReviewReason == 'unacknowledged_timeout'
+                        ? 'NEEDS ADMIN REVIEW (No guard acknowledged within timeout). Incident stays active; guards can acknowledge, dispatch, and request student confirmation.'
+                        : 'NEEDS ADMIN REVIEW (${incident.needsAdminReviewReason == 'timeout' ? 'Confirmation timed out' : 'Student still needs help'}). Incident stays active; only an admin can close it.',
+                    style: const TextStyle(
+                      color: Color(0xFFFECACA),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
-              ),
-              if (incident.isAcknowledged) ...[
                 const SizedBox(height: 10),
+              ],
+              if (incident.isResolvePending) ...[
+                Container(
+                  key: const ValueKey('detail_resolve_pending_banner'),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0C4A6E).withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFF38BDF8)),
+                  ),
+                  child: Text(
+                    'Awaiting student confirmation (requested by ${incident.resolveRequestedBy ?? "guard"}). Incident remains ACTIVE and recording continues.',
+                    style: const TextStyle(
+                      color: Color(0xFFBAE6FD),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              if (incident.isTriggered)
+                FilledButton.icon(
+                  key: const ValueKey('detail_acknowledge_button'),
+                  onPressed: busy ? null : onAcknowledge,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF16A34A),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                  icon: const Icon(Icons.check_circle_outline),
+                  label: Text(busy ? 'Updating...' : 'Acknowledge'),
+                )
+              else if (incident.isAcknowledged) ...[
                 FilledButton.icon(
                   key: const ValueKey('detail_en_route_button'),
                   onPressed: busy ? null : onEnRoute,
@@ -475,87 +511,33 @@ class _LifecycleControlsCard extends StatelessWidget {
                   icon: const Icon(Icons.directions_run),
                   label: Text(busy ? 'Updating...' : 'En route'),
                 ),
-              ],
-            ] else if (incident.isResolvePending) ...[
-              Container(
-                key: const ValueKey('detail_resolve_pending_banner'),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0C4A6E).withValues(alpha: 0.7),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0xFF38BDF8)),
-                ),
-                child: Text(
-                  'Awaiting student confirmation (requested by ${incident.resolveRequestedBy ?? "guard"}). Incident remains ACTIVE and recording continues.',
-                  style: const TextStyle(
-                    color: Color(0xFFBAE6FD),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
+                if (incident.canRequestResolve) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    key: const ValueKey('detail_resolve_button'),
+                    onPressed: busy ? null : onResolve,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF5EEAD4),
+                      side: const BorderSide(color: Color(0xFF0D9488)),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                    icon: const Icon(Icons.verified_user_outlined),
+                    label: Text(busy ? 'Updating...' : 'Request Resolve'),
                   ),
-                ),
-              ),
-              if (incident.isAcknowledged) ...[
-                const SizedBox(height: 10),
+                ],
+              ] else if (incident.isResponding && incident.canRequestResolve)
                 FilledButton.icon(
-                  key: const ValueKey('detail_en_route_button'),
-                  onPressed: busy ? null : onEnRoute,
+                  key: const ValueKey('detail_resolve_button'),
+                  onPressed: busy ? null : onResolve,
                   style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFF0284C7),
+                    backgroundColor: const Color(0xFF0D9488),
                     foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(vertical: 12),
                   ),
-                  icon: const Icon(Icons.directions_run),
-                  label: Text(busy ? 'Updating...' : 'En route'),
+                  icon: const Icon(Icons.verified_user_outlined),
+                  label: Text(busy ? 'Updating...' : 'Request Resolve'),
                 ),
-              ],
-            ] else if (incident.isTriggered)
-              FilledButton.icon(
-                key: const ValueKey('detail_acknowledge_button'),
-                onPressed: busy ? null : onAcknowledge,
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF16A34A),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: const Icon(Icons.check_circle_outline),
-                label: Text(busy ? 'Updating...' : 'Acknowledge'),
-              )
-            else if (incident.isAcknowledged) ...[
-              FilledButton.icon(
-                key: const ValueKey('detail_en_route_button'),
-                onPressed: busy ? null : onEnRoute,
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0284C7),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: const Icon(Icons.directions_run),
-                label: Text(busy ? 'Updating...' : 'En route'),
-              ),
-              const SizedBox(height: 8),
-              OutlinedButton.icon(
-                key: const ValueKey('detail_resolve_button'),
-                onPressed: busy ? null : onResolve,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: const Color(0xFF5EEAD4),
-                  side: const BorderSide(color: Color(0xFF0D9488)),
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: const Icon(Icons.verified_user_outlined),
-                label: Text(busy ? 'Updating...' : 'Request Resolve'),
-              ),
-            ] else if (incident.isResponding)
-              FilledButton.icon(
-                key: const ValueKey('detail_resolve_button'),
-                onPressed: busy ? null : onResolve,
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0D9488),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: const Icon(Icons.verified_user_outlined),
-                label: Text(busy ? 'Updating...' : 'Request Resolve'),
-              ),
+            ],
           ],
         ),
       ),

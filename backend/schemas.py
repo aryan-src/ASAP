@@ -20,7 +20,12 @@ ResolveRequestStatus = Literal[
     "rejected",
     "timed_out",
 ]
-NeedsAdminReviewReason = Literal["rejected_by_student", "timeout"]
+NeedsAdminReviewReason = Literal[
+    "rejected_by_student",
+    "timeout",
+    "unacknowledged_timeout",
+    "late_offline_duress",
+]
 ResolveDecision = Literal["confirm", "reject"]
 
 
@@ -222,6 +227,9 @@ class StudentMyActiveSosResponse(BaseModel):
     incident_id: Optional[str] = None
     client_sos_id: Optional[str] = None
     status: Optional[str] = None
+    lifecycle_state: Optional[LifecycleState] = None
+    acknowledged_at: Optional[str] = None
+    responding_at: Optional[str] = None
     visual_otp_color: Optional[str] = None
     visual_otp_code: Optional[str] = None
     nearest_haven: Optional[NearestHavenResponse] = None

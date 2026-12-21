@@ -1016,4 +1016,261 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets(
+      'Guard handles unacknowledged_timeout escalation push and allows Acknowledge + Request Resolve while timeout stays blocked',
+      (tester) async {
+    final store = _MemStore()
+      ..values.addAll({
+        'asap_guard_access_token': 'guard_jwt',
+        'asap_guard_user_id': 'GRD_01',
+        'asap_guard_role': 'guard',
+        'asap_guard_campus_id': 'pw_lko_demo',
+        'asap_guard_api_base_url': 'https://guard.example.com',
+      });
+    final messaging = _FakeMessaging();
+    final alarmPlatform = _FakeAlarmPlatform();
+    addTearDown(() async {
+      await messaging.dispose();
+      await alarmPlatform.dispose();
+    });
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/users/fcm-token') {
+        return http.Response(
+          jsonEncode({
+            'status': 'registered',
+            'campus_reg_id': 'GRD_01',
+            'role': 'guard',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(jsonEncode(_mockCampusJson()), 200);
+      }
+      if (request.url.path == '/api/v1/sos/active') {
+        return http.Response('[]', 200);
+      }
+      if (request.url.path.endsWith('/audio')) {
+        return http.Response(jsonEncode({'incident_id': 'INC_ESC_1', 'audio_evidence': []}), 200);
+      }
+      return http.Response('{}', 200);
+    });
+
+    final controller = GuardAppController(
+      session: GuardSessionService(store: store),
+      fcmService: GuardFcmService(
+        messagingFactory: () => messaging,
+        localNotifier: _FakeLocalNotifier(),
+        httpClient: mockClient,
+      ),
+      poller: GuardIncidentPoller(
+        httpClient: mockClient,
+        observeLifecycle: false,
+      ),
+      alarmPlatform: alarmPlatform,
+      httpClient: mockClient,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // 1. Incoming ASAP_NEEDS_ADMIN_REVIEW push with unacknowledged_timeout sets escalation notice
+    messaging.fgCtrl.add({
+      'type': 'ASAP_NEEDS_ADMIN_REVIEW',
+      'incident_id': 'INC_ESC_1',
+      'student_id': 'STU_101',
+      'reason': 'unacknowledged_timeout',
+      'resolve_request_status': 'none',
+    });
+    await tester.pumpAndSettle();
+    expect(
+      controller.activeBanner?.body,
+      contains('No guard acknowledged within timeout'),
+    );
+    expect(
+      controller.lifecycleNoticeMessage,
+      contains('No guard acknowledged within timeout'),
+    );
+
+    // 2. Detail screen with unacknowledged_timeout keeps Request Resolve enabled once acknowledged
+    final unackedAckedIncident = ActiveIncident.fromJson({
+      ..._incidentJson(
+        id: 'INC_ESC_1',
+        lifecycleState: 'acknowledged',
+        ackBy: 'GRD_01',
+      ),
+      'needs_admin_review': true,
+      'needs_admin_review_reason': 'unacknowledged_timeout',
+      'resolve_request_status': 'none',
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GuardIncidentDetailScreen(
+          controller: controller,
+          initialIncident: unackedAckedIncident,
+          audioPlayerFactory: () => _NoopAudioPlayer(),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('detail_needs_admin_review_banner')), findsOneWidget);
+    expect(
+      find.textContaining('No guard acknowledged within timeout'),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('detail_resolve_button')), findsOneWidget);
+
+    // 3. Blocking reason 'timeout' still hides Request Resolve on detail screen
+    final resolveTimedOutIncident = ActiveIncident.fromJson({
+      ..._incidentJson(
+        id: 'INC_ESC_2',
+        lifecycleState: 'acknowledged',
+        ackBy: 'GRD_01',
+      ),
+      'needs_admin_review': true,
+      'needs_admin_review_reason': 'timeout',
+      'resolve_request_status': 'timed_out',
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GuardIncidentDetailScreen(
+          key: const ValueKey('detail_esc_2'),
+          controller: controller,
+          initialIncident: resolveTimedOutIncident,
+          audioPlayerFactory: () => _NoopAudioPlayer(),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('detail_needs_admin_review_banner')), findsOneWidget);
+    expect(find.textContaining('Confirmation timed out'), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail_resolve_button')), findsNothing);
+  });
+
+  testWidgets(
+      'Guard hides late_offline_duress push from excluded guards and alerts uninvolved guards via push and poll',
+      (tester) async {
+    final store = _MemStore()
+      ..values.addAll({
+        'asap_guard_access_token': 'guard_jwt',
+        'asap_guard_user_id': 'GRD_02',
+        'asap_guard_role': 'guard',
+        'asap_guard_campus_id': 'pw_lko_demo',
+        'asap_guard_api_base_url': 'https://guard.example.com',
+      });
+    final messaging = _FakeMessaging();
+    final alarmPlatform = _FakeAlarmPlatform();
+    addTearDown(() async {
+      await messaging.dispose();
+      await alarmPlatform.dispose();
+    });
+
+    List<Map<String, dynamic>> activeJson = [];
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/users/fcm-token') {
+        return http.Response(
+          jsonEncode({
+            'status': 'registered',
+            'campus_reg_id': 'GRD_02',
+            'role': 'guard',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(jsonEncode(_mockCampusJson()), 200);
+      }
+      if (request.url.path == '/api/v1/sos/active') {
+        return http.Response(jsonEncode(activeJson), 200);
+      }
+      return http.Response('{}', 200);
+    });
+
+    final controller = GuardAppController(
+      session: GuardSessionService(store: store),
+      fcmService: GuardFcmService(
+        messagingFactory: () => messaging,
+        localNotifier: _FakeLocalNotifier(),
+        httpClient: mockClient,
+      ),
+      poller: GuardIncidentPoller(
+        httpClient: mockClient,
+        observeLifecycle: false,
+      ),
+      alarmPlatform: alarmPlatform,
+      httpClient: mockClient,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Baseline poll is empty so _pollerBaselineDone becomes true
+    await controller.poller.pollOnce();
+
+    // Excluded guard (GRD_02) MUST ignore ASAP_DURESS_ALERT listing GRD_02 in excluded_guard_ids
+    messaging.fgCtrl.add({
+      'type': 'ASAP_DURESS_ALERT',
+      'incident_id': 'INC_LATE_HIDDEN',
+      'student_id': 'STU_101',
+      'lifecycle_state': 'responding',
+      'is_duress': 'true',
+      'needs_admin_review': 'true',
+      'needs_admin_review_reason': 'late_offline_duress',
+      'excluded_guard_id': 'GRD_01',
+      'excluded_guard_ids': 'GRD_01,GRD_02',
+    });
+    await tester.pumpAndSettle();
+    expect(controller.activeBanner, isNull);
+    expect(controller.lifecycleNoticeMessage, isNull);
+
+    // Push NOT excluding GRD_02 MUST alert GRD_02 with late offline duress copy
+    messaging.fgCtrl.add({
+      'type': 'ASAP_DURESS_ALERT',
+      'incident_id': 'INC_LATE_OTHER',
+      'student_id': 'STU_102',
+      'lifecycle_state': 'responding',
+      'is_duress': 'true',
+      'needs_admin_review': 'true',
+      'needs_admin_review_reason': 'late_offline_duress',
+      'excluded_guard_id': 'GRD_01',
+      'excluded_guard_ids': 'GRD_01,GRD_03',
+    });
+    await tester.pumpAndSettle();
+    expect(controller.activeBanner?.title, 'DURESS ALERT: STU_102');
+    expect(
+      controller.activeBanner?.body,
+      contains('Late offline duress PIN synced'),
+    );
+    expect(
+      controller.lifecycleNoticeMessage,
+      contains('Late offline duress on INC_LATE_OTHER'),
+    );
+
+    // Poller also raises banner when a brand-new late_offline_duress row appears after baseline
+    activeJson = [
+      {
+        ..._incidentJson(
+          id: 'INC_LATE_POLLED',
+          lifecycleState: 'responding',
+          ackBy: 'GRD_01',
+          isDuress: true,
+        ),
+        'status': 'DURESS_ACTIVE',
+        'needs_admin_review': true,
+        'needs_admin_review_reason': 'late_offline_duress',
+      }
+    ];
+    await controller.poller.pollOnce();
+    await tester.pumpAndSettle();
+    expect(controller.activeBanner?.incidentId, 'INC_LATE_POLLED');
+    expect(
+      controller.activeBanner?.body,
+      contains('Late offline duress PIN synced'),
+    );
+  });
 }

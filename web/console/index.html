@@ -952,8 +952,16 @@
         }
 
         const first = flagged[0];
-        const reasonDesc = (inc) =>
-          inc.needs_admin_review_reason === 'timeout' ? 'Timed out' : 'Student still needs help';
+        const reasonDesc = (inc) => {
+          if (inc.needs_admin_review_reason === 'timeout') return 'Timed out';
+          if (inc.needs_admin_review_reason === 'unacknowledged_timeout') {
+            return 'Unacknowledged timeout';
+          }
+          if (inc.needs_admin_review_reason === 'late_offline_duress') {
+            return 'Late offline duress PIN synced';
+          }
+          return 'Student still needs help';
+        };
         adminReviewBannerTitle.textContent = `${flagged.length} incident${flagged.length === 1 ? '' : 's'} flagged NEEDS ADMIN REVIEW`;
         adminReviewBannerSummary.textContent = flagged
           .map((inc) => `${inc.incident_id} (${inc.user_id}: ${reasonDesc(inc)})`)
@@ -1008,7 +1016,11 @@
         if (inc.needs_admin_review) {
           const reasonLabel = inc.needs_admin_review_reason === 'timeout'
             ? 'Student did not confirm within timeout'
-            : 'Student rejected resolve ("I still need help")';
+            : inc.needs_admin_review_reason === 'unacknowledged_timeout'
+              ? 'No guard acknowledged before timeout'
+              : inc.needs_admin_review_reason === 'late_offline_duress'
+                ? 'Late offline duress PIN synced after incident closed'
+                : 'Student rejected resolve ("I still need help")';
           const reqBy = inc.resolve_requested_by ? ` • Requested by ${inc.resolve_requested_by}` : '';
           statusBox.className = 'rounded-lg bg-red-950/60 border border-red-500/70 px-3 py-2 text-xs font-semibold text-red-200';
           statusBox.textContent = `NEEDS ADMIN REVIEW: ${reasonLabel}${reqBy}. Incident stays ACTIVE.`;

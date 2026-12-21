@@ -10,15 +10,16 @@ import 'package:sqflite/sqflite.dart';
 
 import 'package:asap_core/asap_core.dart';
 
-const int _offlineDbVersion = 5;
+const int _offlineDbVersion = 6;
 
 class ActiveSosSession {
-  final String sessionKey; // 'PRIMARY' or 'COVERT'
+  final String sessionKey; // 'PRIMARY' or 'COVERT:<userId>'
   final String localId;
   final String? serverIncidentId;
   final String userId;
   final bool isDuress;
   final String status; // 'SENDING', 'ACTIVE', 'QUEUED_OFFLINE', 'DURESS_ACTIVE'
+  final String? serverLifecycleState; // 'triggered', 'acknowledged', 'responding' (null until server confirms or under duress)
   final String? baseUrl;
   final String? visualOtpCode;
   final String? visualOtpColor;
@@ -42,6 +43,7 @@ class ActiveSosSession {
     required this.userId,
     this.isDuress = false,
     required this.status,
+    this.serverLifecycleState,
     this.baseUrl,
     this.visualOtpCode,
     this.visualOtpColor,
@@ -71,6 +73,7 @@ class ActiveSosSession {
         'user_id': userId,
         'is_duress': isDuress ? 1 : 0,
         'status': status,
+        'server_lifecycle_state': serverLifecycleState,
         'base_url': baseUrl,
         'visual_otp_code': visualOtpCode,
         'visual_otp_color': visualOtpColor,
@@ -96,6 +99,7 @@ class ActiveSosSession {
       userId: map['user_id']?.toString() ?? 'GUEST',
       isDuress: ((map['is_duress'] as num?) ?? 0) == 1,
       status: map['status']?.toString() ?? 'ACTIVE',
+      serverLifecycleState: map['server_lifecycle_state']?.toString(),
       baseUrl: map['base_url']?.toString(),
       visualOtpCode: map['visual_otp_code']?.toString(),
       visualOtpColor: map['visual_otp_color']?.toString(),
@@ -358,6 +362,17 @@ class OfflineQueueService {
         if (oldVersion < 5) {
           await _createActiveSosSessionTable(db);
         }
+        if (oldVersion < 6) {
+          final sessionCols =
+              await db.rawQuery('PRAGMA table_info(active_sos_session)');
+          final hasLifecycleCol =
+              sessionCols.any((c) => c['name'] == 'server_lifecycle_state');
+          if (!hasLifecycleCol) {
+            await db.execute(
+              'ALTER TABLE active_sos_session ADD COLUMN server_lifecycle_state TEXT',
+            );
+          }
+        }
       },
     );
 
@@ -373,6 +388,7 @@ class OfflineQueueService {
         user_id TEXT NOT NULL,
         is_duress INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
+        server_lifecycle_state TEXT,
         base_url TEXT,
         visual_otp_code TEXT,
         visual_otp_color TEXT,
@@ -454,6 +470,21 @@ class OfflineQueueService {
     return covert.isNotEmpty ? covert.first : null;
   }
 
+  static int lifecycleRank(String? lifecycleState) {
+    switch (lifecycleState?.trim().toLowerCase()) {
+      case 'triggered':
+        return 1;
+      case 'acknowledged':
+        return 2;
+      case 'responding':
+        return 3;
+      case 'resolved':
+        return 4;
+      default:
+        return 0;
+    }
+  }
+
   Future<void> updateActiveSosServerId({
     required String localId,
     required String serverIncidentId,
@@ -462,6 +493,7 @@ class OfflineQueueService {
     String? safeHavenName,
     double? safeHavenDistanceM,
     String? status,
+    String? serverLifecycleState,
   }) async {
     final db = await _database();
     final values = <String, Object?>{
@@ -475,12 +507,61 @@ class OfflineQueueService {
       values['safe_haven_distance_m'] = safeHavenDistanceM;
     }
     if (status != null) values['status'] = status;
+    if (serverLifecycleState != null) {
+      values['server_lifecycle_state'] = serverLifecycleState;
+    }
     await db.update(
       'active_sos_session',
       values,
       where: 'local_id = ? OR server_incident_id = ?',
       whereArgs: [localId, serverIncidentId],
     );
+  }
+
+  Future<void> updateActiveSosLifecycleState(
+    String targetId,
+    String? lifecycleState, {
+    bool forceClear = false,
+  }) async {
+    final db = await _database();
+    final nowIso = _nowProvider().toIso8601String();
+    if (forceClear || lifecycleState == null) {
+      await db.update(
+        'active_sos_session',
+        {
+          'server_lifecycle_state': null,
+          'updated_at': nowIso,
+        },
+        where: 'local_id = ? OR server_incident_id = ?',
+        whereArgs: [targetId, targetId],
+      );
+      return;
+    }
+    final nextClean = lifecycleState.trim().toLowerCase();
+    final nextRank = lifecycleRank(nextClean);
+    if (nextRank <= 0) return;
+    final rows = await db.query(
+      'active_sos_session',
+      columns: ['session_key', 'server_lifecycle_state', 'is_duress'],
+      where: 'local_id = ? OR server_incident_id = ?',
+      whereArgs: [targetId, targetId],
+    );
+    for (final row in rows) {
+      if (((row['is_duress'] as num?) ?? 0) == 1) continue;
+      final existingRank =
+          lifecycleRank(row['server_lifecycle_state']?.toString());
+      if (nextRank >= existingRank) {
+        await db.update(
+          'active_sos_session',
+          {
+            'server_lifecycle_state': nextClean,
+            'updated_at': nowIso,
+          },
+          where: 'session_key = ?',
+          whereArgs: [row['session_key']],
+        );
+      }
+    }
   }
 
   Future<void> updateActiveSosNextChunkIndex(
@@ -518,6 +599,7 @@ class OfflineQueueService {
           'is_duress': 1,
           'stealth_fake_idle': 1,
           'status': 'DURESS_ACTIVE',
+          'server_lifecycle_state': null,
           'updated_at': _nowProvider().toIso8601String(),
         },
         where: 'session_key = ?',
@@ -809,6 +891,80 @@ class OfflineQueueService {
     }
   }
 
+  static bool isDuressCancelAction(String? action) {
+    return action == 'FAKE_CANCEL_CONTINUE_SILENTLY' ||
+        action == 'RESOLVE_CONFIRM_DURESS';
+  }
+
+  Future<List<String>> getUnsyncedDuressIncidentIds({String? userId}) async {
+    final db = await _database();
+    final ids = <String>{};
+    final cleanUid = userId?.trim();
+    final cancelRows = await db.query(
+      'pending_cancels',
+      columns: ['target_id', 'client_sos_id', 'server_incident_id'],
+      where: cleanUid != null && cleanUid.isNotEmpty
+          ? "action IN ('FAKE_CANCEL_CONTINUE_SILENTLY', 'RESOLVE_CONFIRM_DURESS') AND user_id = ?"
+          : "action IN ('FAKE_CANCEL_CONTINUE_SILENTLY', 'RESOLVE_CONFIRM_DURESS')",
+      whereArgs: cleanUid != null && cleanUid.isNotEmpty ? [cleanUid] : null,
+    );
+    for (final row in cancelRows) {
+      for (final col in const ['target_id', 'client_sos_id', 'server_incident_id']) {
+        final v = row[col]?.toString().trim() ?? '';
+        if (v.isNotEmpty) ids.add(v);
+      }
+    }
+
+    final sosRows = await db.query(
+      'pending_sos',
+      columns: ['local_id', 'server_incident_id'],
+      where: cleanUid != null && cleanUid.isNotEmpty
+          ? 'is_duress = 1 AND user_id = ?'
+          : 'is_duress = 1',
+      whereArgs: cleanUid != null && cleanUid.isNotEmpty ? [cleanUid] : null,
+    );
+    for (final row in sosRows) {
+      for (final col in const ['local_id', 'server_incident_id']) {
+        final v = row[col]?.toString().trim() ?? '';
+        if (v.isNotEmpty) ids.add(v);
+      }
+    }
+
+    if (ids.isNotEmpty) {
+      final placeholders = List.filled(ids.length, '?').join(', ');
+      final idList = ids.toList();
+      final sessionRows = await db.query(
+        'active_sos_session',
+        columns: ['local_id', 'server_incident_id'],
+        where: 'local_id IN ($placeholders) OR server_incident_id IN ($placeholders)',
+        whereArgs: [...idList, ...idList],
+      );
+      for (final row in sessionRows) {
+        for (final col in const ['local_id', 'server_incident_id']) {
+          final v = row[col]?.toString().trim() ?? '';
+          if (v.isNotEmpty) ids.add(v);
+        }
+      }
+    }
+    return ids.toList();
+  }
+
+  Future<bool> hasUnsyncedDuressForTarget({
+    String? incidentId,
+    String? localId,
+    String? userId,
+  }) async {
+    final ids = await getUnsyncedDuressIncidentIds(userId: userId);
+    if (ids.isEmpty) return false;
+    final cleanedInc = incidentId?.trim() ?? '';
+    final cleanedLoc = localId?.trim() ?? '';
+    if (cleanedInc.isEmpty && cleanedLoc.isEmpty) {
+      return true;
+    }
+    return (cleanedInc.isNotEmpty && ids.contains(cleanedInc)) ||
+        (cleanedLoc.isNotEmpty && ids.contains(cleanedLoc));
+  }
+
   /// Returns the server `incident_id` if [localId] has already flushed.
   String? resolveSyncedIncidentId(String localId) =>
       _syncedLocalToServerIds[localId];
@@ -1091,6 +1247,7 @@ class OfflineQueueService {
               'safe_haven_name': result.nearestHaven?.name,
               'safe_haven_distance_m': result.nearestHaven?.distanceM,
               'status': isDuressRow ? 'DURESS_ACTIVE' : 'ACTIVE',
+              'server_lifecycle_state': isDuressRow ? null : 'triggered',
               'updated_at': _nowProvider().toIso8601String(),
             },
             where: 'local_id = ? AND user_id = ?',
@@ -1119,7 +1276,40 @@ class OfflineQueueService {
         }
       }
 
-      // 2. Flush pending audio chunks ONLY for the currently authenticated student
+      // 2a. Flush queued offline duress proofs FIRST so closed server incidents
+      // reopen as DURESS_ACTIVE before pending_audio chunks upload.
+      final pendingCancelRows = await db.query(
+        'pending_cancels',
+        where: 'user_id = ?',
+        whereArgs: [normalizedUserId],
+        orderBy: 'created_at ASC',
+      );
+      final duressCancelRows = pendingCancelRows
+          .where((r) => isDuressCancelAction(r['action']?.toString()))
+          .toList();
+      final stopAllCancelRows = pendingCancelRows
+          .where((r) => !isDuressCancelAction(r['action']?.toString()))
+          .toList();
+
+      for (final row in duressCancelRows) {
+        final ok = await _flushSinglePendingCancelRow(
+          db: db,
+          row: row,
+          baseUrl: baseUrl,
+          normalizedUserId: normalizedUserId,
+          effectiveAuth: effectiveAuth,
+          client: client,
+        );
+        if (ok == true) {
+          syncedCount++;
+        } else if (ok == null) {
+          continue;
+        } else {
+          break;
+        }
+      }
+
+      // 2b. Flush pending audio chunks ONLY for the currently authenticated student
       final pendingAudioRows = await db.query(
         'pending_audio',
         where: 'incident_id IS NOT NULL AND user_id = ?',
@@ -1171,7 +1361,14 @@ class OfflineQueueService {
             syncedCount++;
           }
           if (uploadRes.incidentClosed) {
-            onIncidentClosedByAudio?.call(incidentId);
+            final hasUnsyncedDuress = await hasUnsyncedDuressForTarget(
+              incidentId: incidentId,
+              localId: localSosId,
+              userId: normalizedUserId,
+            );
+            if (!hasUnsyncedDuress) {
+              onIncidentClosedByAudio?.call(incidentId);
+            }
           }
         } catch (_) {
           // Keep file & SQLite row intact for next reconnect/re-login retry
@@ -1179,105 +1376,19 @@ class OfflineQueueService {
         }
       }
 
-      // 3. Flush persisted offline real-cancel and duress state cleanly via scoped HMAC proofs
-      final pendingCancelRows = await db.query(
-        'pending_cancels',
-        where: 'user_id = ?',
-        whereArgs: [normalizedUserId],
-        orderBy: 'created_at ASC',
-      );
-
-      for (final row in pendingCancelRows) {
-        final targetId = row['target_id'] as String;
-        final clientSosId = row['client_sos_id'] as String?;
-        final serverIncidentId = row['server_incident_id'] as String?;
-        final rowAction = row['action'] as String;
-        final bool isResolveConfirmDuress =
-            rowAction == 'RESOLVE_CONFIRM_DURESS';
-        final String proofAction = isResolveConfirmDuress
-            ? 'FAKE_CANCEL_CONTINUE_SILENTLY'
-            : rowAction;
-
-        // If a queued duress SOS failed to trigger in step 1, wait until step 1
-        // delivers it before sending a cancel-by-client duress sync.
-        if (proofAction == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
-            serverIncidentId == null &&
-            clientSosId != null) {
-          final stillQueued = await db.query(
-            'pending_sos',
-            columns: ['local_id'],
-            where: 'local_id = ? AND user_id = ?',
-            whereArgs: [clientSosId, normalizedUserId],
-            limit: 1,
-          );
-          if (stillQueued.isNotEmpty) {
-            continue;
-          }
-        }
-
-        final proof = OfflineCancelProof(
-          targetId: targetId,
-          action: proofAction,
-          nonce: row['proof_nonce'] as String,
-          issuedAt: row['proof_issued_at'] as String,
-          signature: row['proof_signature'] as String,
+      // 3. Flush persisted offline STOP_ALL real-PIN cancel proofs
+      for (final row in stopAllCancelRows) {
+        final ok = await _flushSinglePendingCancelRow(
+          db: db,
+          row: row,
+          baseUrl: baseUrl,
+          normalizedUserId: normalizedUserId,
+          effectiveAuth: effectiveAuth,
+          client: client,
         );
-
-        try {
-          if (isResolveConfirmDuress) {
-            final targetInc = (serverIncidentId != null &&
-                    serverIncidentId.trim().isNotEmpty)
-                ? serverIncidentId
-                : targetId;
-            await ApiService.respondToResolveRequest(
-              baseUrl: baseUrl,
-              incidentId: targetInc,
-              decision: 'confirm',
-              offlineProof: proof,
-              authToken: effectiveAuth,
-              client: client,
-            );
-          } else if (serverIncidentId != null &&
-              serverIncidentId.trim().isNotEmpty &&
-              targetId == serverIncidentId) {
-            await ApiService.cancelSos(
-              baseUrl: baseUrl,
-              incidentId: serverIncidentId,
-              offlineProof: proof,
-              authToken: effectiveAuth,
-              client: client,
-            );
-          } else {
-            final targetClientId =
-                (clientSosId != null && targetId == clientSosId)
-                    ? clientSosId
-                    : targetId;
-            await ApiService.cancelSosByClient(
-              baseUrl: baseUrl,
-              clientSosId: targetClientId,
-              offlineProof: proof,
-              authToken: effectiveAuth,
-              client: client,
-            );
-          }
-
-          await db.delete(
-            'pending_cancels',
-            where: 'target_id = ? AND user_id = ?',
-            whereArgs: [targetId, normalizedUserId],
-          );
+        if (ok == true) {
           syncedCount++;
-        } on ApiHttpException catch (e) {
-          if (proofAction == 'STOP_ALL' && (e.statusCode == 404 || e.statusCode == 409)) {
-            await db.delete(
-              'pending_cancels',
-              where: 'target_id = ? AND user_id = ?',
-              whereArgs: [targetId, normalizedUserId],
-            );
-          } else {
-            break;
-          }
-        } catch (_) {
+        } else if (ok == false) {
           break;
         }
       }
@@ -1291,6 +1402,108 @@ class OfflineQueueService {
     }
 
     return syncedCount;
+  }
+
+  /// Returns `true` if synced, `null` to skip and continue (awaiting step-1 SOS trigger),
+  /// or `false` to stop on transient error.
+  Future<bool?> _flushSinglePendingCancelRow({
+    required Database db,
+    required Map<String, Object?> row,
+    required String baseUrl,
+    required String normalizedUserId,
+    required String? effectiveAuth,
+    required http.Client? client,
+  }) async {
+    final targetId = row['target_id'] as String;
+    final clientSosId = row['client_sos_id'] as String?;
+    final serverIncidentId = row['server_incident_id'] as String?;
+    final rowAction = row['action'] as String;
+    final bool isResolveConfirmDuress = rowAction == 'RESOLVE_CONFIRM_DURESS';
+    final String proofAction = isResolveConfirmDuress
+        ? 'FAKE_CANCEL_CONTINUE_SILENTLY'
+        : rowAction;
+
+    // Wait for step-1 pending_sos trigger to deliver before sending duress proof.
+    if (proofAction == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
+        serverIncidentId == null &&
+        clientSosId != null) {
+      final stillQueued = await db.query(
+        'pending_sos',
+        columns: ['local_id'],
+        where: 'local_id = ? AND user_id = ?',
+        whereArgs: [clientSosId, normalizedUserId],
+        limit: 1,
+      );
+      if (stillQueued.isNotEmpty) {
+        return null;
+      }
+    }
+
+    final proof = OfflineCancelProof(
+      targetId: targetId,
+      action: proofAction,
+      nonce: row['proof_nonce'] as String,
+      issuedAt: row['proof_issued_at'] as String,
+      signature: row['proof_signature'] as String,
+    );
+
+    try {
+      if (isResolveConfirmDuress) {
+        final targetInc =
+            (serverIncidentId != null && serverIncidentId.trim().isNotEmpty)
+                ? serverIncidentId
+                : targetId;
+        await ApiService.respondToResolveRequest(
+          baseUrl: baseUrl,
+          incidentId: targetInc,
+          decision: 'confirm',
+          offlineProof: proof,
+          authToken: effectiveAuth,
+          client: client,
+        );
+      } else if (serverIncidentId != null &&
+          serverIncidentId.trim().isNotEmpty &&
+          targetId == serverIncidentId) {
+        await ApiService.cancelSos(
+          baseUrl: baseUrl,
+          incidentId: serverIncidentId,
+          offlineProof: proof,
+          authToken: effectiveAuth,
+          client: client,
+        );
+      } else {
+        final targetClientId =
+            (clientSosId != null && targetId == clientSosId)
+                ? clientSosId
+                : targetId;
+        await ApiService.cancelSosByClient(
+          baseUrl: baseUrl,
+          clientSosId: targetClientId,
+          offlineProof: proof,
+          authToken: effectiveAuth,
+          client: client,
+        );
+      }
+
+      await db.delete(
+        'pending_cancels',
+        where: 'target_id = ? AND user_id = ?',
+        whereArgs: [targetId, normalizedUserId],
+      );
+      return true;
+    } on ApiHttpException catch (e) {
+      if (proofAction == 'STOP_ALL' && (e.statusCode == 404 || e.statusCode == 409)) {
+        await db.delete(
+          'pending_cancels',
+          where: 'target_id = ? AND user_id = ?',
+          whereArgs: [targetId, normalizedUserId],
+        );
+        return null;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   @visibleForTesting

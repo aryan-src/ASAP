@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import firebase_admin
 from firebase_admin import credentials, messaging
@@ -390,6 +390,9 @@ def send_duress_escalated_push(
     student_id: str,
     lifecycle_state: str,
     excluded_guard_id: Optional[str] = None,
+    excluded_guard_ids: Optional[Sequence[str]] = None,
+    needs_admin_review: bool = False,
+    needs_admin_review_reason: Optional[str] = None,
     nearest_haven_name: Optional[str] = None,
     location_status: str = "unavailable",
     location_age_seconds: Optional[int] = None,
@@ -399,9 +402,16 @@ def send_duress_escalated_push(
     timestamp: Optional[str] = None,
 ) -> int:
     """
-    Alert other campus guards (never a masked resolve requester) that a student
-    entered their Duress PIN on resolve confirmation. Never includes raw coords.
+    Alert other campus guards (never masked/involved guards) that a student
+    entered their Duress PIN (confirm or late offline duress). Never includes raw coords.
     """
+    excluded_list = [
+        uid.strip()
+        for uid in (excluded_guard_ids or ())
+        if uid and uid.strip()
+    ]
+    if excluded_guard_id and excluded_guard_id.strip() and excluded_guard_id.strip() not in excluded_list:
+        excluded_list.insert(0, excluded_guard_id.strip())
     data_payload = {
         "type": "ASAP_DURESS_ALERT",
         "incident_id": incident_id,
@@ -409,7 +419,11 @@ def send_duress_escalated_push(
         "status": "DURESS_ACTIVE",
         "lifecycle_state": str(lifecycle_state or "responding"),
         "is_duress": "true",
-        "excluded_guard_id": str(excluded_guard_id or ""),
+        "excluded_guard_id": excluded_list[0] if excluded_list else "",
+        "excluded_guard_ids": ",".join(excluded_list),
+        "needs_admin_review": "true" if needs_admin_review else "false",
+        "needs_admin_review_reason": str(needs_admin_review_reason or ""),
+        "reason": str(needs_admin_review_reason or ""),
         "nearest_haven_name": str(nearest_haven_name or "Campus Security Dispatch"),
         "location_status": str(location_status or "unavailable"),
         "location_age_seconds": "" if location_age_seconds is None else str(location_age_seconds),
@@ -488,23 +502,57 @@ def send_student_resolve_request_push(
     )
 
 
+def send_student_status_push(
+    tokens: List[str],
+    *,
+    incident_id: str,
+    student_id: str,
+    lifecycle_state: str,
+    status_message: str,
+    timestamp: Optional[str] = None,
+) -> int:
+    """
+    Send high-priority data-only ASAP_STUDENT_STATUS push to a non-duress student
+    device so status labels stay synced in foreground, background, and restart.
+    """
+    data_payload = {
+        "type": "ASAP_STUDENT_STATUS",
+        "incident_id": incident_id,
+        "student_id": str(student_id or ""),
+        "lifecycle_state": str(lifecycle_state or ""),
+        "status_message": str(status_message or ""),
+        "timestamp": str(timestamp or ""),
+    }
+    return _send_multicast_data(
+        tokens,
+        data_payload,
+        incident_id=incident_id,
+        label=f"ASAP_STUDENT_STATUS({lifecycle_state})",
+    )
+
+
 def send_student_sos_closed_push(
     tokens: List[str],
     *,
     incident_id: str,
     student_id: str,
     closed_reason: Optional[str] = None,
+    is_duress: bool = False,
     timestamp: Optional[str] = None,
 ) -> int:
     """
-    Send silent high-priority data-only ASAP_SOS_CLOSED push to the student's
-    device so active or covert SOS sessions stop after an explicit close.
+    Send high-priority data-only ASAP_SOS_CLOSED push to the student's device so
+    active or covert SOS sessions stop after an explicit close. Duress closes
+    remain completely silent on the student phone.
     """
     data_payload = {
         "type": "ASAP_SOS_CLOSED",
         "incident_id": incident_id,
         "student_id": str(student_id or ""),
         "closed_reason": str(closed_reason or ""),
+        "is_duress": "true" if is_duress else "false",
+        "lifecycle_state": "resolved",
+        "status_message": "" if is_duress else "Resolved",
         "timestamp": str(timestamp or ""),
     }
     return _send_multicast_data(

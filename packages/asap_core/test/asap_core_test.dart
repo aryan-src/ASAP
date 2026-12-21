@@ -1167,4 +1167,101 @@ void main() {
       'DELETE /api/v1/student/fcm-token?campus_reg_id=STU_101',
     ]);
   });
+
+  test('studentStatusMessageForLifecycle maps server-confirmed states and hides OFFLINE_ IDs', () {
+    expect(
+      studentStatusMessageForLifecycle('triggered', incidentId: 'INC_1'),
+      'Alert sent',
+    );
+    expect(
+      studentStatusMessageForLifecycle('acknowledged', incidentId: 'INC_1'),
+      'Guard has seen your alert',
+    );
+    expect(
+      studentStatusMessageForLifecycle('responding', incidentId: 'INC_1'),
+      'Guard is on the way',
+    );
+    expect(
+      studentStatusMessageForLifecycle('resolved', incidentId: 'INC_1'),
+      'Resolved',
+    );
+    expect(
+      studentStatusMessageForLifecycle('triggered', incidentId: 'OFFLINE_123'),
+      isNull,
+    );
+    expect(
+      studentStatusMessageForLifecycle('triggered', incidentId: null),
+      isNull,
+    );
+    expect(
+      studentStatusMessageForLifecycle(null, incidentId: 'INC_1'),
+      isNull,
+    );
+  });
+
+  test('StudentMyActiveSos parses lifecycle_state timestamps and ActiveIncident allows resolve under unacknowledged_timeout', () {
+    final active = StudentMyActiveSos.fromJson({
+      'has_active_incident': true,
+      'incident_id': 'INC_88',
+      'status': 'ACTIVE',
+      'lifecycle_state': 'responding',
+      'acknowledged_at': '2026-12-21T10:01:00Z',
+      'responding_at': '2026-12-21T10:02:00Z',
+    });
+    expect(active.lifecycleState, 'responding');
+    expect(active.acknowledgedAt, '2026-12-21T10:01:00Z');
+    expect(active.respondingAt, '2026-12-21T10:02:00Z');
+
+    Map<String, dynamic> baseIncident(String? reason) => {
+          'incident_id': 'INC_88',
+          'user_id': 'STU_101',
+          'user_name': 'Student 101',
+          'latitude': 26.78,
+          'longitude': 80.99,
+          'status': 'ACTIVE',
+          'lifecycle_state': 'acknowledged',
+          'needs_admin_review': reason != null,
+          'needs_admin_review_reason': reason,
+          'resolve_request_status': 'none',
+          'created_at': '2026-12-21T10:00:00Z',
+        };
+
+    final unacked = ActiveIncident.fromJson(
+      baseIncident('unacknowledged_timeout'),
+    );
+    expect(unacked.isBlockingAdminReview, isFalse);
+    expect(unacked.canRequestResolve, isTrue);
+
+    final rejected = ActiveIncident.fromJson(
+      baseIncident('rejected_by_student'),
+    );
+    expect(rejected.isBlockingAdminReview, isTrue);
+    expect(rejected.canRequestResolve, isFalse);
+
+    final timedOut = ActiveIncident.fromJson(baseIncident('timeout'));
+    expect(timedOut.isBlockingAdminReview, isTrue);
+    expect(timedOut.canRequestResolve, isFalse);
+  });
+
+  test('GuardLifecyclePush parses multi-guard excluded_guard_ids for late_offline_duress', () {
+    final push = GuardLifecyclePush.tryParse({
+      'type': 'ASAP_DURESS_ALERT',
+      'incident_id': 'INC_LATE_1',
+      'student_id': 'STU_101',
+      'lifecycle_state': 'responding',
+      'is_duress': 'true',
+      'needs_admin_review': 'true',
+      'needs_admin_review_reason': 'late_offline_duress',
+      'excluded_guard_id': 'GRD_01',
+      'excluded_guard_ids': 'GRD_01,GRD_02,GRD_03',
+    });
+    expect(push, isNotNull);
+    expect(push!.isDuressAlert, isTrue);
+    expect(push.needsAdminReviewReason, 'late_offline_duress');
+    expect(push.excludedGuardIds, ['GRD_01', 'GRD_02', 'GRD_03']);
+    expect(push.shouldAlertGuard('GRD_01'), isFalse);
+    expect(push.shouldAlertGuard('GRD_02'), isFalse);
+    expect(push.shouldAlertGuard('GRD_03'), isFalse);
+    expect(push.shouldAlertGuard('GRD_04'), isTrue);
+  });
 }

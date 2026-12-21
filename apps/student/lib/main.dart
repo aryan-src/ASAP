@@ -75,8 +75,10 @@ class _AsapAppState extends State<AsapApp> {
 
   final StreamController<StudentPushResolveEvent> _pushResolveCtrl =
       StreamController<StudentPushResolveEvent>.broadcast();
-  final StreamController<String> _pushClosedCtrl =
-      StreamController<String>.broadcast();
+  final StreamController<StudentPushStatusEvent> _pushStatusCtrl =
+      StreamController<StudentPushStatusEvent>.broadcast();
+  final StreamController<StudentPushClosedEvent> _pushClosedCtrl =
+      StreamController<StudentPushClosedEvent>.broadcast();
 
   bool _sessionLoaded = false;
   bool _emergencyGuestMode = false;
@@ -85,6 +87,7 @@ class _AsapAppState extends State<AsapApp> {
   bool _isEmergencyFlowActive = false;
   bool _isPrimaryStealthDuress = false;
   bool _isPendingResolveConfirm = false;
+  bool _restoredClosedResolved = false;
   String? _primaryIncidentId;
   ActiveSosSession? _restoredPrimarySession;
   StudentPushResolveEvent? _pendingResolveEvent;
@@ -114,6 +117,36 @@ class _AsapAppState extends State<AsapApp> {
     return false;
   }
 
+  ActiveSosSession _copySessionWithLifecycle(
+    ActiveSosSession session,
+    String? lifecycleState,
+  ) {
+    return ActiveSosSession(
+      sessionKey: session.sessionKey,
+      localId: session.localId,
+      serverIncidentId: session.serverIncidentId,
+      userId: session.userId,
+      isDuress: session.isDuress,
+      status: session.status,
+      baseUrl: session.baseUrl,
+      visualOtpCode: session.visualOtpCode,
+      visualOtpColor: session.visualOtpColor,
+      safeHavenName: session.safeHavenName,
+      safeHavenDistanceM: session.safeHavenDistanceM,
+      latitude: session.latitude,
+      longitude: session.longitude,
+      locationSource: session.locationSource,
+      locationAgeSeconds: session.locationAgeSeconds,
+      locationAccuracyM: session.locationAccuracyM,
+      locationCapturedAt: session.locationCapturedAt,
+      nextChunkIndex: session.nextChunkIndex,
+      stealthFakeIdle: session.stealthFakeIdle,
+      serverLifecycleState: lifecycleState,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -124,9 +157,17 @@ class _AsapAppState extends State<AsapApp> {
     ApiService.onUnauthorized = _handleUnauthorized;
     EmergencyPlatformService.listenForStudentPushEvents(
       onResolveRequest: _handleNativeResolvePayload,
+      onStatusUpdated: _handleNativeStatusPayload,
       onSosClosed: _handleIncomingClosedSignal,
     );
+    _offlineQueue.statusNotifier.addListener(_handleQueueStatusChanged);
     unawaited(_bootstrap());
+  }
+
+  void _handleQueueStatusChanged() {
+    if (mounted && _sessionLoaded) {
+      unawaited(_syncNativePushState());
+    }
   }
 
   Future<void> _bootstrap() async {
@@ -137,6 +178,8 @@ class _AsapAppState extends State<AsapApp> {
     ActiveSosSession? restoredPrimary;
     List<ActiveSosSession> restoredCovertList = const [];
     StudentPushResolveEvent? pendingResolve;
+    StudentPushStatusEvent? pendingStatus;
+    bool restoredClosedResolved = false;
     final bool canUseQueue = Platform.environment['FLUTTER_TEST'] != 'true' ||
         widget.offlineQueue != null;
     if (canUseQueue) {
@@ -149,21 +192,167 @@ class _AsapAppState extends State<AsapApp> {
       } catch (_) {}
     }
 
+    // Consume any server-closed signal recorded while killed before restarting mic/FGS.
+    if (restoredCovertList.isNotEmpty) {
+      final remainingCovert = <ActiveSosSession>[];
+      for (final covert in restoredCovertList) {
+        bool hasUnsyncedDuress = false;
+        try {
+          hasUnsyncedDuress = await _offlineQueue.hasUnsyncedDuressForTarget(
+            incidentId: covert.effectiveIncidentId,
+            localId: covert.localId,
+            userId: covert.userId,
+          );
+        } catch (_) {}
+        bool covertClosed = false;
+        try {
+          covertClosed =
+              await EmergencyPlatformService.consumePendingClosedIncident(
+            covert.effectiveIncidentId,
+          ).timeout(const Duration(seconds: 2), onTimeout: () => false);
+        } catch (_) {}
+        if (covertClosed && !hasUnsyncedDuress) {
+          try {
+            await _offlineQueue.clearCovertSosSession(
+              userId: covert.userId,
+              incidentId: covert.effectiveIncidentId,
+            );
+          } catch (_) {}
+          await _authSession.clearCovertDuressSession(
+            userId: covert.userId,
+            clearOfflinePinDataIfLoggedOut: !_authSession.isAuthenticated,
+          );
+        } else {
+          remainingCovert.add(covert);
+        }
+      }
+      restoredCovertList = remainingCovert;
+    }
+
     try {
-      final rawPending =
-          await EmergencyPlatformService.consumePendingResolveRequest()
+      final rawStatus =
+          await EmergencyPlatformService.consumePendingStatusEvent()
               .timeout(const Duration(seconds: 2), onTimeout: () => null);
-      if (rawPending != null) {
-        pendingResolve = StudentPushResolveEvent.tryParse({
-          'type': 'ASAP_RESOLVE_REQUEST',
-          ...rawPending,
+      if (rawStatus != null) {
+        pendingStatus = StudentPushStatusEvent.tryParse({
+          'type': 'ASAP_STUDENT_STATUS',
+          ...rawStatus,
         });
       }
     } catch (_) {}
 
+    if (restoredPrimary != null) {
+      bool primaryClosedWhileKilled = false;
+      try {
+        primaryClosedWhileKilled =
+            await EmergencyPlatformService.consumePendingClosedIncident(
+          restoredPrimary.effectiveIncidentId,
+        ).timeout(const Duration(seconds: 2), onTimeout: () => false);
+      } catch (_) {}
+      if (!primaryClosedWhileKilled &&
+          !restoredPrimary.isDuress &&
+          pendingStatus != null &&
+          pendingStatus.lifecycleState == 'resolved' &&
+          (pendingStatus.incidentId == restoredPrimary.effectiveIncidentId ||
+              pendingStatus.incidentId == restoredPrimary.localId ||
+              pendingStatus.incidentId.isEmpty)) {
+        primaryClosedWhileKilled = true;
+      }
+
+      if (primaryClosedWhileKilled) {
+        bool primaryHasUnsyncedDuress = false;
+        try {
+          primaryHasUnsyncedDuress =
+              await _offlineQueue.hasUnsyncedDuressForTarget(
+            incidentId: restoredPrimary.effectiveIncidentId,
+            localId: restoredPrimary.localId,
+            userId: restoredPrimary.userId,
+          );
+        } catch (_) {}
+        if (primaryHasUnsyncedDuress) {
+          primaryClosedWhileKilled = false;
+        }
+      }
+
+      if (primaryClosedWhileKilled) {
+        final bool wasPrimaryDuress = restoredPrimary.isDuress;
+        final closingPrimaryId = restoredPrimary.effectiveIncidentId;
+        try {
+          await _offlineQueue.clearActiveSosSession(
+            sessionKey: 'PRIMARY',
+            incidentId: closingPrimaryId,
+          );
+        } catch (_) {}
+        await EmergencyPlatformService.cancelResolveRequestNotification();
+        if (restoredCovertList.isEmpty && !_authSession.hasCovertSession) {
+          await EmergencyPlatformService.stopForegroundService();
+        }
+        if (wasPrimaryDuress) {
+          await EmergencyPlatformService.clearStudentStatusNotification();
+        } else if (closingPrimaryId.isNotEmpty &&
+            !closingPrimaryId.startsWith('OFFLINE_')) {
+          restoredClosedResolved = true;
+          await EmergencyPlatformService.syncStudentStatusNotification(
+            incidentId: closingPrimaryId,
+            lifecycleState: 'resolved',
+            statusMessage: 'Resolved',
+          );
+        }
+        restoredPrimary = null;
+        pendingResolve = null;
+      }
+    } else if (pendingStatus != null &&
+        pendingStatus.lifecycleState == 'resolved' &&
+        _authSession.isAuthenticated &&
+        restoredCovertList.isEmpty &&
+        !_authSession.hasCovertSession) {
+      restoredClosedResolved = true;
+    }
+
+    if (restoredPrimary != null) {
+      if (restoredPrimary.isDuress) {
+        await EmergencyPlatformService.clearStudentStatusNotification();
+      } else if (pendingStatus != null &&
+          pendingStatus.lifecycleState != 'resolved' &&
+          (pendingStatus.incidentId == restoredPrimary.effectiveIncidentId ||
+              pendingStatus.incidentId == restoredPrimary.localId)) {
+        final pendingRank =
+            OfflineQueueService.lifecycleRank(pendingStatus.lifecycleState);
+        final existingRank =
+            OfflineQueueService.lifecycleRank(restoredPrimary.serverLifecycleState);
+        if (pendingRank > existingRank) {
+          try {
+            await _offlineQueue.updateActiveSosLifecycleState(
+              restoredPrimary.effectiveIncidentId,
+              pendingStatus.lifecycleState,
+            );
+          } catch (_) {}
+          restoredPrimary = _copySessionWithLifecycle(
+            restoredPrimary,
+            pendingStatus.lifecycleState,
+          );
+        }
+      }
+    }
+
+    if (restoredPrimary != null && !restoredPrimary.isDuress) {
+      try {
+        final rawPending =
+            await EmergencyPlatformService.consumePendingResolveRequest()
+                .timeout(const Duration(seconds: 2), onTimeout: () => null);
+        if (rawPending != null) {
+          pendingResolve = StudentPushResolveEvent.tryParse({
+            'type': 'ASAP_RESOLVE_REQUEST',
+            ...rawPending,
+          });
+        }
+      } catch (_) {}
+    }
+
     if (!mounted) return;
     setState(() {
       _restoredPrimarySession = restoredPrimary;
+      _restoredClosedResolved = restoredClosedResolved;
       _covertSessionsByUser.clear();
       for (final c in restoredCovertList) {
         _covertSessionsByUser[c.userId] = c;
@@ -186,6 +375,27 @@ class _AsapAppState extends State<AsapApp> {
       _isPendingResolveConfirm = pendingResolve != null;
       _sessionLoaded = true;
     });
+
+    if (restoredPrimary == null &&
+        restoredCovertList.isNotEmpty &&
+        !_authSession.isAuthenticated) {
+      await EmergencyPlatformService.clearStudentStatusNotification();
+    } else if (restoredPrimary != null &&
+        !restoredPrimary.isDuress &&
+        !restoredPrimary.effectiveIncidentId.startsWith('OFFLINE_') &&
+        restoredPrimary.serverLifecycleState != null) {
+      final restoredLabel = studentStatusMessageForLifecycle(
+        restoredPrimary.serverLifecycleState,
+        incidentId: restoredPrimary.effectiveIncidentId,
+      );
+      if (restoredLabel != null) {
+        await EmergencyPlatformService.syncStudentStatusNotification(
+          incidentId: restoredPrimary.effectiveIncidentId,
+          lifecycleState: restoredPrimary.serverLifecycleState!,
+          statusMessage: restoredLabel,
+        );
+      }
+    }
 
     await _syncNativePushState(wakeScreen: pendingResolve != null);
 
@@ -227,6 +437,10 @@ class _AsapAppState extends State<AsapApp> {
     final bool effectiveStealth = _isPrimaryStealthDuress ||
         primaryMatchesCovert ||
         (!_isEmergencyFlowActive && _hasCovertSessions);
+    List<String> unsyncedDuressIds = const [];
+    try {
+      unsyncedDuressIds = await _offlineQueue.getUnsyncedDuressIncidentIds();
+    } catch (_) {}
     await EmergencyPlatformService.syncStudentPushState(
       loggedIn: _authSession.isAuthenticated,
       activeSos: _isEmergencyFlowActive,
@@ -236,6 +450,7 @@ class _AsapAppState extends State<AsapApp> {
       activeIncidentId: _primaryIncidentId,
       covertIncidentId: covertIds.isNotEmpty ? covertIds.first : null,
       covertIncidentIds: covertIds,
+      unsyncedDuressIds: unsyncedDuressIds,
       wakeScreen: wakeScreen,
     );
   }
@@ -267,10 +482,53 @@ class _AsapAppState extends State<AsapApp> {
           _pushResolveCtrl.add(event);
         }
       },
+      onStatusUpdated: (event) {
+        if (!_authSession.isAuthenticated ||
+            _isPrimaryStealthDuress ||
+            _isCovertIncidentId(event.incidentId)) {
+          unawaited(EmergencyPlatformService.clearStudentStatusNotification());
+          return;
+        }
+        unawaited(
+          _offlineQueue.updateActiveSosLifecycleState(
+            event.incidentId,
+            event.lifecycleState,
+          ),
+        );
+        if (!_pushStatusCtrl.isClosed) {
+          _pushStatusCtrl.add(event);
+        }
+      },
       onSosClosed: (event) {
-        _handleIncomingClosedSignal(event.incidentId);
+        _handleIncomingClosedSignal(
+          event.incidentId,
+          event.isDuress,
+        );
       },
     );
+  }
+
+  void _handleNativeStatusPayload(Map<String, String> payload) {
+    final event = StudentPushStatusEvent.tryParse({
+      'type': 'ASAP_STUDENT_STATUS',
+      ...payload,
+    });
+    if (event == null) return;
+    if (!_authSession.isAuthenticated ||
+        _isPrimaryStealthDuress ||
+        _isCovertIncidentId(event.incidentId)) {
+      unawaited(EmergencyPlatformService.clearStudentStatusNotification());
+      return;
+    }
+    unawaited(
+      _offlineQueue.updateActiveSosLifecycleState(
+        event.incidentId,
+        event.lifecycleState,
+      ),
+    );
+    if (!_pushStatusCtrl.isClosed) {
+      _pushStatusCtrl.add(event);
+    }
   }
 
   void _handleNativeResolvePayload(Map<String, String> payload) {
@@ -292,11 +550,26 @@ class _AsapAppState extends State<AsapApp> {
     }
   }
 
-  void _handleIncomingClosedSignal(String incidentId) {
+  Future<void> _handleIncomingClosedSignal(
+    String incidentId, [
+    bool isDuress = false,
+  ]) async {
     final trimmed = incidentId.trim();
-    if (!_pushClosedCtrl.isClosed && trimmed.isNotEmpty) {
-      _pushClosedCtrl.add(trimmed);
-    }
+    bool hasUnsyncedDuress = false;
+    try {
+      hasUnsyncedDuress = await _offlineQueue.hasUnsyncedDuressForTarget(
+        incidentId: trimmed.isNotEmpty ? trimmed : _primaryIncidentId,
+        localId: _restoredPrimarySession?.localId,
+        userId: _authSession.userId ?? _authSession.lastKnownUserId,
+      );
+    } catch (_) {}
+
+    final bool effectiveDuress =
+        isDuress ||
+        hasUnsyncedDuress ||
+        _isPrimaryStealthDuress ||
+        _isCovertIncidentId(trimmed);
+
     final matchingCovertUsers = <String>[];
     if (trimmed.isNotEmpty) {
       _covertSessionsByUser.forEach((uid, session) {
@@ -308,7 +581,32 @@ class _AsapAppState extends State<AsapApp> {
       matchingCovertUsers.add(_covertSessionsByUser.keys.first);
     }
     for (final uid in matchingCovertUsers) {
-      unawaited(_handleCovertClosedByServer(uid));
+      final session = _covertSessionsByUser[uid];
+      bool covertUnsynced = false;
+      try {
+        covertUnsynced = await _offlineQueue.hasUnsyncedDuressForTarget(
+          incidentId: session?.effectiveIncidentId ?? trimmed,
+          localId: session?.localId,
+          userId: uid,
+        );
+      } catch (_) {}
+      if (!covertUnsynced) {
+        unawaited(_handleCovertClosedByServer(uid));
+      }
+    }
+
+    if (hasUnsyncedDuress) {
+      unawaited(EmergencyPlatformService.clearStudentStatusNotification());
+      return;
+    }
+
+    if (!_pushClosedCtrl.isClosed && trimmed.isNotEmpty) {
+      _pushClosedCtrl.add(
+        StudentPushClosedEvent(
+          incidentId: trimmed,
+          isDuress: effectiveDuress,
+        ),
+      );
     }
   }
 
@@ -346,6 +644,7 @@ class _AsapAppState extends State<AsapApp> {
       _sessionExpiredNotice = false;
       _emergencyGuestMode = false;
       _autoStartEmergencyCountdown = false;
+      _restoredClosedResolved = false;
     });
     await _syncNativePushState();
     unawaited(_startStudentFcm());
@@ -378,6 +677,7 @@ class _AsapAppState extends State<AsapApp> {
       await _offlineQueue.clearActiveSosSession(sessionKey: 'PRIMARY');
     } catch (_) {}
     await EmergencyPlatformService.cancelResolveRequestNotification();
+    await EmergencyPlatformService.clearStudentStatusNotification();
     if (!_isEmergencyFlowActive && !_hasCovertSessions) {
       await EmergencyPlatformService.stopForegroundService();
     }
@@ -390,6 +690,7 @@ class _AsapAppState extends State<AsapApp> {
       _isEmergencyFlowActive = false;
       _isPrimaryStealthDuress = false;
       _isPendingResolveConfirm = false;
+      _restoredClosedResolved = false;
       _primaryIncidentId = null;
       _restoredPrimarySession = null;
       _pendingResolveEvent = null;
@@ -468,6 +769,7 @@ class _AsapAppState extends State<AsapApp> {
       preserveOfflinePinBundleForCovertUser: true,
     );
     await EmergencyPlatformService.cancelResolveRequestNotification();
+    await EmergencyPlatformService.clearStudentStatusNotification();
 
     if (!mounted) return;
     _isPrimaryHoldingMic = false;
@@ -481,6 +783,7 @@ class _AsapAppState extends State<AsapApp> {
       _isEmergencyFlowActive = false;
       _isPrimaryStealthDuress = false;
       _isPendingResolveConfirm = false;
+      _restoredClosedResolved = false;
       _primaryIncidentId = null;
       _restoredPrimarySession = null;
       _pendingResolveEvent = null;
@@ -706,7 +1009,17 @@ class _AsapAppState extends State<AsapApp> {
             if (poll.explicitlyClosed &&
                 (poll.closedIncidentId == null ||
                     poll.closedIncidentId == activeCovert.effectiveIncidentId)) {
-              await _handleCovertClosedByServer(uid);
+              bool covertUnsynced = false;
+              try {
+                covertUnsynced = await _offlineQueue.hasUnsyncedDuressForTarget(
+                  incidentId: activeCovert.effectiveIncidentId,
+                  localId: activeCovert.localId,
+                  userId: uid,
+                );
+              } catch (_) {}
+              if (!covertUnsynced) {
+                await _handleCovertClosedByServer(uid);
+              }
             }
           } catch (_) {
             // Transient failure or 401 never stops covert recording or clears state.
@@ -721,6 +1034,19 @@ class _AsapAppState extends State<AsapApp> {
   }
 
   Future<void> _handleCovertClosedByServer(String userId) async {
+    final existing = _covertSessionsByUser[userId];
+    final existingAuth = _authSession.getCovertSessionForUser(userId);
+    try {
+      final hasUnsynced = await _offlineQueue.hasUnsyncedDuressForTarget(
+        incidentId: existing?.effectiveIncidentId ?? existingAuth?.incidentId,
+        localId: existing?.localId,
+        userId: userId,
+      );
+      if (hasUnsynced) {
+        return;
+      }
+    } catch (_) {}
+
     final removed = _covertSessionsByUser.remove(userId);
     final covertAuth = _authSession.getCovertSessionForUser(userId);
     if (removed == null && covertAuth == null) return;
@@ -771,12 +1097,14 @@ class _AsapAppState extends State<AsapApp> {
 
   @override
   void dispose() {
+    _offlineQueue.statusNotifier.removeListener(_handleQueueStatusChanged);
     if (identical(ApiService.onUnauthorized, _handleUnauthorized)) {
       ApiService.onUnauthorized = null;
     }
     _covertPollTimer?.cancel();
     unawaited(_covertAudioService?.dispose());
     unawaited(_pushResolveCtrl.close());
+    unawaited(_pushStatusCtrl.close());
     unawaited(_pushClosedCtrl.close());
     if (identical(_offlineQueue, OfflineQueueService.instance)) {
       unawaited(_offlineQueue.close());
@@ -823,7 +1151,9 @@ class _AsapAppState extends State<AsapApp> {
                   autoStartCountdown: _autoStartEmergencyCountdown,
                   restoredSession: _restoredPrimarySession,
                   restoredResolveEvent: _pendingResolveEvent,
+                  restoredClosedResolved: _restoredClosedResolved,
                   pushResolveStream: _pushResolveCtrl.stream,
+                  pushStatusStream: _pushStatusCtrl.stream,
                   pushClosedStream: _pushClosedCtrl.stream,
                   hasActiveCovertSessions: () => _hasCovertSessions,
                   onBeforePrimaryAudioStart: _pauseCovertAudioForForeground,
@@ -887,8 +1217,10 @@ class SosHomeScreen extends StatefulWidget {
   final bool autoStartCountdown;
   final ActiveSosSession? restoredSession;
   final StudentPushResolveEvent? restoredResolveEvent;
+  final bool restoredClosedResolved;
   final Stream<StudentPushResolveEvent>? pushResolveStream;
-  final Stream<String>? pushClosedStream;
+  final Stream<StudentPushStatusEvent>? pushStatusStream;
+  final Stream<StudentPushClosedEvent>? pushClosedStream;
   final bool Function()? hasActiveCovertSessions;
   final Future<void> Function()? onBeforePrimaryAudioStart;
   final void Function(bool isActive)? onEmergencyStateChanged;
@@ -921,7 +1253,9 @@ class SosHomeScreen extends StatefulWidget {
     this.autoStartCountdown = false,
     this.restoredSession,
     this.restoredResolveEvent,
+    this.restoredClosedResolved = false,
     this.pushResolveStream,
+    this.pushStatusStream,
     this.pushClosedStream,
     this.hasActiveCovertSessions,
     this.onBeforePrimaryAudioStart,
@@ -961,7 +1295,8 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   String? _activeCreatedAt;
   int _nextChunkIndex = 1;
   StreamSubscription<StudentPushResolveEvent>? _pushResolveSub;
-  StreamSubscription<String>? _pushClosedSub;
+  StreamSubscription<StudentPushStatusEvent>? _pushStatusSub;
+  StreamSubscription<StudentPushClosedEvent>? _pushClosedSub;
   late final AudioEvidenceService _audioService = AudioEvidenceService(
     offlineQueue: widget.offlineQueue,
     recorder: widget.audioRecorder,
@@ -973,9 +1308,12 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   AudioEvidenceState _audioState = const AudioEvidenceState();
   bool _isFakeIdleStealth = false;
   bool _showCancelledBanner = false;
+  bool _showResolvedBanner = false;
+  String? _confirmedLifecycleState;
   bool _isPinDialogOpen = false;
   bool _isResolveConfirmDialogOpen = false;
   bool _isMyActivePolling = false;
+  bool _isExplicitCloseInFlight = false;
   Timer? _myActivePollTimer;
   String? _lastHandledResolveRequestedAt;
   String? _smsFallbackStatusMessage;
@@ -985,6 +1323,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _campusName = widget.authSession.campusName;
+    _showResolvedBanner = widget.restoredClosedResolved;
     if (widget.restoredSession != null) {
       _applyRestoredPrimarySession(
         widget.restoredSession!,
@@ -992,6 +1331,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       );
     }
     _pushResolveSub = widget.pushResolveStream?.listen(_handlePushResolveEvent);
+    _pushStatusSub = widget.pushStatusStream?.listen(_handlePushStatusEvent);
     _pushClosedSub = widget.pushClosedStream?.listen(_handlePushClosedEvent);
 
     if (Platform.environment['FLUTTER_TEST'] != 'true' ||
@@ -1081,6 +1421,11 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     _isFakeIdleStealth = restored.isDuress;
     _screenState = restored.isDuress ? SosScreenState.idle : SosScreenState.active;
     _showCancelledBanner = false;
+    _showResolvedBanner = false;
+    _confirmedLifecycleState =
+        (restored.isDuress || effectiveId.startsWith('OFFLINE_'))
+            ? null
+            : restored.serverLifecycleState;
 
     widget.onEmergencyStateChanged?.call(true);
     widget.onPrimaryLifecycleChanged?.call(
@@ -1101,6 +1446,22 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         ),
       );
       if (!restored.isDuress) {
+        if (_confirmedLifecycleState != null &&
+            !effectiveId.startsWith('OFFLINE_')) {
+          final restoredLabel = studentStatusMessageForLifecycle(
+            _confirmedLifecycleState,
+            incidentId: effectiveId,
+          );
+          if (restoredLabel != null) {
+            unawaited(
+              EmergencyPlatformService.syncStudentStatusNotification(
+                incidentId: effectiveId,
+                lifecycleState: _confirmedLifecycleState!,
+                statusMessage: restoredLabel,
+              ),
+            );
+          }
+        }
         if (!effectiveId.startsWith('OFFLINE_')) {
           _startMyActivePoller();
           unawaited(_pollMyActive());
@@ -1153,9 +1514,61 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       locationCapturedAt: _lastLocation?.capturedAt,
       nextChunkIndex: _nextChunkIndex,
       stealthFakeIdle: isDuress,
+      serverLifecycleState: isDuress ? null : _confirmedLifecycleState,
       createdAt: _activeCreatedAt ?? nowIso,
       updatedAt: nowIso,
     );
+  }
+
+  void _updateConfirmedLifecycleStatus(
+    String incidentId,
+    String? lifecycleState,
+  ) {
+    if (!mounted || _isFakeIdleStealth) return;
+    final cleanId = incidentId.trim();
+    if (cleanId.isEmpty || cleanId.startsWith('OFFLINE_')) return;
+    final nextClean = lifecycleState?.trim().toLowerCase();
+    if (nextClean == null || nextClean.isEmpty) return;
+    final nextRank = OfflineQueueService.lifecycleRank(nextClean);
+    final currentRank = OfflineQueueService.lifecycleRank(_confirmedLifecycleState);
+    if (nextRank <= 0 || nextRank < currentRank) return;
+    if (nextClean == _confirmedLifecycleState && nextRank > 0) return;
+
+    final label = studentStatusMessageForLifecycle(
+      nextClean,
+      incidentId: cleanId,
+    );
+    setState(() {
+      _confirmedLifecycleState = nextClean;
+      _showResolvedBanner = false;
+    });
+    unawaited(widget.offlineQueue.updateActiveSosLifecycleState(cleanId, nextClean));
+    if (label != null) {
+      unawaited(
+        EmergencyPlatformService.syncStudentStatusNotification(
+          incidentId: cleanId,
+          lifecycleState: nextClean,
+          statusMessage: label,
+        ),
+      );
+    }
+  }
+
+  void _handlePushStatusEvent(StudentPushStatusEvent event) {
+    if (!mounted || _isFakeIdleStealth || _screenState != SosScreenState.active) {
+      if (_isFakeIdleStealth) {
+        unawaited(EmergencyPlatformService.clearStudentStatusNotification());
+      }
+      return;
+    }
+    final activeRes = _activeResult;
+    if (activeRes == null) return;
+    if (event.incidentId == activeRes.incidentId ||
+        event.incidentId == _activeClientSosId) {
+      _updateConfirmedLifecycleStatus(event.incidentId, event.lifecycleState);
+    } else if (!activeRes.incidentId.startsWith('OFFLINE_')) {
+      unawaited(_pollMyActive());
+    }
   }
 
   void _handlePushResolveEvent(StudentPushResolveEvent event) {
@@ -1198,14 +1611,23 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     unawaited(_pollMyActive());
   }
 
-  void _handlePushClosedEvent(String closedIncidentId) {
+  void _handleAudioClosedIncident(String closedIncidentId) {
+    _handlePushClosedEvent(
+      StudentPushClosedEvent(
+        incidentId: closedIncidentId,
+        isDuress: _isFakeIdleStealth,
+      ),
+    );
+  }
+
+  void _handlePushClosedEvent(StudentPushClosedEvent event) {
     if (!mounted) return;
     final activeRes = _activeResult;
     if (activeRes == null && !_isFakeIdleStealth) return;
-    if (closedIncidentId.isEmpty ||
-        closedIncidentId == activeRes?.incidentId ||
-        closedIncidentId == _activeClientSosId) {
-      unawaited(_handleExplicitClosedByServer());
+    if (event.incidentId.isEmpty ||
+        event.incidentId == activeRes?.incidentId ||
+        event.incidentId == _activeClientSosId) {
+      unawaited(_handleExplicitClosedByServer(isDuressClosure: event.isDuress));
     }
   }
 
@@ -1237,7 +1659,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
           hasActiveToken: widget.authSession.isAuthenticated,
           client: widget.httpClient,
           onSosSynced: _handleOfflineSosSynced,
-          onIncidentClosedByAudio: _handlePushClosedEvent,
+          onIncidentClosedByAudio: _handleAudioClosedIncident,
         ),
       );
     }
@@ -1279,6 +1701,9 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         pendingResolveConfirm: _isResolveConfirmDialogOpen,
         incidentId: syncedResult.incidentId,
       );
+      if (!_isFakeIdleStealth) {
+        _updateConfirmedLifecycleStatus(syncedResult.incidentId, 'triggered');
+      }
     }
     _startMyActivePoller();
     unawaited(_pollMyActive());
@@ -1352,55 +1777,95 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     }
   }
 
-  Future<void> _handleExplicitClosedByServer() async {
-    if (!mounted) return;
-    _stopMyActivePoller();
-    if (_isResolveConfirmDialogOpen || _isPinDialogOpen) {
-      Navigator.of(context).popUntil((route) => route.isFirst);
-      _isResolveConfirmDialogOpen = false;
-      _isPinDialogOpen = false;
+  Future<void> _handleExplicitClosedByServer({
+    bool isDuressClosure = false,
+  }) async {
+    if (!mounted || _isExplicitCloseInFlight) return;
+    if (_screenState != SosScreenState.active &&
+        !_isFakeIdleStealth &&
+        _activeResult == null) {
+      return;
     }
-    final closingId = _activeResult?.incidentId ?? _activeClientSosId;
-    await _audioService.stop();
-    if (!(widget.hasActiveCovertSessions?.call() ?? false)) {
-      await EmergencyPlatformService.stopForegroundService();
-    }
-    await EmergencyPlatformService.cancelResolveRequestNotification();
+    _isExplicitCloseInFlight = true;
     try {
-      await widget.offlineQueue.clearActiveSosSession(
-        sessionKey: 'PRIMARY',
-        incidentId: closingId,
+      final closingId = _activeResult?.incidentId ?? _activeClientSosId;
+      try {
+        final hasUnsynced = await widget.offlineQueue.hasUnsyncedDuressForTarget(
+          incidentId: closingId,
+          localId: _activeClientSosId,
+          userId: widget.authSession.userId ??
+              widget.authSession.lastKnownUserId ??
+              widget.restoredSession?.userId,
+        );
+        if (hasUnsynced) {
+          await EmergencyPlatformService.clearStudentStatusNotification();
+          return;
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      final bool hideUi = _isFakeIdleStealth || isDuressClosure;
+      _stopMyActivePoller();
+      if (_isResolveConfirmDialogOpen || _isPinDialogOpen) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        _isResolveConfirmDialogOpen = false;
+        _isPinDialogOpen = false;
+      }
+      await _audioService.stop();
+      if (!(widget.hasActiveCovertSessions?.call() ?? false)) {
+        await EmergencyPlatformService.stopForegroundService();
+      }
+      await EmergencyPlatformService.cancelResolveRequestNotification();
+      try {
+        await widget.offlineQueue.clearActiveSosSession(
+          sessionKey: 'PRIMARY',
+          incidentId: closingId,
+        );
+      } catch (_) {}
+      widget.onEmergencyStateChanged?.call(false);
+      widget.onPrimaryLifecycleChanged?.call(
+        isActive: false,
+        isDuress: false,
+        pendingResolveConfirm: false,
       );
-    } catch (_) {}
-    widget.onEmergencyStateChanged?.call(false);
-    widget.onPrimaryLifecycleChanged?.call(
-      isActive: false,
-      isDuress: false,
-      pendingResolveConfirm: false,
-    );
-    if (!mounted) return;
-    final wasStealth = _isFakeIdleStealth;
-    setState(() {
-      _screenState = SosScreenState.idle;
-      _isFakeIdleStealth = false;
-      _showCancelledBanner = true;
-      _smsFallbackStatusMessage = null;
-      _activeClientSosId = null;
-      _activeResult = null;
-      _lastLocation = null;
-      _activeCreatedAt = null;
-      _nextChunkIndex = 1;
-      _audioState = const AudioEvidenceState();
-      _cancelSlideValue = 0.0;
-    });
-    if (!wasStealth) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Alert Closed — System Normal'),
-          backgroundColor: Color(0xFF1F6F3D),
-          duration: Duration(seconds: 3),
-        ),
-      );
+      if (!mounted) return;
+      if (hideUi) {
+        await EmergencyPlatformService.clearStudentStatusNotification();
+      } else if (closingId != null &&
+          closingId.trim().isNotEmpty &&
+          !closingId.startsWith('OFFLINE_')) {
+        await EmergencyPlatformService.syncStudentStatusNotification(
+          incidentId: closingId,
+          lifecycleState: 'resolved',
+          statusMessage: 'Resolved',
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _screenState = SosScreenState.idle;
+        _isFakeIdleStealth = false;
+        _confirmedLifecycleState = null;
+        _showCancelledBanner = false;
+        _showResolvedBanner = !hideUi;
+        _smsFallbackStatusMessage = null;
+        _activeClientSosId = null;
+        _activeResult = null;
+        _lastLocation = null;
+        _activeCreatedAt = null;
+        _nextChunkIndex = 1;
+        _audioState = const AudioEvidenceState();
+        _cancelSlideValue = 0.0;
+      });
+      if (!hideUi) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Resolved'),
+            backgroundColor: Color(0xFF1F6F3D),
+            duration: Duration(seconds: 3),
+          ),
+        );
+      }
+    } finally {
+      _isExplicitCloseInFlight = false;
     }
   }
 
@@ -1430,12 +1895,39 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       if (res.explicitlyClosed &&
           res.closedIncidentId != null &&
           res.closedIncidentId == activeRes.incidentId) {
-        await _handleExplicitClosedByServer();
+        bool hasUnsynced = false;
+        try {
+          hasUnsynced = await widget.offlineQueue.hasUnsyncedDuressForTarget(
+            incidentId: res.closedIncidentId,
+            localId: _activeClientSosId,
+            userId: widget.authSession.userId ??
+                widget.authSession.lastKnownUserId ??
+                widget.restoredSession?.userId,
+          );
+        } catch (_) {}
+        if (!hasUnsynced) {
+          if (!mounted ||
+              (_screenState != SosScreenState.active &&
+                  !_isFakeIdleStealth &&
+                  _activeResult == null)) {
+            return;
+          }
+          await _handleExplicitClosedByServer(
+            isDuressClosure: _isFakeIdleStealth,
+          );
+        }
         return;
       }
 
       if (!res.hasActiveIncident || _isFakeIdleStealth) {
         return;
+      }
+
+      if (res.lifecycleState != null) {
+        _updateConfirmedLifecycleStatus(
+          res.incidentId ?? activeRes.incidentId,
+          res.lifecycleState,
+        );
       }
 
       final req = res.resolveRequest;
@@ -1465,6 +1957,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pushResolveSub?.cancel();
+    _pushStatusSub?.cancel();
     _pushClosedSub?.cancel();
     _stopMyActivePoller();
     _countdownTimer?.cancel();
@@ -1519,10 +2012,13 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     _countdownTimer?.cancel();
     HapticFeedback.heavyImpact();
     widget.onEmergencyStateChanged?.call(true);
+    unawaited(EmergencyPlatformService.clearStudentStatusNotification());
 
     setState(() {
       _isFakeIdleStealth = false;
+      _confirmedLifecycleState = null;
       _showCancelledBanner = false;
+      _showResolvedBanner = false;
       _smsFallbackStatusMessage = null;
       _screenState = SosScreenState.countdown;
       _secondsRemaining = 5;
@@ -1679,6 +2175,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
             safeHavenName: result.nearestHaven?.name,
             safeHavenDistanceM: result.nearestHaven?.distanceM,
             status: 'ACTIVE',
+            serverLifecycleState: 'triggered',
           );
         } catch (_) {}
 
@@ -1689,8 +2186,19 @@ class _SosHomeScreenState extends State<SosHomeScreen>
           _lastLocation = loc;
           _activeClientSosId = clientSosId;
           _activeResult = result;
+          _confirmedLifecycleState = 'triggered';
+          _showResolvedBanner = false;
+          _showCancelledBanner = false;
           _screenState = SosScreenState.active;
         });
+
+        unawaited(
+          EmergencyPlatformService.syncStudentStatusNotification(
+            incidentId: result.incidentId,
+            lifecycleState: 'triggered',
+            statusMessage: 'Alert sent',
+          ),
+        );
 
         widget.onPrimaryLifecycleChanged?.call(
           isActive: true,
@@ -1784,6 +2292,8 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       _lastLocation = loc;
       _activeClientSosId = clientSosId;
       _activeResult = offlineResult;
+      _confirmedLifecycleState = null;
+      _showResolvedBanner = false;
       _screenState = SosScreenState.active;
     });
 
@@ -1975,6 +2485,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         );
       } catch (_) {}
       await EmergencyPlatformService.cancelResolveRequestNotification();
+      await EmergencyPlatformService.clearStudentStatusNotification();
       widget.onEmergencyStateChanged?.call(false);
       widget.onPrimaryLifecycleChanged?.call(
         isActive: false,
@@ -1985,7 +2496,9 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = false;
+        _confirmedLifecycleState = null;
         _showCancelledBanner = true;
+        _showResolvedBanner = false;
         _smsFallbackStatusMessage = null;
         _activeClientSosId = null;
         _activeResult = null;
@@ -2020,6 +2533,15 @@ class _SosHomeScreenState extends State<SosHomeScreen>
           } catch (_) {}
         }
       }
+      await EmergencyPlatformService.clearStudentStatusNotification();
+      await EmergencyPlatformService.cancelResolveRequestNotification();
+      try {
+        await widget.offlineQueue.updateActiveSosLifecycleState(
+          result.incidentId,
+          null,
+          forceClear: true,
+        );
+      } catch (_) {}
       final duressSnap = _buildCurrentPrimarySnapshot(
         isDuress: true,
         status: 'DURESS_ACTIVE',
@@ -2029,7 +2551,6 @@ class _SosHomeScreenState extends State<SosHomeScreen>
           await widget.offlineQueue.upsertActiveSosSession(duressSnap);
         } catch (_) {}
       }
-      await EmergencyPlatformService.cancelResolveRequestNotification();
       widget.onPrimaryLifecycleChanged?.call(
         isActive: true,
         isDuress: true,
@@ -2041,7 +2562,9 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = true;
+        _confirmedLifecycleState = null;
         _showCancelledBanner = true;
+        _showResolvedBanner = false;
         _cancelSlideValue = 0.0;
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2124,6 +2647,7 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       if (!(widget.hasActiveCovertSessions?.call() ?? false)) {
         await EmergencyPlatformService.stopForegroundService();
       }
+      await EmergencyPlatformService.clearStudentStatusNotification();
       try {
         await widget.offlineQueue.clearActiveSosSession(
           sessionKey: 'PRIMARY',
@@ -2140,7 +2664,9 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = false;
+        _confirmedLifecycleState = null;
         _showCancelledBanner = true;
+        _showResolvedBanner = false;
         _smsFallbackStatusMessage = null;
         _activeClientSosId = null;
         _activeResult = null;
@@ -2163,6 +2689,14 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     if (respondRes.isDuressStealth) {
       // Identical screen & snackbar to a real confirm while covert recording & Foreground Service continue.
       _stopMyActivePoller();
+      await EmergencyPlatformService.clearStudentStatusNotification();
+      try {
+        await widget.offlineQueue.updateActiveSosLifecycleState(
+          incidentId,
+          null,
+          forceClear: true,
+        );
+      } catch (_) {}
       final duressSnap = _buildCurrentPrimarySnapshot(
         isDuress: true,
         status: 'DURESS_ACTIVE',
@@ -2182,7 +2716,9 @@ class _SosHomeScreenState extends State<SosHomeScreen>
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = true;
+        _confirmedLifecycleState = null;
         _showCancelledBanner = true;
+        _showResolvedBanner = false;
         _cancelSlideValue = 0.0;
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2349,6 +2885,37 @@ class _SosHomeScreenState extends State<SosHomeScreen>
     );
   }
 
+  Widget _buildIdleStatusBanner({
+    required Key key,
+    required IconData icon,
+    required String text,
+  }) {
+    return Container(
+      key: key,
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF123524),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF2EA043)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, color: const Color(0xFF3FB950), size: 18),
+          const SizedBox(width: 8),
+          Text(
+            text,
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildIdleBody() {
     final Color pillColor = _isConnected == null
         ? Colors.grey.shade700
@@ -2460,28 +3027,17 @@ class _SosHomeScreenState extends State<SosHomeScreen>
         _buildOfflineQueueBanner(),
         if (_showCancelledBanner) ...[
           const SizedBox(height: 12),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: const Color(0xFF123524),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFF2EA043)),
-            ),
-            child: const Row(
-              children: [
-                Icon(Icons.check_circle_outline, color: Color(0xFF3FB950), size: 18),
-                SizedBox(width: 8),
-                Text(
-                  'Alert Cancelled — System Normal',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.white,
-                  ),
-                ),
-              ],
-            ),
+          _buildIdleStatusBanner(
+            key: const ValueKey('student_cancelled_banner'),
+            icon: Icons.check_circle_outline,
+            text: 'Alert Cancelled — System Normal',
+          ),
+        ] else if (_showResolvedBanner) ...[
+          const SizedBox(height: 12),
+          _buildIdleStatusBanner(
+            key: const ValueKey('student_resolved_banner'),
+            icon: Icons.verified_user_outlined,
+            text: 'Resolved',
           ),
         ],
         Expanded(
@@ -2736,6 +3292,46 @@ class _SosHomeScreenState extends State<SosHomeScreen>
                         ),
                       ],
                     ),
+                    if (!_isFakeIdleStealth) ...[
+                      Builder(
+                        builder: (_) {
+                          final confirmedStatusText =
+                              studentStatusMessageForLifecycle(
+                            _confirmedLifecycleState,
+                            incidentId: result.incidentId,
+                          );
+                          if (confirmedStatusText == null) {
+                            return const SizedBox.shrink();
+                          }
+                          return Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.info_outline,
+                                  size: 15,
+                                  color: Color(0xFF79C0FF),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    confirmedStatusText,
+                                    key: const ValueKey(
+                                      'student_confirmed_status_text',
+                                    ),
+                                    style: const TextStyle(
+                                      color: Color(0xFF79C0FF),
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                     if (_lastLocation != null) ...[
                       const SizedBox(height: 8),
                       Text(

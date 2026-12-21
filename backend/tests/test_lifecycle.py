@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import auth, db, fcm_service
+from backend import main as backend_main
 from backend.main import app
 
 
@@ -240,7 +241,11 @@ def test_full_lifecycle_handoff_to_another_campus_guard_and_event_log(monkeypatc
     assert my_json["explicitly_closed"] is False
     assert my_json["resolve_request"]["status"] == "pending"
     assert "resolve_requested_by" not in my_json
-    assert "lifecycle_state" not in my_json
+    assert my_json["lifecycle_state"] == "responding"
+    assert my_json["acknowledged_at"] is not None
+    assert my_json["responding_at"] is not None
+    assert "acknowledged_by" not in my_json
+    assert "responding_by" not in my_json
 
     # Student confirms with Real PIN -> closes incident
     confirm = client.post(
@@ -1133,3 +1138,767 @@ def test_student_push_for_resolve_request_duress_and_admin_close(monkeypatch):
     assert len(closed_pushes) == 1
     assert closed_pushes[0][0] == ["fid-stu-1"]
     assert closed_pushes[0][1]["incident_id"] == inc_duress
+
+
+def test_migration_008_and_schema_escalation_constraints():
+    mig = Path("backend/migrations/008_batch_b_status_escalation.sql").read_text(
+        encoding="utf-8"
+    )
+    schema = Path("backend/schema.sql").read_text(encoding="utf-8")
+
+    for src in (mig, schema):
+        assert "ack_deadline_at" in src
+        assert "unacked_escalated_at" in src
+        assert "idx_incidents_unacked_ack_deadline" in src
+        assert "'unacknowledged_timeout'" in src
+        assert "'ack_timeout_escalated'" in src
+
+    assert "GRANT USAGE ON SCHEMA public TO service_role;" in mig
+    assert "NOTIFY pgrst, 'reload schema';" in mig
+
+
+def test_student_status_pushes_and_my_active_lifecycle(monkeypatch):
+    _seed_campus_users()
+    stu_hdr = _headers(client, "STU_1", "stu-1-pass!")
+    grd1_hdr = _headers(client, "GRD_01", "grd-01-pass!")
+    adm_hdr = _headers(client, "ADM_01", "adm-01-pass!")
+
+    assert (
+        client.post(
+            "/api/v1/student/fcm-token",
+            json={"campus_reg_id": "STU_1", "fcm_token": "fid-stu-status", "role": "student"},
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+
+    status_pushes = []
+    closed_pushes = []
+    monkeypatch.setattr(
+        fcm_service,
+        "send_student_status_push",
+        lambda tokens, **kwargs: status_pushes.append((tokens, kwargs)) or len(tokens),
+    )
+    monkeypatch.setattr(
+        fcm_service,
+        "send_student_sos_closed_push",
+        lambda tokens, **kwargs: closed_pushes.append((tokens, kwargs)) or len(tokens),
+    )
+
+    # 1. Non-duress SOS: /my-active returns triggered -> acknowledged -> responding; pushes match server state
+    trig = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 26.78, "longitude": 80.99},
+        headers=stu_hdr,
+    )
+    assert trig.status_code == 201
+    inc_id = trig.json()["incident_id"]
+
+    active_1 = client.get("/api/v1/sos/my-active", headers=stu_hdr).json()
+    assert active_1["has_active_incident"] is True
+    assert active_1["lifecycle_state"] == "triggered"
+    assert status_pushes == []
+
+    assert client.post(f"/api/v1/sos/{inc_id}/acknowledge", headers=grd1_hdr).status_code == 200
+    assert len(status_pushes) == 1
+    assert status_pushes[0][0] == ["fid-stu-status"]
+    assert status_pushes[0][1]["lifecycle_state"] == "acknowledged"
+    assert status_pushes[0][1]["status_message"] == "Guard has seen your alert"
+
+    active_2 = client.get("/api/v1/sos/my-active", headers=stu_hdr).json()
+    assert active_2["lifecycle_state"] == "acknowledged"
+    assert active_2["acknowledged_at"] is not None
+
+    assert client.post(f"/api/v1/sos/{inc_id}/en-route", headers=grd1_hdr).status_code == 200
+    assert len(status_pushes) == 2
+    assert status_pushes[1][1]["lifecycle_state"] == "responding"
+    assert status_pushes[1][1]["status_message"] == "Guard is on the way"
+
+    active_3 = client.get("/api/v1/sos/my-active", headers=stu_hdr).json()
+    assert active_3["lifecycle_state"] == "responding"
+    assert active_3["responding_at"] is not None
+
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/admin-close",
+            json={"reason": "Guard escorted student to dorm"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    assert len(closed_pushes) == 1
+    assert closed_pushes[0][1]["is_duress"] is False
+    assert closed_pushes[0][1]["closed_reason"] == "Guard escorted student to dorm"
+
+    # 2. Duress incident: student MUST receive ZERO status pushes on ack/en-route, and is_duress=True on admin close
+    status_pushes.clear()
+    closed_pushes.clear()
+    duress_inc = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 26.78, "longitude": 80.99},
+        headers=stu_hdr,
+    ).json()["incident_id"]
+    assert (
+        client.post(
+            f"/api/v1/sos/{duress_inc}/cancel",
+            json={"pin": "7395"},
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/v1/sos/{duress_inc}/acknowledge", headers=grd1_hdr).status_code == 200
+    assert client.post(f"/api/v1/sos/{duress_inc}/en-route", headers=grd1_hdr).status_code == 200
+    assert status_pushes == []
+
+    duress_poll = client.get("/api/v1/sos/my-active", headers=stu_hdr).json()
+    assert duress_poll["has_active_incident"] is False
+
+    assert (
+        client.post(
+            f"/api/v1/sos/{duress_inc}/admin-close",
+            json={"reason": "Admin verified duress resolution"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    assert len(closed_pushes) == 1
+    assert closed_pushes[0][1]["is_duress"] is True
+
+
+def test_unacknowledged_sos_auto_escalation_and_non_blocking_resolve(monkeypatch):
+    _seed_campus_users()
+    stu_hdr = _headers(client, "STU_1", "stu-1-pass!")
+    grd1_hdr = _headers(client, "GRD_01", "grd-01-pass!")
+    grd2_hdr = _headers(client, "GRD_02", "grd-02-pass!")
+    grd_other_hdr = _headers(client, "GRD_OTHER", "grd-other-pass!")
+    adm_hdr = _headers(client, "ADM_01", "adm-01-pass!")
+
+    assert (
+        client.post(
+            "/api/v1/users/fcm-token",
+            json={"fcm_token": "tok-grd-1"},
+            headers=grd1_hdr,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/users/fcm-token",
+            json={"fcm_token": "tok-grd-2"},
+            headers=grd2_hdr,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/users/fcm-token",
+            json={"fcm_token": "tok-grd-other"},
+            headers=grd_other_hdr,
+        ).status_code
+        == 200
+    )
+
+    review_pushes = []
+    monkeypatch.setattr(
+        fcm_service,
+        "send_needs_admin_review_push",
+        lambda tokens, **kwargs: review_pushes.append((list(tokens), kwargs)) or len(tokens),
+    )
+
+    monkeypatch.setenv("SOS_ACK_TIMEOUT_SECONDS", "15")
+    trig = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 26.78, "longitude": 80.99},
+        headers=stu_hdr,
+    )
+    assert trig.status_code == 201
+    inc_id = trig.json()["incident_id"]
+
+    # Before deadline: no escalation
+    assert (
+        backend_main._process_unacknowledged_escalations(
+            now_iso="2020-01-01T00:00:00+00:00"
+        )
+        == []
+    )
+    assert review_pushes == []
+
+    # After deadline (simulates backend restart / scheduler sweep): fires ONCE and never closes
+    escalated_once = backend_main._process_unacknowledged_escalations(
+        now_iso="2099-01-01T00:00:00+00:00"
+    )
+    assert len(escalated_once) == 1
+    assert escalated_once[0]["incident_id"] == inc_id
+    assert escalated_once[0]["status"] == "ACTIVE"
+    assert escalated_once[0]["lifecycle_state"] == "triggered"
+    assert escalated_once[0]["needs_admin_review"] is True
+    assert escalated_once[0]["needs_admin_review_reason"] == "unacknowledged_timeout"
+    assert escalated_once[0]["unacked_escalated_at"] is not None
+
+    assert len(review_pushes) == 1
+    sent_tokens, push_kwargs = review_pushes[0]
+    assert set(sent_tokens) == {"tok-grd-1", "tok-grd-2"}
+    assert "tok-grd-other" not in sent_tokens
+    assert push_kwargs["reason"] == "unacknowledged_timeout"
+    assert "is_duress" not in push_kwargs
+
+    # Second sweep MUST NOT fire again
+    assert (
+        backend_main._process_unacknowledged_escalations(
+            now_iso="2099-01-01T00:05:00+00:00"
+        )
+        == []
+    )
+    assert len(review_pushes) == 1
+
+    # Audit log has 'ack_timeout_escalated' by system
+    events = db.get_incident_events(inc_id)
+    assert any(
+        e["event_type"] == "ack_timeout_escalated" and e["actor_role"] == "system"
+        for e in events
+    )
+
+    # Change #3: unacknowledged_timeout MUST NOT block guard Acknowledge -> En route -> Request Resolve!
+    assert client.post(f"/api/v1/sos/{inc_id}/acknowledge", headers=grd1_hdr).status_code == 200
+    assert client.post(f"/api/v1/sos/{inc_id}/en-route", headers=grd1_hdr).status_code == 200
+    rr = client.post(
+        f"/api/v1/sos/{inc_id}/resolve-request",
+        json={"outcome": "handled", "note": "Reached student after timeout alert"},
+        headers=grd1_hdr,
+    )
+    assert rr.status_code == 200, rr.text
+    assert rr.json()["resolve_request_status"] == "pending"
+
+    # Rejecting by student sets blocking reason 'rejected_by_student' -> Request Resolve stays 409 blocked
+    rej = client.post(
+        f"/api/v1/sos/{inc_id}/resolve-request/respond",
+        json={"decision": "reject"},
+        headers=stu_hdr,
+    )
+    assert rej.status_code == 200
+    rr_blocked = client.post(
+        f"/api/v1/sos/{inc_id}/resolve-request",
+        json={"outcome": "handled", "note": "Retry should block"},
+        headers=grd2_hdr,
+    )
+    assert rr_blocked.status_code == 409
+    assert rr_blocked.json()["conflict_reason"] == "needs_admin_review"
+
+    # Duress unacknowledged SOS escalation must NOT leak is_duress in guard notification
+    review_pushes.clear()
+    duress_unacked = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 26.78, "longitude": 80.99, "is_duress": True},
+        headers=stu_hdr,
+    ).json()["incident_id"]
+    escalated_duress = backend_main._process_unacknowledged_escalations(
+        now_iso="2099-01-01T01:00:00+00:00"
+    )
+    assert any(i["incident_id"] == duress_unacked for i in escalated_duress)
+    assert len(review_pushes) == 1
+    assert "is_duress" not in review_pushes[0][1]
+
+
+def test_student_fcm_status_and_closed_payload_formatting(monkeypatch):
+    sent_payloads = []
+    monkeypatch.setattr(
+        fcm_service,
+        "_send_multicast_data",
+        lambda tokens, payload, **kw: sent_payloads.append((list(tokens), dict(payload))) or len(tokens),
+    )
+    fcm_service.send_student_status_push(
+        ["fid-1"],
+        incident_id="INC_X",
+        student_id="STU_1",
+        lifecycle_state="acknowledged",
+        status_message="Guard has seen your alert",
+    )
+    fcm_service.send_student_sos_closed_push(
+        ["fid-1"],
+        incident_id="INC_X",
+        student_id="STU_1",
+        is_duress=False,
+    )
+    fcm_service.send_student_sos_closed_push(
+        ["fid-1"],
+        incident_id="INC_X",
+        student_id="STU_1",
+        is_duress=True,
+    )
+    assert sent_payloads[0][1]["type"] == "ASAP_STUDENT_STATUS"
+    assert sent_payloads[0][1]["status_message"] == "Guard has seen your alert"
+    assert sent_payloads[1][1]["type"] == "ASAP_SOS_CLOSED"
+    assert sent_payloads[1][1]["is_duress"] == "false"
+    assert sent_payloads[1][1]["status_message"] == "Resolved"
+    assert sent_payloads[2][1]["is_duress"] == "true"
+    assert sent_payloads[2][1]["status_message"] == ""
+
+
+def test_migration_008_late_offline_duress_schema():
+    mig = Path("backend/migrations/008_batch_b_status_escalation.sql").read_text(
+        encoding="utf-8"
+    )
+    schema = Path("backend/schema.sql").read_text(encoding="utf-8")
+
+    for src in (mig, schema):
+        assert "duress_masked_guard_ids" in src
+        assert "late_duress_reopened_at" in src
+        assert "'late_offline_duress'" in src
+
+
+def test_late_offline_duress_cancel_reopens_hides_involved_guards_and_is_idempotent(
+    monkeypatch,
+):
+    import hmac
+
+    _seed_campus_users()
+    _create_user("GRD_03", "guard", "grd-03-pass!")
+    _create_user("GRD_04", "guard", "grd-04-pass!")
+
+    stu_hdr = _headers(client, "STU_1", "stu-1-pass!")
+    grd1_hdr = _headers(client, "GRD_01", "grd-01-pass!")
+    grd2_hdr = _headers(client, "GRD_02", "grd-02-pass!")
+    grd3_hdr = _headers(client, "GRD_03", "grd-03-pass!")
+    grd4_hdr = _headers(client, "GRD_04", "grd-04-pass!")
+    grd_other_hdr = _headers(client, "GRD_OTHER", "grd-other-pass!")
+    adm_hdr = _headers(client, "ADM_01", "adm-01-pass!")
+
+    for token, hdr in (
+        ("tok-g1", grd1_hdr),
+        ("tok-g2", grd2_hdr),
+        ("tok-g3", grd3_hdr),
+        ("tok-g4", grd4_hdr),
+        ("tok-other", grd_other_hdr),
+    ):
+        assert (
+            client.post(
+                "/api/v1/users/fcm-token",
+                json={"fcm_token": token},
+                headers=hdr,
+            ).status_code
+            == 200
+        )
+
+    duress_pushes = []
+    update_pushes = []
+    cancelled_pushes = []
+    monkeypatch.setattr(
+        fcm_service,
+        "send_duress_escalated_push",
+        lambda tokens, **kw: duress_pushes.append((list(tokens), kw)) or len(tokens),
+    )
+    monkeypatch.setattr(
+        fcm_service,
+        "send_incident_update_push",
+        lambda tokens, **kw: update_pushes.append((list(tokens), kw)) or len(tokens),
+    )
+    monkeypatch.setattr(
+        fcm_service,
+        "send_sos_cancelled_push",
+        lambda tokens, **kw: cancelled_pushes.append((list(tokens), kw)) or len(tokens),
+    )
+
+    import json
+
+    assert (
+        client.post(
+            "/api/v1/auth/verify-pin",
+            json={"pin": "4821"},
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/verify-pin",
+            json={"pin": "7395"},
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+    user_rec = db.get_user_by_reg_id("STU_1")
+    assert user_rec is not None and user_rec.get("offline_pin_bundle")
+    bundle = json.loads(user_rec["offline_pin_bundle"])
+    cap_nonce = bundle["cap_nonce"]
+    duress_cap = hmac.new(
+        auth.get_jwt_secret().encode("utf-8"),
+        f"asap:offline_cap:duress:STU_1:{cap_nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    real_cap = hmac.new(
+        auth.get_jwt_secret().encode("utf-8"),
+        f"asap:offline_cap:real:STU_1:{cap_nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+    trig = client.post(
+        "/api/v1/sos/trigger",
+        json={
+            "client_sos_id": "OFFLINE_LATE_C1",
+            "latitude": 26.78,
+            "longitude": 80.99,
+        },
+        headers=stu_hdr,
+    )
+    assert trig.status_code == 201
+    inc_id = trig.json()["incident_id"]
+
+    # GRD_01 acknowledges, GRD_02 goes en route, GRD_03 requests resolve, ADM_01 closes FIRST
+    assert client.post(f"/api/v1/sos/{inc_id}/acknowledge", headers=grd1_hdr).status_code == 200
+    assert client.post(f"/api/v1/sos/{inc_id}/en-route", headers=grd2_hdr).status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/resolve-request",
+            json={"outcome": "handled", "note": "Guard checked area"},
+            headers=grd3_hdr,
+        ).status_code
+        == 200
+    )
+
+    clip_before = b"BEFORE_CLOSE_AUDIO"
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/audio",
+            files={"file": ("c1.m4a", io.BytesIO(clip_before), "audio/mp4")},
+            data={
+                "chunk_index": 1,
+                "sha256_hash": hashlib.sha256(clip_before).hexdigest(),
+                "recorded_at": "2026-12-21T10:00:30Z",
+            },
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/admin-close",
+            json={"reason": "Closed before student offline duress arrived"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    assert client.get("/api/v1/sos/active", headers=adm_hdr).json() == []
+    duress_pushes.clear()
+    update_pushes.clear()
+    cancelled_pushes.clear()
+
+    # Rule 5: A valid REAL PIN synced late MUST NEVER reopen anything
+    r_nonce = "real-late-nonce-1"
+    r_ts = "2026-12-21T10:01:00Z"
+    r_sig = hmac.new(
+        real_cap,
+        f"STU_1|OFFLINE_LATE_C1|STOP_ALL|{r_nonce}|{r_ts}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    late_real = client.post(
+        "/api/v1/sos/cancel-by-client",
+        json={
+            "client_sos_id": "OFFLINE_LATE_C1",
+            "offline_proof": {
+                "target_id": "OFFLINE_LATE_C1",
+                "action": "STOP_ALL",
+                "nonce": r_nonce,
+                "issued_at": r_ts,
+                "signature": r_sig,
+            },
+        },
+        headers=stu_hdr,
+    )
+    assert late_real.status_code == 200
+    assert late_real.json()["action"] == "STOP_ALL"
+    assert late_real.json()["status"] == "RESOLVED"
+    assert client.get("/api/v1/sos/active", headers=adm_hdr).json() == []
+    assert duress_pushes == []
+
+    # Rule 1 & 2: Late offline duress cancel via cancel-by-client reopens as DURESS_ACTIVE!
+    d_nonce = "duress-late-nonce-1"
+    d_ts = "2026-12-21T10:02:00Z"
+    d_sig = hmac.new(
+        duress_cap,
+        f"STU_1|OFFLINE_LATE_C1|FAKE_CANCEL_CONTINUE_SILENTLY|{d_nonce}|{d_ts}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    late_duress = client.post(
+        "/api/v1/sos/cancel-by-client",
+        json={
+            "client_sos_id": "OFFLINE_LATE_C1",
+            "offline_proof": {
+                "target_id": "OFFLINE_LATE_C1",
+                "action": "FAKE_CANCEL_CONTINUE_SILENTLY",
+                "nonce": d_nonce,
+                "issued_at": d_ts,
+                "signature": d_sig,
+            },
+        },
+        headers=stu_hdr,
+    )
+    assert late_duress.status_code == 200
+    assert late_duress.json()["action"] == "FAKE_CANCEL_CONTINUE_SILENTLY"
+    assert late_duress.json()["status"] == "ACTIVE"
+
+    # Admin sees DURESS_ACTIVE + needs_admin_review = True ("late_offline_duress")
+    adm_list = client.get("/api/v1/sos/active", headers=adm_hdr).json()
+    assert len(adm_list) == 1
+    assert adm_list[0]["incident_id"] == inc_id
+    assert adm_list[0]["status"] == "DURESS_ACTIVE"
+    assert adm_list[0]["is_duress"] is True
+    assert adm_list[0]["needs_admin_review"] is True
+    assert adm_list[0]["needs_admin_review_reason"] == "late_offline_duress"
+
+    # Only GRD_04 (uninvolved guard on same campus) receives ASAP_DURESS_ALERT push;
+    # GRD_01, GRD_02, GRD_03 and GRD_OTHER must NOT receive pushes
+    assert len(duress_pushes) == 1
+    assert duress_pushes[0][0] == ["tok-g4"]
+    assert duress_pushes[0][1]["needs_admin_review_reason"] == "late_offline_duress"
+    assert set(duress_pushes[0][1]["excluded_guard_ids"]) == {
+        "GRD_01",
+        "GRD_02",
+        "GRD_03",
+    }
+
+    # GRD_04 sees reopened DURESS_ACTIVE incident in list; GRD_01/02/03 see [] and get 409 closed
+    g4_list = client.get("/api/v1/sos/active", headers=grd4_hdr).json()
+    assert len(g4_list) == 1 and g4_list[0]["incident_id"] == inc_id
+    for hidden_hdr in (grd1_hdr, grd2_hdr, grd3_hdr):
+        assert client.get("/api/v1/sos/active", headers=hidden_hdr).json() == []
+        for path in ("acknowledge", "en-route", "resolve-request"):
+            kw = (
+                {"json": {"outcome": "handled", "note": "x"}}
+                if path == "resolve-request"
+                else {}
+            )
+            resp = client.post(f"/api/v1/sos/{inc_id}/{path}", headers=hidden_hdr, **kw)
+            assert resp.status_code == 409
+            assert resp.json()["conflict_reason"] == "already_resolved"
+
+    # Covert audio uploads continue and appear to Admin/GRD_04 while hidden from GRD_01/02/03
+    clip_after = b"COVERT_AFTER_REOPEN_AUDIO"
+    aud2 = client.post(
+        f"/api/v1/sos/{inc_id}/audio",
+        files={"file": ("c2.m4a", io.BytesIO(clip_after), "audio/mp4")},
+        data={
+            "chunk_index": 2,
+            "sha256_hash": hashlib.sha256(clip_after).hexdigest(),
+            "recorded_at": "2099-01-01T00:05:00Z",
+        },
+        headers=stu_hdr,
+    )
+    assert aud2.status_code == 200
+    assert aud2.json()["incident_closed"] is False
+
+    # Student /my-active shows nothing for DURESS_ACTIVE
+    my_active = client.get(f"/api/v1/sos/my-active?incident_id={inc_id}", headers=stu_hdr).json()
+    assert my_active["has_active_incident"] is False
+    assert my_active["explicitly_closed"] is False
+
+    # Rule 4a: Repeated late duress sync MUST NOT alert twice
+    duress_pushes.clear()
+    retry_duress = client.post(
+        f"/api/v1/sos/{inc_id}/cancel",
+        json={
+            "offline_proof": {
+                "target_id": inc_id,
+                "action": "FAKE_CANCEL_CONTINUE_SILENTLY",
+                "nonce": "duress-repeat-nonce",
+                "issued_at": d_ts,
+                "signature": hmac.new(
+                    duress_cap,
+                    f"STU_1|{inc_id}|FAKE_CANCEL_CONTINUE_SILENTLY|duress-repeat-nonce|{d_ts}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest(),
+            },
+        },
+        headers=stu_hdr,
+    )
+    assert retry_duress.status_code == 200
+    assert retry_duress.json()["action"] == "FAKE_CANCEL_CONTINUE_SILENTLY"
+    assert duress_pushes == []
+
+    # Rule 4b: Admin closes reopened duress incident -> stays closed even on another duress sync
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/admin-close",
+            json={"reason": "Verified student safety after late offline duress"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    # Hidden guards were NOT sent ASAP_SOS_CANCELLED on admin close; uninvolved GRD_04 gets closure
+    assert len(cancelled_pushes) == 1
+    assert cancelled_pushes[0][0] == ["tok-g4"]
+
+    duress_pushes.clear()
+    after_admin_retry = client.post(
+        f"/api/v1/sos/{inc_id}/cancel",
+        json={"pin": "7395"},
+        headers=stu_hdr,
+    )
+    assert after_admin_retry.status_code == 200
+    assert after_admin_retry.json()["action"] == "FAKE_CANCEL_CONTINUE_SILENTLY"
+    assert duress_pushes == []
+    assert client.get("/api/v1/sos/active", headers=adm_hdr).json() == []
+
+
+def test_late_offline_duress_resolve_confirm_and_legacy_guard_resolved_hiding(
+    monkeypatch,
+):
+    import hmac
+    import json
+
+    _seed_campus_users()
+    _create_user("GRD_03", "guard", "grd-03-pass!")
+    stu_hdr = _headers(client, "STU_1", "stu-1-pass!")
+    grd1_hdr = _headers(client, "GRD_01", "grd-01-pass!")
+    grd2_hdr = _headers(client, "GRD_02", "grd-02-pass!")
+    grd3_hdr = _headers(client, "GRD_03", "grd-03-pass!")
+    adm_hdr = _headers(client, "ADM_01", "adm-01-pass!")
+
+    for token, hdr in (("tok-g1", grd1_hdr), ("tok-g2", grd2_hdr), ("tok-g3", grd3_hdr)):
+        assert client.post("/api/v1/users/fcm-token", json={"fcm_token": token}, headers=hdr).status_code == 200
+
+    duress_pushes = []
+    update_pushes = []
+    monkeypatch.setattr(
+        fcm_service,
+        "send_duress_escalated_push",
+        lambda tokens, **kw: duress_pushes.append((list(tokens), kw)) or len(tokens),
+    )
+    monkeypatch.setattr(
+        fcm_service,
+        "send_incident_update_push",
+        lambda tokens, **kw: update_pushes.append((list(tokens), kw)) or len(tokens),
+    )
+
+    assert (
+        client.post(
+            "/api/v1/auth/verify-pin",
+            json={"pin": "4821"},
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/verify-pin",
+            json={"pin": "7395"},
+            headers=stu_hdr,
+        ).status_code
+        == 200
+    )
+    user_rec = db.get_user_by_reg_id("STU_1")
+    assert user_rec is not None and user_rec.get("offline_pin_bundle")
+    cap_nonce = json.loads(user_rec["offline_pin_bundle"])["cap_nonce"]
+    duress_cap = hmac.new(
+        auth.get_jwt_secret().encode("utf-8"),
+        f"asap:offline_cap:duress:STU_1:{cap_nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+    inc_id = client.post(
+        "/api/v1/sos/trigger",
+        json={"latitude": 26.78, "longitude": 80.99},
+        headers=stu_hdr,
+    ).json()["incident_id"]
+
+    # Simulate legacy guard-resolved state where GRD_01 resolved it without admin_close
+    assert client.post(f"/api/v1/sos/{inc_id}/acknowledge", headers=grd1_hdr).status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/resolve-request",
+            json={"outcome": "handled", "note": "Guard checked student"},
+            headers=grd1_hdr,
+        ).status_code
+        == 200
+    )
+    # Also simulate GRD_03 as historical guard resolver + closed via admin_close on inc_id
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/admin-close",
+            json={"reason": "Admin closed after timeout"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    with db._local_lifecycle_lock:
+        db.local_incidents_db[inc_id]["resolved_by"] = "GRD_03"
+        db.local_incidents_db[inc_id]["admin_closed_by"] = None
+
+    # Rule 5: Real PIN synced late via resolve-request/respond stays RESOLVED
+    late_real = client.post(
+        f"/api/v1/sos/{inc_id}/resolve-request/respond",
+        json={"decision": "confirm", "pin": "4821"},
+        headers=stu_hdr,
+    )
+    assert late_real.status_code == 200
+    assert late_real.json()["action"] == "STOP_ALL"
+    assert late_real.json()["status"] == "RESOLVED"
+    assert client.get("/api/v1/sos/active", headers=adm_hdr).json() == []
+
+    # Rule 1 & 2: Late offline duress via resolve-request/respond reopens, hides GRD_01 & GRD_03, alerts ONLY GRD_02!
+    duress_pushes.clear()
+    update_pushes.clear()
+    nonce = "res-late-dur-1"
+    ts = "2026-12-21T10:05:00Z"
+    sig = hmac.new(
+        duress_cap,
+        f"STU_1|{inc_id}|FAKE_CANCEL_CONTINUE_SILENTLY|{nonce}|{ts}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    late_duress_res = client.post(
+        f"/api/v1/sos/{inc_id}/resolve-request/respond",
+        json={
+            "decision": "confirm",
+            "offline_proof": {
+                "target_id": inc_id,
+                "action": "FAKE_CANCEL_CONTINUE_SILENTLY",
+                "nonce": nonce,
+                "issued_at": ts,
+                "signature": sig,
+            },
+        },
+        headers=stu_hdr,
+    )
+    assert late_duress_res.status_code == 200
+    assert late_duress_res.json()["action"] == "FAKE_CANCEL_CONTINUE_SILENTLY"
+
+    assert len(duress_pushes) == 1
+    assert duress_pushes[0][0] == ["tok-g2"]
+    assert client.get("/api/v1/sos/active", headers=grd1_hdr).json() == []
+    assert client.get("/api/v1/sos/active", headers=grd3_hdr).json() == []
+    assert len(client.get("/api/v1/sos/active", headers=grd2_hdr).json()) == 1
+    assert len(client.get("/api/v1/sos/active", headers=adm_hdr).json()) == 1
+
+    # When GRD_02 marks en-route, hidden guards GRD_01 & GRD_03 STILL receive ZERO pushes!
+    assert client.post(f"/api/v1/sos/{inc_id}/en-route", headers=grd2_hdr).status_code == 200
+    assert len(update_pushes) == 1
+    assert update_pushes[0][0] == ["tok-g2"]
+
+    # Repeated confirm duress -> zero second push
+    duress_pushes.clear()
+    client.post(
+        f"/api/v1/sos/{inc_id}/resolve-request/respond",
+        json={"decision": "confirm", "pin": "7395"},
+        headers=stu_hdr,
+    )
+    assert duress_pushes == []
+
+    # Admin closes reopened duress -> later duress resolve confirm stays closed
+    assert (
+        client.post(
+            f"/api/v1/sos/{inc_id}/admin-close",
+            json={"reason": "Final close after late duress confirm"},
+            headers=adm_hdr,
+        ).status_code
+        == 200
+    )
+    duress_pushes.clear()
+    after_close_confirm = client.post(
+        f"/api/v1/sos/{inc_id}/resolve-request/respond",
+        json={"decision": "confirm", "pin": "7395"},
+        headers=stu_hdr,
+    )
+    assert after_close_confirm.status_code == 200
+    assert after_close_confirm.json()["action"] == "FAKE_CANCEL_CONTINUE_SILENTLY"
+    assert duress_pushes == []
+    assert client.get("/api/v1/sos/active", headers=adm_hdr).json() == []

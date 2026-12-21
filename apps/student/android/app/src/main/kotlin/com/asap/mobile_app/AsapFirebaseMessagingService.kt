@@ -8,7 +8,8 @@ class AsapFirebaseMessagingService : FlutterFirebaseMessagingService() {
 
     companion object {
         var onResolveRequestListener: ((Map<String, String>) -> Unit)? = null
-        var onSosClosedListener: ((String) -> Unit)? = null
+        var onStatusUpdatedListener: ((Map<String, String>) -> Unit)? = null
+        var onSosClosedListener: ((String, Boolean) -> Unit)? = null
     }
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
@@ -82,17 +83,68 @@ class AsapFirebaseMessagingService : FlutterFirebaseMessagingService() {
                 onResolveRequestListener?.invoke(payload)
             }
 
+            "ASAP_STUDENT_STATUS" -> {
+                val lifecycleState = data["lifecycle_state"]?.trim().orEmpty()
+                val statusMessage = data["status_message"]?.trim().orEmpty()
+                val timestamp = data["timestamp"]?.trim().orEmpty()
+                val recorded = AsapStudentState.recordStudentStatus(
+                    applicationContext,
+                    incidentId = incidentId,
+                    lifecycleState = lifecycleState,
+                    statusMessage = statusMessage,
+                )
+                if (recorded) {
+                    val payload = mapOf(
+                        "incident_id" to incidentId,
+                        "lifecycle_state" to lifecycleState,
+                        "status_message" to (AsapStudentState.statusMessageForLifecycle(lifecycleState, statusMessage) ?: statusMessage),
+                        "timestamp" to timestamp,
+                    )
+                    onStatusUpdatedListener?.invoke(payload)
+                }
+            }
+
             "ASAP_SOS_CLOSED" -> {
-                Log.i("AsapFirebaseMsg", "Received silent ASAP_SOS_CLOSED for $incidentId")
+                val prePolicy = AsapStudentState.readPolicy(applicationContext)
+                val isBlockedByUnsyncedDuress = prePolicy.hasUnsyncedDuress && (
+                    incidentId.isEmpty() ||
+                        prePolicy.unsyncedDuressIds.contains(incidentId) ||
+                        (prePolicy.activeIncidentId.isNotEmpty() &&
+                            prePolicy.unsyncedDuressIds.contains(prePolicy.activeIncidentId)) ||
+                        prePolicy.covertIncidentIds.any { prePolicy.unsyncedDuressIds.contains(it) }
+                    )
+                if (isBlockedByUnsyncedDuress) {
+                    Log.i(
+                        "AsapFirebaseMsg",
+                        "Deferred ASAP_SOS_CLOSED for $incidentId while offline duress proof is queued",
+                    )
+                    AsapStudentState.clearStudentStatusAndNotification(applicationContext)
+                    return
+                }
+                val payloadDuress = data["is_duress"]?.trim()?.lowercase() == "true"
+                val isPrimaryNonDuress =
+                    !payloadDuress &&
+                        prePolicy.loggedIn &&
+                        prePolicy.activeSos &&
+                        !prePolicy.stealthDuress &&
+                        !prePolicy.covertIncidentIds.contains(incidentId) &&
+                        (prePolicy.activeIncidentId.isEmpty() || prePolicy.activeIncidentId == incidentId)
+
+                Log.i("AsapFirebaseMsg", "Received ASAP_SOS_CLOSED for $incidentId")
                 AsapStudentState.markClosedIncident(applicationContext, incidentId)
                 val remaining = AsapStudentState.readPolicy(applicationContext)
                 if (!remaining.pendingResolveConfirm) {
                     AsapStudentState.cancelResolveRequestNotification(applicationContext)
                 }
+                if (isPrimaryNonDuress) {
+                    AsapStudentState.recordClosedByServer(applicationContext, incidentId)
+                } else {
+                    AsapStudentState.clearStudentStatusAndNotification(applicationContext)
+                }
                 if (!remaining.activeSos && !remaining.covertActive) {
                     AsapForegroundService.stop(applicationContext)
                 }
-                onSosClosedListener?.invoke(incidentId)
+                onSosClosedListener?.invoke(incidentId, payloadDuress || prePolicy.stealthDuress)
             }
         }
     }

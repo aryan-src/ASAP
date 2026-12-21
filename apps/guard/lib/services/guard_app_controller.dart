@@ -399,13 +399,18 @@ class GuardAppController extends ChangeNotifier {
     if (push.isNeedsAdminReviewAlert) {
       if (push.shouldAlertGuard(session.userId) &&
           _alertedReviewIds.add(push.incidentId)) {
-        final reasonText = push.needsAdminReviewReason == 'timeout'
-            ? 'Confirmation timed out'
-            : 'Student still needs help';
+        final reasonText = switch (push.needsAdminReviewReason) {
+          'timeout' => 'Confirmation timed out',
+          'unacknowledged_timeout' => 'No guard acknowledged within timeout',
+          _ => 'Student still needs help',
+        };
+        final suffix = push.needsAdminReviewReason == 'unacknowledged_timeout'
+            ? 'Acknowledge immediately or await admin review'
+            : 'Other guards alerted; admin closure required';
         _activeBanner = GuardAlertBanner(
           incidentId: push.incidentId,
           title: 'NEEDS ADMIN REVIEW: ${push.studentId}',
-          body: '$reasonText — Other guards alerted; admin closure required',
+          body: '$reasonText — $suffix',
           isDuress: false,
         );
         _lifecycleNoticeMessage =
@@ -436,14 +441,19 @@ class GuardAppController extends ChangeNotifier {
     if (push.isDuressAlert) {
       if (push.shouldAlertGuard(session.userId) &&
           _alertedDuressIds.add(push.incidentId)) {
+        final bool isLateOfflineDuress =
+            push.needsAdminReviewReason == 'late_offline_duress';
         _activeBanner = GuardAlertBanner(
           incidentId: push.incidentId,
           title: 'DURESS ALERT: ${push.studentId}',
-          body: 'Covert duress PIN entered — Only an admin can close',
+          body: isLateOfflineDuress
+              ? 'Late offline duress PIN synced — Admin review & closure required'
+              : 'Covert duress PIN entered — Only an admin can close',
           isDuress: true,
         );
-        _lifecycleNoticeMessage =
-            'Duress alert on ${push.incidentId} — Admin closure required';
+        _lifecycleNoticeMessage = isLateOfflineDuress
+            ? 'Late offline duress on ${push.incidentId} — Admin closure required'
+            : 'Duress alert on ${push.incidentId} — Admin closure required';
         unawaited(
           fcmService.notifyUrgentAlert(
             GuardPushAlert(
@@ -615,13 +625,19 @@ class GuardAppController extends ChangeNotifier {
           !isRequester &&
           _alertedReviewIds.add(inc.incidentId) &&
           _pollerBaselineDone) {
-        final reasonText = inc.needsAdminReviewReason == 'timeout'
-            ? 'Confirmation timed out'
-            : 'Student still needs help';
+        final reasonText = switch (inc.needsAdminReviewReason) {
+          'timeout' => 'Confirmation timed out',
+          'unacknowledged_timeout' => 'No guard acknowledged within timeout',
+          'late_offline_duress' => 'Late offline duress PIN synced',
+          _ => 'Student still needs help',
+        };
+        final suffix = inc.needsAdminReviewReason == 'unacknowledged_timeout'
+            ? 'Acknowledge immediately'
+            : 'Admin closure required';
         _activeBanner = GuardAlertBanner(
           incidentId: inc.incidentId,
           title: 'NEEDS ADMIN REVIEW: ${inc.userId}',
-          body: '$reasonText — Admin closure required',
+          body: '$reasonText — $suffix',
           isDuress: inc.isDuress,
         );
       } else if (inc.needsAdminReview && !_pollerBaselineDone) {
@@ -629,16 +645,19 @@ class GuardAppController extends ChangeNotifier {
       }
 
       final prevInc = prevById[inc.incidentId];
-      if (prevInc != null &&
-          !prevInc.isDuress &&
+      if ((prevInc == null || !prevInc.isDuress) &&
           inc.isDuress &&
           !isRequester &&
           _alertedDuressIds.add(inc.incidentId) &&
-          _pollerBaselineDone) {
+          _pollerBaselineDone &&
+          (prevInc != null ||
+              inc.needsAdminReviewReason == 'late_offline_duress')) {
         _activeBanner = GuardAlertBanner(
           incidentId: inc.incidentId,
           title: 'DURESS ALERT: ${inc.userId}',
-          body: 'Covert duress active — Only an admin can close',
+          body: inc.needsAdminReviewReason == 'late_offline_duress'
+              ? 'Late offline duress PIN synced — Admin closure required'
+              : 'Covert duress active — Only an admin can close',
           isDuress: true,
         );
       } else if (inc.isDuress && !_pollerBaselineDone) {

@@ -75,14 +75,55 @@ class StudentPushResolveEvent {
   }
 }
 
+class StudentPushStatusEvent {
+  final String incidentId;
+  final String lifecycleState;
+  final String statusMessage;
+  final String? timestamp;
+
+  const StudentPushStatusEvent({
+    required this.incidentId,
+    required this.lifecycleState,
+    required this.statusMessage,
+    this.timestamp,
+  });
+
+  static StudentPushStatusEvent? tryParse(Map<String, dynamic> data) {
+    if (data['type']?.toString() != 'ASAP_STUDENT_STATUS') {
+      return null;
+    }
+    final incidentId = data['incident_id']?.toString().trim() ?? '';
+    final lifecycle =
+        data['lifecycle_state']?.toString().trim().toLowerCase() ?? '';
+    if (incidentId.isEmpty || lifecycle.isEmpty) {
+      return null;
+    }
+    final msg = studentStatusMessageForLifecycle(
+          lifecycle,
+          incidentId: incidentId,
+        ) ??
+        (data['status_message']?.toString().trim() ?? '');
+    if (msg.isEmpty) return null;
+    final ts = data['timestamp']?.toString().trim();
+    return StudentPushStatusEvent(
+      incidentId: incidentId,
+      lifecycleState: lifecycle,
+      statusMessage: msg,
+      timestamp: (ts == null || ts.isEmpty) ? null : ts,
+    );
+  }
+}
+
 class StudentPushClosedEvent {
   final String incidentId;
   final String? closedReason;
+  final bool isDuress;
   final String? timestamp;
 
   const StudentPushClosedEvent({
     required this.incidentId,
     this.closedReason,
+    this.isDuress = false,
     this.timestamp,
   });
 
@@ -99,9 +140,11 @@ class StudentPushClosedEvent {
       return (v == null || v.isEmpty) ? null : v;
     }
 
+    final rawDuress = data['is_duress']?.toString().trim().toLowerCase();
     return StudentPushClosedEvent(
       incidentId: incidentId,
       closedReason: opt('closed_reason'),
+      isDuress: rawDuress == 'true',
       timestamp: opt('timestamp'),
     );
   }
@@ -181,6 +224,7 @@ class StudentFcmService {
   String? _authToken;
   String? _lastAcquiredToken;
   void Function(StudentPushResolveEvent event)? _onResolveRequest;
+  void Function(StudentPushStatusEvent event)? _onStatusUpdated;
   void Function(StudentPushClosedEvent event)? _onSosClosed;
 
   StudentPushRegistrationState _registrationState =
@@ -245,6 +289,7 @@ class StudentFcmService {
     required String userId,
     required String authToken,
     required void Function(StudentPushResolveEvent event) onResolveRequest,
+    void Function(StudentPushStatusEvent event)? onStatusUpdated,
     required void Function(StudentPushClosedEvent event) onSosClosed,
   }) async {
     await _cancelSubscriptions();
@@ -259,6 +304,7 @@ class StudentFcmService {
     _lastAcquiredToken = null;
     _tokenReceivedForAttempt = false;
     _onResolveRequest = onResolveRequest;
+    _onStatusUpdated = onStatusUpdated;
     _onSosClosed = onSosClosed;
 
     _setRegistrationState(
@@ -297,6 +343,11 @@ class StudentFcmService {
           _onSosClosed?.call(closed);
           return;
         }
+        final statusEvent = StudentPushStatusEvent.tryParse(data);
+        if (statusEvent != null) {
+          _onStatusUpdated?.call(statusEvent);
+          return;
+        }
         final resolveEvent = StudentPushResolveEvent.tryParse(data);
         if (resolveEvent != null) {
           _onResolveRequest?.call(resolveEvent);
@@ -308,6 +359,11 @@ class StudentFcmService {
         final closed = StudentPushClosedEvent.tryParse(data);
         if (closed != null) {
           _onSosClosed?.call(closed);
+          return;
+        }
+        final statusEvent = StudentPushStatusEvent.tryParse(data);
+        if (statusEvent != null) {
+          _onStatusUpdated?.call(statusEvent);
           return;
         }
         final resolveEvent = StudentPushResolveEvent.tryParse(data);
@@ -367,6 +423,11 @@ class StudentFcmService {
           final closed = StudentPushClosedEvent.tryParse(initialData);
           if (closed != null) {
             _onSosClosed?.call(closed);
+            return;
+          }
+          final statusEvent = StudentPushStatusEvent.tryParse(initialData);
+          if (statusEvent != null) {
+            _onStatusUpdated?.call(statusEvent);
             return;
           }
           final resolveEvent = StudentPushResolveEvent.tryParse(initialData);
@@ -516,6 +577,7 @@ class StudentFcmService {
     _authToken = null;
     _lastAcquiredToken = null;
     _onResolveRequest = null;
+    _onStatusUpdated = null;
     _onSosClosed = null;
     await _cancelSubscriptions();
     _setRegistrationState(const StudentPushRegistrationState());

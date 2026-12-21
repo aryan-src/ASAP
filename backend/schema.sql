@@ -76,14 +76,18 @@ CREATE TABLE IF NOT EXISTS incidents (
     resolve_requested_note TEXT,
     resolve_responded_at TIMESTAMPTZ,
     needs_admin_review BOOLEAN NOT NULL DEFAULT FALSE,
-    needs_admin_review_reason TEXT CHECK (needs_admin_review_reason IS NULL OR needs_admin_review_reason IN ('rejected_by_student', 'timeout')),
+    needs_admin_review_reason TEXT CHECK (needs_admin_review_reason IS NULL OR needs_admin_review_reason IN ('rejected_by_student', 'timeout', 'unacknowledged_timeout', 'late_offline_duress')),
     needs_admin_review_at TIMESTAMPTZ,
+    ack_deadline_at TIMESTAMPTZ,
+    unacked_escalated_at TIMESTAMPTZ,
     admin_closed_by TEXT,
     admin_closed_at TIMESTAMPTZ,
     admin_close_reason TEXT,
     duress_masked_for_guard TEXT,
+    duress_masked_guard_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
     duress_masked_at TIMESTAMPTZ,
     duress_masked_outcome TEXT CHECK (duress_masked_outcome IS NULL OR duress_masked_outcome IN ('handled', 'false_alarm', 'referred_112', 'other', 'student_cancelled')),
+    late_duress_reopened_at TIMESTAMPTZ,
     visual_otp_color TEXT NOT NULL,
     visual_otp_code TEXT NOT NULL,
     nearest_sanctuary_id TEXT REFERENCES sanctuaries(id),
@@ -114,6 +118,7 @@ CREATE TABLE IF NOT EXISTS incident_events (
             'resolve_request_confirmed',
             'resolve_request_rejected',
             'resolve_request_timed_out',
+            'ack_timeout_escalated',
             'needs_admin_review_flagged',
             'admin_closed',
             'resolved',
@@ -184,6 +189,11 @@ CREATE INDEX IF NOT EXISTS idx_incidents_pending_resolve_expires
 CREATE INDEX IF NOT EXISTS idx_incidents_needs_admin_review
     ON incidents(campus_id, needs_admin_review)
     WHERE status IN ('ACTIVE', 'DURESS_ACTIVE');
+CREATE INDEX IF NOT EXISTS idx_incidents_unacked_ack_deadline
+    ON incidents(ack_deadline_at)
+    WHERE lifecycle_state = 'triggered'
+      AND unacked_escalated_at IS NULL
+      AND status IN ('ACTIVE', 'DURESS_ACTIVE');
 CREATE INDEX IF NOT EXISTS idx_incident_events_incident_created ON incident_events(incident_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sanctuaries_campus_active ON sanctuaries(campus_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_users_campus_role ON users(campus_id, role);

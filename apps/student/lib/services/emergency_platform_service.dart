@@ -46,7 +46,8 @@ class EmergencyPlatformService {
 
   static void Function(IncomingGuardAlert alert)? _onEmergencyAlert;
   static void Function(Map<String, String> payload)? _onResolveRequest;
-  static void Function(String incidentId)? _onSosClosed;
+  static void Function(Map<String, String> payload)? _onStatusUpdated;
+  static void Function(String incidentId, bool isDuress)? _onSosClosed;
   static bool _handlerAttached = false;
 
   static void _ensureHandlerAttached() {
@@ -63,10 +64,19 @@ class EmergencyPlatformService {
           (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
         );
         _onResolveRequest?.call(mapped);
+      } else if (call.method == 'onStudentStatus' && call.arguments is Map) {
+        final raw = call.arguments as Map;
+        final mapped = raw.map(
+          (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
+        );
+        _onStatusUpdated?.call(mapped);
       } else if (call.method == 'onSosClosed' && call.arguments is Map) {
         final raw = call.arguments as Map;
         final id = raw['incident_id']?.toString() ?? '';
-        _onSosClosed?.call(id);
+        final rawDuress = raw['is_duress'];
+        final isDuress = rawDuress == true ||
+            rawDuress?.toString().trim().toLowerCase() == 'true';
+        _onSosClosed?.call(id, isDuress);
       }
     });
   }
@@ -80,9 +90,11 @@ class EmergencyPlatformService {
 
   static void listenForStudentPushEvents({
     void Function(Map<String, String> payload)? onResolveRequest,
-    void Function(String incidentId)? onSosClosed,
+    void Function(Map<String, String> payload)? onStatusUpdated,
+    void Function(String incidentId, bool isDuress)? onSosClosed,
   }) {
     _onResolveRequest = onResolveRequest;
+    _onStatusUpdated = onStatusUpdated;
     _onSosClosed = onSosClosed;
     _ensureHandlerAttached();
   }
@@ -96,6 +108,7 @@ class EmergencyPlatformService {
     String? activeIncidentId,
     String? covertIncidentId,
     List<String> covertIncidentIds = const [],
+    List<String> unsyncedDuressIds = const [],
     bool wakeScreen = false,
   }) async {
     try {
@@ -108,6 +121,7 @@ class EmergencyPlatformService {
         'active_incident_id': activeIncidentId,
         'covert_incident_id': covertIncidentId,
         'covert_incident_ids': covertIncidentIds,
+        'unsynced_duress_ids': unsyncedDuressIds,
         'wake_screen': wakeScreen,
       });
     } on MissingPluginException {
@@ -150,6 +164,58 @@ class EmergencyPlatformService {
       await _channel.invokeMethod<void>('cancelResolveRequestNotification');
     } on MissingPluginException {
       // Ignore in widget tests
+    }
+  }
+
+  static Future<void> syncStudentStatusNotification({
+    required String incidentId,
+    required String lifecycleState,
+    String? statusMessage,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('syncStudentStatusNotification', {
+        'incident_id': incidentId,
+        'lifecycle_state': lifecycleState,
+        'status_message': ?statusMessage,
+      });
+    } on MissingPluginException {
+      // Ignore in widget tests
+    }
+  }
+
+  static Future<void> clearStudentStatusNotification() async {
+    try {
+      await _channel.invokeMethod<void>('clearStudentStatusNotification');
+    } on MissingPluginException {
+      // Ignore in widget tests
+    }
+  }
+
+  static Future<Map<String, String>?> consumePendingStatusEvent() async {
+    try {
+      final result = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'consumePendingStatusEvent',
+      );
+      if (result != null) {
+        return result.map(
+          (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
+        );
+      }
+    } on MissingPluginException {
+      // Ignore in widget tests
+    }
+    return null;
+  }
+
+  static Future<bool> consumePendingClosedIncident([String? incidentId]) async {
+    try {
+      final result = await _channel.invokeMethod<bool>(
+        'consumePendingClosedIncident',
+        {'incident_id': ?incidentId},
+      );
+      return result ?? false;
+    } on MissingPluginException {
+      return false;
     }
   }
 

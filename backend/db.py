@@ -929,6 +929,10 @@ def create_incident(incident_record: Dict[str, Any]) -> Tuple[Dict[str, Any], bo
     incident_record.setdefault("resolved_at", None)
     incident_record.setdefault("resolved_outcome", None)
     incident_record.setdefault("resolved_note", None)
+    incident_record.setdefault("ack_deadline_at", None)
+    incident_record.setdefault("unacked_escalated_at", None)
+    incident_record.setdefault("duress_masked_guard_ids", [])
+    incident_record.setdefault("late_duress_reopened_at", None)
 
     client_sos_id = incident_record.get("client_sos_id")
 
@@ -980,6 +984,10 @@ def create_incident(incident_record: Dict[str, Any]) -> Tuple[Dict[str, Any], bo
         "visual_otp_color": incident_record["visual_otp_color"],
         "visual_otp_code": incident_record["visual_otp_code"],
         "nearest_sanctuary_id": nearest["id"] if nearest else None,
+        "ack_deadline_at": incident_record.get("ack_deadline_at"),
+        "unacked_escalated_at": incident_record.get("unacked_escalated_at"),
+        "duress_masked_guard_ids": incident_record.get("duress_masked_guard_ids") or [],
+        "late_duress_reopened_at": incident_record.get("late_duress_reopened_at"),
         "created_at": incident_record["created_at"],
     }
     try:
@@ -1034,13 +1042,119 @@ def _normalize_incident_id_key(row: Dict[str, Any]) -> Dict[str, Any]:
     out.setdefault("needs_admin_review", False)
     out.setdefault("needs_admin_review_reason", None)
     out.setdefault("needs_admin_review_at", None)
+    out.setdefault("ack_deadline_at", None)
+    out.setdefault("unacked_escalated_at", None)
     out.setdefault("admin_closed_by", None)
     out.setdefault("admin_closed_at", None)
     out.setdefault("admin_close_reason", None)
     out.setdefault("duress_masked_for_guard", None)
+    raw_masked_ids = out.get("duress_masked_guard_ids")
+    normalized_masked_ids: List[str] = []
+    if out.get("duress_masked_for_guard"):
+        g = str(out["duress_masked_for_guard"]).strip()
+        if g:
+            normalized_masked_ids.append(g)
+    if isinstance(raw_masked_ids, list):
+        for item in raw_masked_ids:
+            g = str(item or "").strip()
+            if g and g not in normalized_masked_ids:
+                normalized_masked_ids.append(g)
+    elif isinstance(raw_masked_ids, str):
+        for item in raw_masked_ids.split(","):
+            g = item.strip()
+            if g and g not in normalized_masked_ids:
+                normalized_masked_ids.append(g)
+    out["duress_masked_guard_ids"] = normalized_masked_ids
     out.setdefault("duress_masked_at", None)
     out.setdefault("duress_masked_outcome", None)
+    out.setdefault("late_duress_reopened_at", None)
     return out
+
+
+def _get_masked_guard_ids(incident: Optional[Dict[str, Any]]) -> List[str]:
+    if not incident:
+        return []
+    ids: List[str] = []
+    single = incident.get("duress_masked_for_guard")
+    if isinstance(single, str) and single.strip():
+        ids.append(single.strip())
+    raw_multi = incident.get("duress_masked_guard_ids")
+    if isinstance(raw_multi, list):
+        for item in raw_multi:
+            s = str(item or "").strip()
+            if s and s not in ids:
+                ids.append(s)
+    elif isinstance(raw_multi, str):
+        for item in raw_multi.split(","):
+            s = item.strip()
+            if s and s not in ids:
+                ids.append(s)
+    return ids
+
+
+def _collect_prior_guard_ids(
+    incident: Dict[str, Any],
+    *,
+    events: Optional[List[Dict[str, Any]]] = None,
+) -> List[str]:
+    """
+    Collect every guard user ID who acknowledged, went en route, requested
+    resolve, or resolved this incident (excluding the student and admins).
+    """
+    inc_id = incident.get("incident_id") or incident.get("id")
+    student_id = (incident.get("user_id") or "").strip()
+    admin_closed_by = (incident.get("admin_closed_by") or "").strip()
+
+    ev_list = events
+    if ev_list is None and inc_id:
+        ev_list = get_incident_events(inc_id)
+
+    guard_event_actors: List[str] = []
+    admin_event_actors: set[str] = set()
+    for ev in ev_list or []:
+        actor_id = (ev.get("actor_id") or "").strip()
+        if not actor_id:
+            continue
+        role = (ev.get("actor_role") or "").strip()
+        if role == "guard" and actor_id not in guard_event_actors:
+            guard_event_actors.append(actor_id)
+        elif role == "admin":
+            admin_event_actors.add(actor_id)
+
+    candidates: List[str] = []
+
+    def _add_if_guard(raw_id: Optional[str], *, check_role_strict: bool = False) -> None:
+        cid = (raw_id or "").strip()
+        if not cid or cid == student_id or cid == admin_closed_by or cid in admin_event_actors:
+            return
+        if cid in guard_event_actors:
+            if cid not in candidates:
+                candidates.append(cid)
+            return
+        user_rec = get_user_by_reg_id(cid)
+        if user_rec is not None:
+            if user_rec.get("role") == "guard" and cid not in candidates:
+                candidates.append(cid)
+        elif not check_role_strict and cid not in candidates:
+            candidates.append(cid)
+
+    for existing_gid in _get_masked_guard_ids(incident):
+        _add_if_guard(existing_gid)
+    for gid in guard_event_actors:
+        _add_if_guard(gid)
+    _add_if_guard(incident.get("acknowledged_by"))
+    _add_if_guard(incident.get("responding_by"))
+    _add_if_guard(incident.get("resolve_requested_by"))
+    _add_if_guard(incident.get("resolved_by"), check_role_strict=True)
+    return candidates
+
+
+def _restored_lifecycle_for_late_duress(incident: Dict[str, Any]) -> str:
+    if incident.get("responding_at") or incident.get("responding_by"):
+        return "responding"
+    if incident.get("acknowledged_at") or incident.get("acknowledged_by"):
+        return "acknowledged"
+    return "triggered"
 
 
 def _transition_incident_conditional(
@@ -1226,8 +1340,87 @@ def cancel_incident_by_student(
             if inc is None:
                 return None, False
             if is_duress:
-                if inc.get("status") in ("RESOLVED", "CANCELLED") or inc.get("lifecycle_state") == "resolved":
+                was_duress = (
+                    bool(inc.get("is_duress"))
+                    or inc.get("status") == "DURESS_ACTIVE"
+                    or inc.get("late_duress_reopened_at") is not None
+                )
+                was_closed = (
+                    inc.get("status") in ("RESOLVED", "CANCELLED")
+                    or inc.get("lifecycle_state") == "resolved"
+                )
+                if was_duress:
+                    # Rule 4: Already duress (active or admin-closed after duress) -> stay unchanged
                     return _normalize_incident_id_key(inc), False
+                if was_closed:
+                    # Rules 1, 2, 4: Reopen closed non-duress SOS as DURESS_ACTIVE, hide from all prior guards
+                    inc_events = [
+                        e for e in local_incident_events if e.get("incident_id") == incident_id
+                    ]
+                    masked_guards = _collect_prior_guard_ids(inc, events=inc_events)
+                    restored_lifecycle = _restored_lifecycle_for_late_duress(inc)
+                    cutoff_at = (
+                        inc.get("duress_masked_at")
+                        or inc.get("resolved_at")
+                        or inc.get("admin_closed_at")
+                        or ts
+                    )
+                    prev_outcome = (
+                        inc.get("duress_masked_outcome")
+                        or inc.get("resolve_requested_outcome")
+                        or inc.get("resolved_outcome")
+                        or "student_cancelled"
+                    )
+                    reopen_updates: Dict[str, Any] = {
+                        "status": "DURESS_ACTIVE",
+                        "is_duress": True,
+                        "lifecycle_state": restored_lifecycle,
+                        "needs_admin_review": True,
+                        "needs_admin_review_reason": "late_offline_duress",
+                        "needs_admin_review_at": ts,
+                        "late_duress_reopened_at": ts,
+                        "duress_masked_guard_ids": masked_guards,
+                        "duress_masked_for_guard": (
+                            inc.get("duress_masked_for_guard")
+                            or inc.get("resolve_requested_by")
+                            or (masked_guards[0] if masked_guards else None)
+                        ),
+                        "duress_masked_at": cutoff_at,
+                        "duress_masked_outcome": prev_outcome,
+                    }
+                    if inc.get("resolve_request_status") == "pending":
+                        reopen_updates["resolve_request_status"] = "none"
+                        reopen_updates["resolve_request_expires_at"] = None
+                    inc.update(reopen_updates)
+                    local_incident_events.append(
+                        {
+                            "incident_id": incident_id,
+                            "event_type": "duress_pin_entered",
+                            "actor_id": student_id,
+                            "actor_role": "student",
+                            "metadata": {
+                                "via": "student_cancel",
+                                "late_offline_reopened": True,
+                                "hidden_guard_ids": masked_guards,
+                            },
+                            "created_at": ts,
+                        }
+                    )
+                    local_incident_events.append(
+                        {
+                            "incident_id": incident_id,
+                            "event_type": "needs_admin_review_flagged",
+                            "actor_id": "SYSTEM",
+                            "actor_role": "system",
+                            "metadata": {
+                                "reason": "late_offline_duress",
+                                "hidden_guard_ids": masked_guards,
+                            },
+                            "created_at": ts,
+                        }
+                    )
+                    return _normalize_incident_id_key(inc), True
+
                 inc["is_duress"] = True
                 if inc.get("resolve_request_status") == "pending":
                     inc["resolve_request_status"] = "none"
@@ -1280,8 +1473,90 @@ def cancel_incident_by_student(
         return None, False
 
     if is_duress:
-        if cur.get("status") in ("RESOLVED", "CANCELLED") or cur.get("lifecycle_state") == "resolved":
+        was_duress = (
+            bool(cur.get("is_duress"))
+            or cur.get("status") == "DURESS_ACTIVE"
+            or cur.get("late_duress_reopened_at") is not None
+        )
+        was_closed = (
+            cur.get("status") in ("RESOLVED", "CANCELLED")
+            or cur.get("lifecycle_state") == "resolved"
+        )
+        if was_duress:
             return _normalize_incident_id_key(cur), False
+        if was_closed:
+            masked_guards = _collect_prior_guard_ids(cur)
+            restored_lifecycle = _restored_lifecycle_for_late_duress(cur)
+            cutoff_at = (
+                cur.get("duress_masked_at")
+                or cur.get("resolved_at")
+                or cur.get("admin_closed_at")
+                or ts
+            )
+            prev_outcome = (
+                cur.get("duress_masked_outcome")
+                or cur.get("resolve_requested_outcome")
+                or cur.get("resolved_outcome")
+                or "student_cancelled"
+            )
+            reopen_updates: Dict[str, Any] = {
+                "status": "DURESS_ACTIVE",
+                "is_duress": True,
+                "lifecycle_state": restored_lifecycle,
+                "needs_admin_review": True,
+                "needs_admin_review_reason": "late_offline_duress",
+                "needs_admin_review_at": ts,
+                "late_duress_reopened_at": ts,
+                "duress_masked_guard_ids": masked_guards,
+                "duress_masked_for_guard": (
+                    cur.get("duress_masked_for_guard")
+                    or cur.get("resolve_requested_by")
+                    or (masked_guards[0] if masked_guards else None)
+                ),
+                "duress_masked_at": cutoff_at,
+                "duress_masked_outcome": prev_outcome,
+            }
+            if cur.get("resolve_request_status") == "pending":
+                reopen_updates["resolve_request_status"] = "none"
+                reopen_updates["resolve_request_expires_at"] = None
+            resp = (
+                client.table("incidents")
+                .update(reopen_updates)
+                .eq("id", incident_id)
+                .eq("is_duress", False)
+                .is_("late_duress_reopened_at", "null")
+                .or_("status.in.(RESOLVED,CANCELLED),lifecycle_state.eq.resolved")
+                .execute()
+            )
+            if not resp.data:
+                after = get_incident(incident_id)
+                return (_normalize_incident_id_key(after) if after else None), False
+            updated = _normalize_incident_id_key(resp.data[0])
+            append_incident_event(
+                incident_id=incident_id,
+                event_type="duress_pin_entered",
+                actor_id=student_id,
+                actor_role="student",
+                metadata={
+                    "via": "student_cancel",
+                    "late_offline_reopened": True,
+                    "hidden_guard_ids": masked_guards,
+                },
+                created_at=ts,
+            )
+            append_incident_event(
+                incident_id=incident_id,
+                event_type="needs_admin_review_flagged",
+                actor_id="SYSTEM",
+                actor_role="system",
+                metadata={
+                    "reason": "late_offline_duress",
+                    "hidden_guard_ids": masked_guards,
+                },
+                created_at=ts,
+            )
+            return updated, True
+
         duress_updates: Dict[str, Any] = {
             "is_duress": True,
         }
@@ -1382,7 +1657,10 @@ def request_incident_resolve(
                 or bool(inc.get("is_duress"))
                 or inc.get("lifecycle_state", "triggered") not in ("acknowledged", "responding")
                 or inc.get("resolve_request_status", "none") != "none"
-                or bool(inc.get("needs_admin_review", False))
+                or (
+                    bool(inc.get("needs_admin_review", False))
+                    and inc.get("needs_admin_review_reason") != "unacknowledged_timeout"
+                )
             ):
                 return _normalize_incident_id_key(inc), "conflict"
 
@@ -1411,7 +1689,7 @@ def request_incident_resolve(
         .eq("is_duress", False)
         .in_("lifecycle_state", ["acknowledged", "responding"])
         .eq("resolve_request_status", "none")
-        .eq("needs_admin_review", False)
+        .or_("needs_admin_review.eq.false,needs_admin_review_reason.eq.unacknowledged_timeout")
         .execute()
     )
     if resp.data:
@@ -1533,6 +1811,103 @@ def expire_overdue_resolve_requests(
     return transitioned
 
 
+def escalate_unacknowledged_incidents(
+    *,
+    now_iso: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Atomically flag unacknowledged SOS incidents past ack_deadline_at once.
+    Never closes or resolves the incident and never flips duress masking.
+    Returns incidents newly transitioned by this sweep.
+    """
+    now_dt = _parse_iso_utc(now_iso) or datetime.now(timezone.utc)
+    ts = now_iso or now_dt.isoformat()
+    escalated: List[Dict[str, Any]] = []
+
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return []
+        with _local_lifecycle_lock:
+            for inc in local_incidents_db.values():
+                if (
+                    inc.get("status") not in ("ACTIVE", "DURESS_ACTIVE")
+                    or inc.get("lifecycle_state", "triggered") != "triggered"
+                    or inc.get("unacked_escalated_at") is not None
+                ):
+                    continue
+                deadline_dt = _parse_iso_utc(inc.get("ack_deadline_at"))
+                if deadline_dt is None or deadline_dt > now_dt:
+                    continue
+                inc["unacked_escalated_at"] = ts
+                if not bool(inc.get("needs_admin_review", False)):
+                    inc["needs_admin_review"] = True
+                    inc["needs_admin_review_reason"] = "unacknowledged_timeout"
+                    inc["needs_admin_review_at"] = ts
+                local_incident_events.append(
+                    {
+                        "incident_id": inc.get("incident_id") or inc["id"],
+                        "event_type": "ack_timeout_escalated",
+                        "actor_id": "SYSTEM",
+                        "actor_role": "system",
+                        "metadata": {
+                            "ack_deadline_at": inc.get("ack_deadline_at"),
+                            "reason": "unacknowledged_timeout",
+                        },
+                        "created_at": ts,
+                    }
+                )
+                escalated.append(_normalize_incident_id_key(inc))
+            return escalated
+
+    try:
+        candidates_resp = (
+            client.table("incidents")
+            .select("*")
+            .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
+            .eq("lifecycle_state", "triggered")
+            .is_("unacked_escalated_at", "null")
+            .lte("ack_deadline_at", ts)
+            .execute()
+        )
+        for row in candidates_resp.data or []:
+            deadline_dt = _parse_iso_utc(row.get("ack_deadline_at"))
+            if deadline_dt is None or deadline_dt > now_dt:
+                continue
+            updates: Dict[str, Any] = {"unacked_escalated_at": ts}
+            if not bool(row.get("needs_admin_review", False)):
+                updates["needs_admin_review"] = True
+                updates["needs_admin_review_reason"] = "unacknowledged_timeout"
+                updates["needs_admin_review_at"] = ts
+            upd_resp = (
+                client.table("incidents")
+                .update(updates)
+                .eq("id", row["id"])
+                .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
+                .eq("lifecycle_state", "triggered")
+                .is_("unacked_escalated_at", "null")
+                .execute()
+            )
+            if upd_resp.data:
+                updated = _normalize_incident_id_key(upd_resp.data[0])
+                append_incident_event(
+                    incident_id=row["id"],
+                    event_type="ack_timeout_escalated",
+                    actor_id="SYSTEM",
+                    actor_role="system",
+                    metadata={
+                        "ack_deadline_at": row.get("ack_deadline_at"),
+                        "reason": "unacknowledged_timeout",
+                    },
+                    created_at=ts,
+                )
+                escalated.append(updated)
+    except Exception as exc:
+        logger.warning("Unacknowledged escalation sweep failed: %s", exc, exc_info=True)
+
+    return escalated
+
+
 def respond_to_resolve_request(
     incident_id: str,
     *,
@@ -1597,8 +1972,88 @@ def respond_to_resolve_request(
                 return _normalize_incident_id_key(inc), "rejected"
 
             if pin_match == "duress":
-                if cur_status in ("RESOLVED", "CANCELLED") or inc.get("lifecycle_state") == "resolved":
+                was_duress = (
+                    bool(inc.get("is_duress"))
+                    or cur_status == "DURESS_ACTIVE"
+                    or inc.get("late_duress_reopened_at") is not None
+                )
+                was_closed = (
+                    cur_status in ("RESOLVED", "CANCELLED")
+                    or inc.get("lifecycle_state") == "resolved"
+                )
+                if was_closed and was_duress:
                     return _normalize_incident_id_key(inc), "already_closed"
+                if was_duress:
+                    return _normalize_incident_id_key(inc), "duress_protected"
+                if was_closed:
+                    inc_events = [
+                        e for e in local_incident_events if e.get("incident_id") == incident_id
+                    ]
+                    masked_guards = _collect_prior_guard_ids(inc, events=inc_events)
+                    restored_lifecycle = _restored_lifecycle_for_late_duress(inc)
+                    cutoff_at = (
+                        inc.get("duress_masked_at")
+                        or inc.get("resolved_at")
+                        or inc.get("admin_closed_at")
+                        or ts
+                    )
+                    masked_outcome = (
+                        inc.get("duress_masked_outcome")
+                        or inc.get("resolve_requested_outcome")
+                        or inc.get("resolved_outcome")
+                        or "student_cancelled"
+                    )
+                    updates = {
+                        "status": "DURESS_ACTIVE",
+                        "is_duress": True,
+                        "lifecycle_state": restored_lifecycle,
+                        "resolve_request_status": "none",
+                        "resolve_request_expires_at": None,
+                        "resolve_responded_at": ts,
+                        "needs_admin_review": True,
+                        "needs_admin_review_reason": "late_offline_duress",
+                        "needs_admin_review_at": ts,
+                        "late_duress_reopened_at": ts,
+                        "duress_masked_guard_ids": masked_guards,
+                        "duress_masked_for_guard": (
+                            inc.get("duress_masked_for_guard")
+                            or inc.get("resolve_requested_by")
+                            or (masked_guards[0] if masked_guards else None)
+                        ),
+                        "duress_masked_at": cutoff_at,
+                        "duress_masked_outcome": masked_outcome,
+                    }
+                    inc.update(updates)
+                    local_incident_events.append(
+                        {
+                            "incident_id": incident_id,
+                            "event_type": "duress_pin_entered",
+                            "actor_id": student_id,
+                            "actor_role": "student",
+                            "metadata": {
+                                "via": "resolve_request_confirm",
+                                "late_offline_reopened": True,
+                                "requested_by": inc.get("resolve_requested_by"),
+                                "hidden_guard_ids": masked_guards,
+                            },
+                            "created_at": ts,
+                        }
+                    )
+                    local_incident_events.append(
+                        {
+                            "incident_id": incident_id,
+                            "event_type": "needs_admin_review_flagged",
+                            "actor_id": "SYSTEM",
+                            "actor_role": "system",
+                            "metadata": {
+                                "reason": "late_offline_duress",
+                                "hidden_guard_ids": masked_guards,
+                            },
+                            "created_at": ts,
+                        }
+                    )
+                    return _normalize_incident_id_key(inc), "late_reopened"
+
                 masked_guard = inc.get("duress_masked_for_guard") or inc.get("resolve_requested_by")
                 masked_outcome = (
                     inc.get("duress_masked_outcome")
@@ -1614,6 +2069,7 @@ def respond_to_resolve_request(
                 }
                 if masked_guard:
                     updates["duress_masked_for_guard"] = masked_guard
+                    updates["duress_masked_guard_ids"] = [masked_guard]
                     updates["duress_masked_at"] = inc.get("duress_masked_at") or ts
                     updates["duress_masked_outcome"] = masked_outcome
                 inc.update(updates)
@@ -1711,8 +2167,93 @@ def respond_to_resolve_request(
         return updated, "rejected"
 
     if pin_match == "duress":
-        if cur.get("status") in ("RESOLVED", "CANCELLED") or cur.get("lifecycle_state") == "resolved":
+        was_duress = (
+            bool(cur.get("is_duress"))
+            or cur.get("status") == "DURESS_ACTIVE"
+            or cur.get("late_duress_reopened_at") is not None
+        )
+        was_closed = (
+            cur.get("status") in ("RESOLVED", "CANCELLED")
+            or cur.get("lifecycle_state") == "resolved"
+        )
+        if was_closed and was_duress:
             return _normalize_incident_id_key(cur), "already_closed"
+        if was_duress:
+            return _normalize_incident_id_key(cur), "duress_protected"
+        if was_closed:
+            masked_guards = _collect_prior_guard_ids(cur)
+            restored_lifecycle = _restored_lifecycle_for_late_duress(cur)
+            cutoff_at = (
+                cur.get("duress_masked_at")
+                or cur.get("resolved_at")
+                or cur.get("admin_closed_at")
+                or ts
+            )
+            masked_outcome = (
+                cur.get("duress_masked_outcome")
+                or cur.get("resolve_requested_outcome")
+                or cur.get("resolved_outcome")
+                or "student_cancelled"
+            )
+            updates = {
+                "status": "DURESS_ACTIVE",
+                "is_duress": True,
+                "lifecycle_state": restored_lifecycle,
+                "resolve_request_status": "none",
+                "resolve_request_expires_at": None,
+                "resolve_responded_at": ts,
+                "needs_admin_review": True,
+                "needs_admin_review_reason": "late_offline_duress",
+                "needs_admin_review_at": ts,
+                "late_duress_reopened_at": ts,
+                "duress_masked_guard_ids": masked_guards,
+                "duress_masked_for_guard": (
+                    cur.get("duress_masked_for_guard")
+                    or cur.get("resolve_requested_by")
+                    or (masked_guards[0] if masked_guards else None)
+                ),
+                "duress_masked_at": cutoff_at,
+                "duress_masked_outcome": masked_outcome,
+            }
+            resp = (
+                client.table("incidents")
+                .update(updates)
+                .eq("id", incident_id)
+                .eq("is_duress", False)
+                .is_("late_duress_reopened_at", "null")
+                .or_("status.in.(RESOLVED,CANCELLED),lifecycle_state.eq.resolved")
+                .execute()
+            )
+            if not resp.data:
+                after = get_incident(incident_id)
+                return (_normalize_incident_id_key(after) if after else None), "already_closed"
+            updated = _normalize_incident_id_key(resp.data[0])
+            append_incident_event(
+                incident_id=incident_id,
+                event_type="duress_pin_entered",
+                actor_id=student_id,
+                actor_role="student",
+                metadata={
+                    "via": "resolve_request_confirm",
+                    "late_offline_reopened": True,
+                    "requested_by": cur.get("resolve_requested_by"),
+                    "hidden_guard_ids": masked_guards,
+                },
+                created_at=ts,
+            )
+            append_incident_event(
+                incident_id=incident_id,
+                event_type="needs_admin_review_flagged",
+                actor_id="SYSTEM",
+                actor_role="system",
+                metadata={
+                    "reason": "late_offline_duress",
+                    "hidden_guard_ids": masked_guards,
+                },
+                created_at=ts,
+            )
+            return updated, "late_reopened"
+
         prev_req = cur.get("resolve_request_status", "none")
         masked_guard = cur.get("duress_masked_for_guard") or cur.get("resolve_requested_by")
         masked_outcome = (
@@ -1729,6 +2270,7 @@ def respond_to_resolve_request(
         }
         if masked_guard:
             updates["duress_masked_for_guard"] = masked_guard
+            updates["duress_masked_guard_ids"] = [masked_guard]
             updates["duress_masked_at"] = cur.get("duress_masked_at") or ts
             updates["duress_masked_outcome"] = masked_outcome
         resp = (
@@ -2258,7 +2800,7 @@ def list_active_incidents(
                 if (
                     viewer_role == "guard"
                     and viewer_user_id
-                    and inc.get("duress_masked_for_guard") == viewer_user_id
+                    and viewer_user_id in _get_masked_guard_ids(inc)
                 ):
                     continue
                 copy_inc = _normalize_incident_id_key(inc)
@@ -2284,7 +2826,7 @@ def list_active_incidents(
         if not (
             viewer_role == "guard"
             and viewer_user_id
-            and row.get("duress_masked_for_guard") == viewer_user_id
+            and viewer_user_id in _get_masked_guard_ids(row)
         )
     ]
     if not rows:

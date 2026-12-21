@@ -10,7 +10,7 @@ import random
 from datetime import datetime, timedelta, timezone
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import uuid
 
 from fastapi import (
@@ -67,6 +67,7 @@ observability.init_sentry()
 
 READINESS_CACHE_TTL_SECONDS = 10.0
 DEFAULT_RESOLVE_CONFIRM_TIMEOUT_SECONDS = 120
+DEFAULT_SOS_ACK_TIMEOUT_SECONDS = 120
 RESOLVE_SWEEP_INTERVAL_SECONDS = 5.0
 _readiness_lock = threading.Lock()
 _readiness_cache: Optional[Tuple[float, int, Dict[str, Any]]] = None
@@ -80,6 +81,17 @@ def get_resolve_confirm_timeout_seconds() -> int:
         parsed = int(raw)
     except ValueError:
         return DEFAULT_RESOLVE_CONFIRM_TIMEOUT_SECONDS
+    return max(1, min(3600, parsed))
+
+
+def get_sos_ack_timeout_seconds() -> int:
+    raw = os.getenv("SOS_ACK_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_SOS_ACK_TIMEOUT_SECONDS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_SOS_ACK_TIMEOUT_SECONDS
     return max(1, min(3600, parsed))
 
 
@@ -128,7 +140,13 @@ def _dispatch_needs_admin_review_alert(
     background_tasks: Optional[BackgroundTasks] = None,
 ) -> None:
     requester = incident.get("resolve_requested_by")
-    exclude_ids = [requester] if requester else []
+    exclude_ids = list(
+        dict.fromkeys(
+            uid
+            for uid in ([requester] + db._get_masked_guard_ids(incident))
+            if uid
+        )
+    )
     campus_id = incident.get("campus_id")
     inc_id = incident.get("incident_id") or incident.get("id") or ""
     loc_ctx = _build_push_location_context(incident)
@@ -146,14 +164,14 @@ def _dispatch_needs_admin_review_alert(
                     student_id=incident.get("user_id", ""),
                     reason=reason,
                     resolve_request_status=incident.get("resolve_request_status", reason),
-                    excluded_guard_id=requester,
+                    excluded_guard_id=exclude_ids[0] if exclude_ids else None,
                     nearest_haven_name=loc_ctx["nearest_haven_name"],
                     location_status=loc_ctx["location_status"],
                     location_age_seconds=loc_ctx["location_age_seconds"],
                     location_summary=loc_ctx["location_summary"],
                     visual_otp_color=incident.get("visual_otp_color", "#FFBF00"),
                     visual_otp_code=incident.get("visual_otp_code", ""),
-                    timestamp=incident.get("needs_admin_review_at"),
+                    timestamp=incident.get("needs_admin_review_at") or incident.get("unacked_escalated_at"),
                 )
         except Exception as exc:
             logger.warning("Failed to dispatch needs-admin-review alert for %s: %s", inc_id, exc)
@@ -162,6 +180,48 @@ def _dispatch_needs_admin_review_alert(
         background_tasks.add_task(_send)
     else:
         _send()
+
+
+def _dispatch_late_duress_reopen_push(
+    incident: Dict[str, Any],
+    *,
+    background_tasks: BackgroundTasks,
+) -> None:
+    exclude_ids = db._get_masked_guard_ids(incident)
+    campus_id = incident.get("campus_id")
+    inc_id = incident.get("incident_id") or incident.get("id") or ""
+    student_id = incident.get("user_id", "")
+    ts = incident.get("late_duress_reopened_at") or incident.get("needs_admin_review_at") or datetime.now(timezone.utc).isoformat()
+    loc_ctx = _build_push_location_context(incident)
+
+    def _send() -> None:
+        try:
+            other_tokens = db.get_responder_fcm_tokens(
+                campus_id=campus_id,
+                exclude_user_ids=exclude_ids,
+            )
+            if other_tokens:
+                fcm_service.send_duress_escalated_push(
+                    other_tokens,
+                    incident_id=inc_id,
+                    student_id=student_id,
+                    lifecycle_state=incident.get("lifecycle_state", "triggered"),
+                    excluded_guard_id=exclude_ids[0] if exclude_ids else None,
+                    excluded_guard_ids=exclude_ids,
+                    needs_admin_review=True,
+                    needs_admin_review_reason="late_offline_duress",
+                    nearest_haven_name=loc_ctx["nearest_haven_name"],
+                    location_status=loc_ctx["location_status"],
+                    location_age_seconds=loc_ctx["location_age_seconds"],
+                    location_summary=loc_ctx["location_summary"],
+                    visual_otp_color=incident.get("visual_otp_color", "#FFBF00"),
+                    visual_otp_code=incident.get("visual_otp_code", ""),
+                    timestamp=ts,
+                )
+        except Exception as exc:
+            logger.warning("Failed to dispatch late duress alert for %s: %s", inc_id, exc)
+
+    background_tasks.add_task(_send)
 
 
 def _process_expired_resolve_requests(
@@ -179,6 +239,21 @@ def _process_expired_resolve_requests(
     return expired_list
 
 
+def _process_unacknowledged_escalations(
+    *,
+    background_tasks: Optional[BackgroundTasks] = None,
+    now_iso: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    escalated_list = db.escalate_unacknowledged_incidents(now_iso=now_iso)
+    for inc in escalated_list:
+        _dispatch_needs_admin_review_alert(
+            inc,
+            reason=inc.get("needs_admin_review_reason") or "unacknowledged_timeout",
+            background_tasks=background_tasks,
+        )
+    return escalated_list
+
+
 async def _resolve_timeout_sweep_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
@@ -190,8 +265,9 @@ async def _resolve_timeout_sweep_loop(stop_event: asyncio.Event) -> None:
         except asyncio.TimeoutError:
             try:
                 _process_expired_resolve_requests()
+                _process_unacknowledged_escalations()
             except Exception as exc:
-                logger.warning("Background resolve timeout sweep error: %s", exc)
+                logger.warning("Background timeout sweep error: %s", exc)
 
 
 def reset_readiness_cache() -> None:
@@ -276,8 +352,13 @@ async def lifespan(app: FastAPI):
             print(
                 f"[ASAP Startup] Escalated {len(expired_on_boot)} overdue resolve request(s) to admin review."
             )
+        unacked_on_boot = _process_unacknowledged_escalations()
+        if unacked_on_boot:
+            print(
+                f"[ASAP Startup] Escalated {len(unacked_on_boot)} unacknowledged SOS incident(s) to admin review."
+            )
     except Exception as exc:
-        logger.warning("Startup overdue resolve sweep skipped (%s).", exc)
+        logger.warning("Startup overdue sweep skipped (%s).", exc)
 
     sweep_stop_event = asyncio.Event()
     sweep_task = asyncio.create_task(_resolve_timeout_sweep_loop(sweep_stop_event))
@@ -911,6 +992,8 @@ def trigger_sos(
 
     otp_color, otp_code = generate_visual_otp()
     created_at = payload.timestamp or datetime.now(timezone.utc).isoformat()
+    created_dt = db._parse_iso_utc(created_at) or datetime.now(timezone.utc)
+    ack_deadline_at = (created_dt + timedelta(seconds=get_sos_ack_timeout_seconds())).isoformat()
     initial_status = "DURESS_ACTIVE" if payload.is_duress else "ACTIVE"
     user_info = db.get_user_by_reg_id(student_id) or {}
 
@@ -931,6 +1014,8 @@ def trigger_sos(
         "battery_level": payload.battery_level,
         "status": initial_status,
         "is_duress": payload.is_duress,
+        "ack_deadline_at": ack_deadline_at,
+        "unacked_escalated_at": None,
         "visual_otp_color": otp_color,
         "visual_otp_code": otp_code,
         "nearest_haven": nearest_haven_dict,
@@ -1041,9 +1126,16 @@ def _dispatch_campus_fcm_task(
     incident_id: str,
     push_fn: Any,
     push_kwargs: Dict[str, Any],
+    exclude_user_ids: Optional[Sequence[str]] = None,
 ) -> None:
     try:
-        responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
+        if exclude_user_ids:
+            responder_tokens = db.get_responder_fcm_tokens(
+                campus_id=campus_id,
+                exclude_user_ids=exclude_user_ids,
+            )
+        else:
+            responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
         if responder_tokens:
             push_fn(
                 responder_tokens,
@@ -1060,6 +1152,7 @@ def _queue_campus_fcm(
     campus_id: Optional[str],
     incident_id: str,
     push_fn: Any,
+    exclude_user_ids: Optional[Sequence[str]] = None,
     **push_kwargs: Any,
 ) -> None:
     background_tasks.add_task(
@@ -1068,6 +1161,7 @@ def _queue_campus_fcm(
         incident_id=incident_id,
         push_fn=push_fn,
         push_kwargs=push_kwargs,
+        exclude_user_ids=exclude_user_ids,
     )
 
 
@@ -1207,7 +1301,10 @@ def _conflict_response_for_incident(
                     "acknowledged_by": ack_by,
                 },
             )
-        if bool(incident.get("needs_admin_review")):
+        if (
+            bool(incident.get("needs_admin_review"))
+            and incident.get("needs_admin_review_reason") != "unacknowledged_timeout"
+        ):
             return JSONResponse(
                 status_code=status.HTTP_409_CONFLICT,
                 content={
@@ -1242,24 +1339,34 @@ def _is_masked_duress_requester(
     incident: Dict[str, Any],
     current_user: Dict[str, Any],
 ) -> bool:
-    return (
-        current_user.get("role") == "guard"
-        and bool(incident.get("duress_masked_for_guard"))
-        and incident.get("duress_masked_for_guard") == current_user.get("sub")
-    )
+    if current_user.get("role") != "guard":
+        return False
+    uid = (current_user.get("sub") or "").strip()
+    if not uid:
+        return False
+    return uid in db._get_masked_guard_ids(incident)
 
 
 def _masked_resolved_snapshot(incident: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(incident)
+    cutoff_ts = (
+        incident.get("duress_masked_at")
+        or incident.get("resolved_at")
+        or incident.get("admin_closed_at")
+    )
     out["status"] = "RESOLVED"
     out["lifecycle_state"] = "resolved"
     out["is_duress"] = False
     out["resolve_request_status"] = "confirmed"
     out["resolve_request_expires_at"] = None
-    out["resolve_responded_at"] = incident.get("duress_masked_at")
-    out["resolved_by"] = incident.get("user_id")
-    out["resolved_at"] = incident.get("duress_masked_at")
-    out["resolved_outcome"] = incident.get("duress_masked_outcome") or "student_cancelled"
+    out["resolve_responded_at"] = cutoff_ts
+    out["resolved_by"] = incident.get("resolved_by") or incident.get("user_id")
+    out["resolved_at"] = cutoff_ts
+    out["resolved_outcome"] = (
+        incident.get("duress_masked_outcome")
+        or incident.get("resolved_outcome")
+        or "student_cancelled"
+    )
     out["resolved_note"] = incident.get("resolve_requested_note")
     out["needs_admin_review"] = False
     out["needs_admin_review_reason"] = None
@@ -1313,6 +1420,7 @@ def get_my_active_sos(
     current_user: Dict[str, Any] = Depends(auth.require_role("student")),
 ):
     _process_expired_resolve_requests(background_tasks=background_tasks)
+    _process_unacknowledged_escalations(background_tasks=background_tasks)
     student_id = current_user["sub"]
     req_inc_id = incident_id.strip() if incident_id and incident_id.strip() else None
     active_inc, closed_inc_id = db.get_student_active_incident(
@@ -1350,6 +1458,9 @@ def get_my_active_sos(
         incident_id=active_inc.get("incident_id") or active_inc.get("id"),
         client_sos_id=active_inc.get("client_sos_id"),
         status="ACTIVE",
+        lifecycle_state=active_inc.get("lifecycle_state") or "triggered",
+        acknowledged_at=active_inc.get("acknowledged_at"),
+        responding_at=active_inc.get("responding_at"),
         visual_otp_color=active_inc["visual_otp_color"],
         visual_otp_code=active_inc["visual_otp_code"],
         nearest_haven=nearest_haven,
@@ -1374,7 +1485,11 @@ def list_incident_audio_chunks(
     )
     chunks = db.list_incident_audio_signed_urls(incident_id)
     if _is_masked_duress_requester(incident, current_user):
-        cutoff_dt = db._parse_iso_utc(incident.get("duress_masked_at"))
+        cutoff_dt = db._parse_iso_utc(
+            incident.get("duress_masked_at")
+            or incident.get("resolved_at")
+            or incident.get("admin_closed_at")
+        )
         if cutoff_dt is not None:
             filtered = []
             for chunk in chunks:
@@ -1396,6 +1511,7 @@ def acknowledge_sos(
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
     _process_expired_resolve_requests(background_tasks=background_tasks)
+    _process_unacknowledged_escalations(background_tasks=background_tasks)
     incident = _authorize_responder_incident(
         incident_id,
         current_user,
@@ -1425,12 +1541,28 @@ def acknowledge_sos(
         campus_id=incident.get("campus_id"),
         incident_id=incident_id,
         push_fn=fcm_service.send_incident_update_push,
+        exclude_user_ids=db._get_masked_guard_ids(updated),
         student_id=updated["user_id"],
         lifecycle_state="acknowledged",
         acknowledged_by=updated.get("acknowledged_by"),
         actor_id=actor_id,
         timestamp=updated.get("acknowledged_at"),
     )
+    is_duress = (
+        bool(updated.get("is_duress", False))
+        or updated.get("status") == "DURESS_ACTIVE"
+    )
+    if not is_duress and updated.get("status") == "ACTIVE":
+        _queue_user_fcm(
+            background_tasks,
+            user_id=updated["user_id"],
+            incident_id=incident_id,
+            push_fn=fcm_service.send_student_status_push,
+            student_id=updated["user_id"],
+            lifecycle_state="acknowledged",
+            status_message="Guard has seen your alert",
+            timestamp=updated.get("acknowledged_at"),
+        )
     return _build_transition_response(updated, actor_id=actor_id)
 
 
@@ -1445,6 +1577,7 @@ def en_route_sos(
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
     _process_expired_resolve_requests(background_tasks=background_tasks)
+    _process_unacknowledged_escalations(background_tasks=background_tasks)
     incident = _authorize_responder_incident(
         incident_id,
         current_user,
@@ -1474,12 +1607,28 @@ def en_route_sos(
         campus_id=incident.get("campus_id"),
         incident_id=incident_id,
         push_fn=fcm_service.send_incident_update_push,
+        exclude_user_ids=db._get_masked_guard_ids(updated),
         student_id=updated["user_id"],
         lifecycle_state="responding",
         acknowledged_by=updated.get("acknowledged_by"),
         actor_id=actor_id,
         timestamp=updated.get("responding_at"),
     )
+    is_duress = (
+        bool(updated.get("is_duress", False))
+        or updated.get("status") == "DURESS_ACTIVE"
+    )
+    if not is_duress and updated.get("status") == "ACTIVE":
+        _queue_user_fcm(
+            background_tasks,
+            user_id=updated["user_id"],
+            incident_id=incident_id,
+            push_fn=fcm_service.send_student_status_push,
+            student_id=updated["user_id"],
+            lifecycle_state="responding",
+            status_message="Guard is on the way",
+            timestamp=updated.get("responding_at"),
+        )
     return _build_transition_response(updated, actor_id=actor_id)
 
 
@@ -1495,6 +1644,7 @@ def request_resolve_sos(
     current_user: Dict[str, Any] = Depends(auth.require_role("guard")),
 ):
     _process_expired_resolve_requests(background_tasks=background_tasks)
+    _process_unacknowledged_escalations(background_tasks=background_tasks)
     incident = _authorize_responder_incident(
         incident_id,
         current_user,
@@ -1672,6 +1822,15 @@ def respond_to_resolve_request(
             detail="No resolve request found for this incident.",
         )
 
+    if outcome == "late_reopened" and updated is not None:
+        _dispatch_late_duress_reopen_push(updated, background_tasks=background_tasks)
+        return ResolveRequestRespondResponse(
+            decision="confirm",
+            action="FAKE_CANCEL_CONTINUE_SILENTLY",
+            status="ACTIVE",
+            incident_id=incident_id,
+        )
+
     if outcome == "duress" and updated is not None:
         masked_guard = updated.get("duress_masked_for_guard")
         campus_id = updated.get("campus_id")
@@ -1794,6 +1953,7 @@ def admin_close_sos(
     current_user: Dict[str, Any] = Depends(auth.require_role("admin")),
 ):
     _process_expired_resolve_requests(background_tasks=background_tasks)
+    _process_unacknowledged_escalations(background_tasks=background_tasks)
     actor_id = current_user["sub"]
     updated, outcome = db.admin_close_incident(
         incident_id,
@@ -1809,13 +1969,20 @@ def admin_close_sos(
     if outcome == "conflict":
         return _conflict_response_for_incident(updated, expected_state="responding")
 
+    masked_guards_on_close = db._get_masked_guard_ids(updated)
     _queue_campus_fcm(
         background_tasks,
         campus_id=updated.get("campus_id"),
         incident_id=incident_id,
         push_fn=fcm_service.send_sos_cancelled_push,
+        exclude_user_ids=masked_guards_on_close,
         student_id=updated["user_id"],
         timestamp=updated.get("admin_closed_at") or updated.get("resolved_at"),
+    )
+    was_duress = (
+        bool(updated.get("is_duress", False))
+        or updated.get("status") == "DURESS_ACTIVE"
+        or bool(updated.get("duress_masked_for_guard"))
     )
     _queue_user_fcm(
         background_tasks,
@@ -1824,6 +1991,7 @@ def admin_close_sos(
         push_fn=fcm_service.send_student_sos_closed_push,
         student_id=updated["user_id"],
         closed_reason=updated.get("admin_closed_reason") or payload.reason,
+        is_duress=was_duress,
         timestamp=updated.get("admin_closed_at") or updated.get("resolved_at"),
     )
     return _build_transition_response(updated, actor_id=actor_id)
@@ -1867,11 +2035,16 @@ def _apply_student_cancel_or_duress(
         return "STOP_ALL", "RESOLVED", resolved_incident_id
 
     if resolved_incident_id is not None:
-        db.cancel_incident_by_student(
+        updated_duress, reopened = db.cancel_incident_by_student(
             resolved_incident_id,
             student_id=student_id,
             is_duress=True,
         )
+        if reopened and updated_duress is not None:
+            _dispatch_late_duress_reopen_push(
+                updated_duress,
+                background_tasks=background_tasks,
+            )
     return "FAKE_CANCEL_CONTINUE_SILENTLY", "ACTIVE", resolved_incident_id
 
 
@@ -1982,6 +2155,7 @@ def get_active_incidents(
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
     _process_expired_resolve_requests(background_tasks=background_tasks)
+    _process_unacknowledged_escalations(background_tasks=background_tasks)
     requested_campus = campus_id.strip() if campus_id and campus_id.strip() else None
     if current_user["role"] == "guard":
         guard_campus = auth.require_user_campus(current_user)
