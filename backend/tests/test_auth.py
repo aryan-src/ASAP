@@ -676,6 +676,7 @@ def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):
         campus_id=None,
         real_pin_hash=None,
         duress_pin_hash=None,
+        offline_pin_bundle=None,
     ):
         seeded[campus_reg_id] = {
             "campus_reg_id": campus_reg_id,
@@ -685,6 +686,7 @@ def test_seed_users_provisions_expected_accounts_with_hashes(monkeypatch):
             "password_hash": password_hash,
             "real_pin_hash": real_pin_hash,
             "duress_pin_hash": duress_pin_hash,
+            "offline_pin_bundle": offline_pin_bundle,
         }
         return seeded[campus_reg_id]
 

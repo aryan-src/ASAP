@@ -147,6 +147,7 @@ def seed_users(
 
         real_pin_hash: Optional[str] = None
         duress_pin_hash: Optional[str] = None
+        offline_pin_bundle: Optional[str] = None
         generated_entry: Dict[str, str] = {"user_id": user_id, "role": role}
 
         if pw_generated:
@@ -159,6 +160,11 @@ def seed_users(
             )
             real_pin_hash = auth.hash_secret(real_pin)
             duress_pin_hash = auth.hash_secret(duress_pin)
+            offline_pin_bundle = auth.build_offline_pin_bundle(
+                user_id,
+                real_pin=real_pin,
+                duress_pin=duress_pin,
+            )
             if real_gen:
                 generated_entry["real_pin"] = real_pin
             if duress_gen:
@@ -172,6 +178,7 @@ def seed_users(
             password_hash=password_hash,
             real_pin_hash=real_pin_hash,
             duress_pin_hash=duress_pin_hash,
+            offline_pin_bundle=offline_pin_bundle,
         )
 
         if len(generated_entry) > 2:

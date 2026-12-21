@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT,
     real_pin_hash TEXT,
     duress_pin_hash TEXT,
+    offline_pin_bundle TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS sanctuaries (
 CREATE TABLE IF NOT EXISTS incidents (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
+    client_sos_id TEXT,
     campus_id TEXT REFERENCES campuses(id),
     latitude FLOAT8,
     longitude FLOAT8,
@@ -70,6 +72,17 @@ CREATE TABLE IF NOT EXISTS incidents (
     visual_otp_code TEXT NOT NULL,
     nearest_sanctuary_id TEXT REFERENCES sanctuaries(id),
     created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_user_client_sos_id
+    ON incidents(user_id, client_sos_id)
+    WHERE client_sos_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS cancelled_client_sos (
+    user_id TEXT NOT NULL,
+    client_sos_id TEXT NOT NULL,
+    cancelled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, client_sos_id)
 );
 
 -- 5. INCIDENT EVENTS TABLE (Append-only lifecycle audit log)

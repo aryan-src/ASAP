@@ -99,6 +99,7 @@ local_incidents_db: Dict[str, Dict[str, Any]] = {}
 local_incident_events: List[Dict[str, Any]] = []
 local_fcm_tokens: Dict[str, Dict[str, Any]] = {}
 local_users_db: Dict[str, Dict[str, Any]] = {}
+local_cancelled_client_sos: set[Tuple[str, str]] = set()
 _local_lifecycle_lock = threading.RLock()
 
 _supabase_client: Optional[Client] = None
@@ -117,6 +118,7 @@ def clear_local_mock_stores() -> None:
         local_incident_events.clear()
         local_fcm_tokens.clear()
         local_users_db.clear()
+        local_cancelled_client_sos.clear()
 
 
 def seed_mock_defaults() -> None:
@@ -128,7 +130,10 @@ def seed_mock_defaults() -> None:
         local_sanctuaries_db[item["id"]] = dict(item)
 
 
-def seed_mock_users(hash_fn: Callable[[str], str]) -> List[Dict[str, str]]:
+def seed_mock_users(
+    hash_fn: Callable[[str], str],
+    offline_bundle_fn: Optional[Callable[..., Optional[str]]] = None,
+) -> List[Dict[str, str]]:
     """
     Dev-only helper: seed in-memory ADM_01, GRD_01, and STU_101 on Test Campus (mock)
     with random one-time credentials. Refuses to run unless ASAP_USE_LOCAL_MOCK=1.
@@ -170,6 +175,13 @@ def seed_mock_users(hash_fn: Callable[[str], str]) -> List[Dict[str, str]]:
             duress_pin_hash = hash_fn(duress_pin)
             entry["real_pin"] = real_pin
             entry["duress_pin"] = duress_pin
+            offline_bundle = (
+                offline_bundle_fn(uid, real_pin=real_pin, duress_pin=duress_pin)
+                if offline_bundle_fn is not None
+                else None
+            )
+        else:
+            offline_bundle = None
 
         upsert_user(
             campus_reg_id=uid,
@@ -179,6 +191,7 @@ def seed_mock_users(hash_fn: Callable[[str], str]) -> List[Dict[str, str]]:
             password_hash=hash_fn(password),
             real_pin_hash=real_pin_hash,
             duress_pin_hash=duress_pin_hash,
+            offline_pin_bundle=offline_bundle,
         )
         created.append(entry)
 
@@ -409,7 +422,7 @@ def get_user_by_reg_id(campus_reg_id: str) -> Optional[Dict[str, Any]]:
                 client.table("users")
                 .select(
                     "campus_reg_id, full_name, role, campus_id, "
-                    "password_hash, real_pin_hash, duress_pin_hash"
+                    "password_hash, real_pin_hash, duress_pin_hash, offline_pin_bundle"
                 )
                 .eq("campus_reg_id", campus_reg_id)
                 .limit(1)
@@ -436,6 +449,7 @@ def upsert_user(
     campus_id: Optional[str] = None,
     real_pin_hash: Optional[str] = None,
     duress_pin_hash: Optional[str] = None,
+    offline_pin_bundle: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create or update a user with hashed credentials (never plaintext PINs)."""
     client = get_supabase_client()
@@ -451,6 +465,11 @@ def upsert_user(
             "password_hash": password_hash,
             "real_pin_hash": real_pin_hash,
             "duress_pin_hash": duress_pin_hash,
+            "offline_pin_bundle": (
+                offline_pin_bundle
+                if offline_pin_bundle is not None
+                else existing.get("offline_pin_bundle")
+            ),
             "fcm_token": existing.get("fcm_token"),
         }
         local_users_db[campus_reg_id] = record
@@ -465,6 +484,8 @@ def upsert_user(
         "real_pin_hash": real_pin_hash,
         "duress_pin_hash": duress_pin_hash,
     }
+    if offline_pin_bundle is not None:
+        payload["offline_pin_bundle"] = offline_pin_bundle
     try:
         existing = (
             client.table("users")
@@ -481,6 +502,33 @@ def upsert_user(
     except Exception as exc:
         logger.error("Failed to upsert user %s: %s", campus_reg_id, exc, exc_info=True)
         raise
+
+
+def update_user_offline_pin_bundle(
+    campus_reg_id: str,
+    offline_pin_bundle: str,
+) -> None:
+    """Persist a student's salted PBKDF2 offline PIN verifier bundle."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return
+        with _local_lifecycle_lock:
+            user = local_users_db.get(campus_reg_id)
+            if user is not None:
+                user["offline_pin_bundle"] = offline_pin_bundle
+        return
+
+    try:
+        client.table("users").update(
+            {"offline_pin_bundle": offline_pin_bundle}
+        ).eq("campus_reg_id", campus_reg_id).execute()
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist offline_pin_bundle for %s: %s",
+            campus_reg_id,
+            exc,
+        )
 
 
 def upsert_user_fcm_token(
@@ -702,8 +750,111 @@ def get_incident_events(incident_id: str) -> List[Dict[str, Any]]:
     return list(resp.data or [])
 
 
-def create_incident(incident_record: Dict[str, Any]) -> None:
-    """Persist a newly triggered SOS incident and initial event to PostgreSQL or mock."""
+def _build_nearest_haven_summary(
+    row: Dict[str, Any],
+    sanc_map: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    lat = row.get("latitude")
+    lon = row.get("longitude")
+    sanc_id = row.get("nearest_sanctuary_id")
+    if not sanc_id or sanc_id not in sanc_map or lat is None or lon is None:
+        return None
+    s = sanc_map[sanc_id]
+    dist = haversine_meters(lat, lon, s["latitude"], s["longitude"])
+    return {
+        "id": s["id"],
+        "name": s["name"],
+        "distance_m": round(dist, 1),
+        "latitude": s["latitude"],
+        "longitude": s["longitude"],
+    }
+
+
+def is_client_sos_cancelled(student_id: str, client_sos_id: str) -> bool:
+    """Return True if a real-PIN cancel tombstone exists for (student_id, client_sos_id)."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return False
+        with _local_lifecycle_lock:
+            return (student_id, client_sos_id) in local_cancelled_client_sos
+
+    resp = (
+        client.table("cancelled_client_sos")
+        .select("client_sos_id")
+        .eq("user_id", student_id)
+        .eq("client_sos_id", client_sos_id)
+        .limit(1)
+        .execute()
+    )
+    return bool(resp.data)
+
+
+def record_cancelled_client_sos(student_id: str, client_sos_id: str) -> None:
+    """Record a real-PIN cancel tombstone so delayed trigger retries cannot resurrect it."""
+    ts = datetime.now(timezone.utc).isoformat()
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            local_cancelled_client_sos.add((student_id, client_sos_id))
+        return
+
+    client.table("cancelled_client_sos").upsert(
+        {
+            "user_id": student_id,
+            "client_sos_id": client_sos_id,
+            "cancelled_at": ts,
+        },
+        on_conflict="user_id,client_sos_id",
+    ).execute()
+
+
+def get_incident_by_client_sos_id(
+    student_id: str,
+    client_sos_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Look up an incident by (user_id, client_sos_id) for idempotency / offline cancel."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return None
+        with _local_lifecycle_lock:
+            for inc in local_incidents_db.values():
+                if (
+                    inc.get("user_id") == student_id
+                    and inc.get("client_sos_id") == client_sos_id
+                ):
+                    return _normalize_incident_id_key(inc)
+            return None
+
+    resp = (
+        client.table("incidents")
+        .select("*")
+        .eq("user_id", student_id)
+        .eq("client_sos_id", client_sos_id)
+        .limit(1)
+        .execute()
+    )
+    if not resp.data:
+        return None
+    row = _normalize_incident_id_key(resp.data[0])
+    if row.get("nearest_haven") is None and row.get("nearest_sanctuary_id"):
+        sanc_map = get_sanctuaries_map(
+            campus_id=row.get("campus_id"),
+            active_only=False,
+        )
+        row["nearest_haven"] = _build_nearest_haven_summary(row, sanc_map)
+    return row
+
+
+def create_incident(incident_record: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """
+    Persist a newly triggered SOS incident and initial event to PostgreSQL or mock.
+    Returns (incident_record, created) so concurrent idempotent retries with the same
+    (user_id, client_sos_id) resolve to the existing incident without duplicating.
+    """
     incident_record.setdefault("lifecycle_state", "triggered")
     incident_record.setdefault("acknowledged_by", None)
     incident_record.setdefault("acknowledged_at", None)
@@ -714,6 +865,8 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
     incident_record.setdefault("resolved_outcome", None)
     incident_record.setdefault("resolved_note", None)
 
+    client_sos_id = incident_record.get("client_sos_id")
+
     client = get_supabase_client()
     if client is None:
         if not _is_test_mock_mode():
@@ -723,6 +876,13 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
             incident_record["incident_id"],
         )
         with _local_lifecycle_lock:
+            if client_sos_id:
+                for existing in local_incidents_db.values():
+                    if (
+                        existing.get("user_id") == incident_record["user_id"]
+                        and existing.get("client_sos_id") == client_sos_id
+                    ):
+                        return _normalize_incident_id_key(existing), False
             local_incidents_db[incident_record["incident_id"]] = incident_record
             local_incident_events.append(
                 {
@@ -734,12 +894,13 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
                     "created_at": incident_record["created_at"],
                 }
             )
-        return
+        return _normalize_incident_id_key(incident_record), True
 
     nearest = incident_record.get("nearest_haven")
     row = {
         "id": incident_record["incident_id"],
         "user_id": incident_record["user_id"],
+        "client_sos_id": client_sos_id,
         "campus_id": incident_record.get("campus_id"),
         "latitude": incident_record.get("latitude"),
         "longitude": incident_record.get("longitude"),
@@ -767,7 +928,14 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
             created_at=row["created_at"],
         )
         logger.info("Persisted incident %s to Supabase PostgreSQL.", row["id"])
+        return _normalize_incident_id_key(incident_record), True
     except Exception as exc:
+        err_text = str(exc).lower()
+        err_code = getattr(exc, "code", None)
+        if client_sos_id and (err_code == "23505" or "23505" in err_text or "duplicate key" in err_text):
+            existing = get_incident_by_client_sos_id(incident_record["user_id"], client_sos_id)
+            if existing is not None:
+                return existing, False
         logger.error("Supabase incident insert failed for %s: %s", row["id"], exc, exc_info=True)
         raise
 
@@ -1320,18 +1488,7 @@ def list_active_incidents(
     for row in rows:
         lat = row.get("latitude")
         lon = row.get("longitude")
-        sanc_id = row.get("nearest_sanctuary_id")
-        nearest_haven = None
-        if sanc_id and sanc_id in sanc_map and lat is not None and lon is not None:
-            s = sanc_map[sanc_id]
-            dist = haversine_meters(lat, lon, s["latitude"], s["longitude"])
-            nearest_haven = {
-                "id": s["id"],
-                "name": s["name"],
-                "distance_m": round(dist, 1),
-                "latitude": s["latitude"],
-                "longitude": s["longitude"],
-            }
+        nearest_haven = _build_nearest_haven_summary(row, sanc_map)
 
         loc_status = row.get("location_status") or (
             "unavailable" if (lat is None or lon is None) else "live"

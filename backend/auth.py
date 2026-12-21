@@ -1,5 +1,9 @@
+import hashlib
+import hmac
 import ipaddress
+import json
 import os
+import secrets
 import threading
 import time
 from collections import defaultdict
@@ -100,6 +104,133 @@ def verify_student_pin(user_record: Optional[Dict[str, Any]], candidate_pin: str
         return "real"
     if duress_match:
         return "duress"
+    return None
+
+
+OFFLINE_PBKDF2_ITERATIONS = 10_000
+
+
+def _derive_offline_slot(user_id: str, cap_nonce: str, kind: str, pin: str) -> Dict[str, str]:
+    """Derive salted PBKDF2-HMAC-SHA256 verifier + PIN-masked capability secret (never stores plaintext PIN)."""
+    salt = secrets.token_bytes(16)
+    derived = hashlib.pbkdf2_hmac(
+        "sha256",
+        pin.encode("utf-8"),
+        salt,
+        OFFLINE_PBKDF2_ITERATIONS,
+        dklen=64,
+    )
+    verifier = derived[:32]
+    wrap_key = derived[32:]
+    cap_secret = hmac.new(
+        get_jwt_secret().encode("utf-8"),
+        f"asap:offline_cap:{kind}:{user_id}:{cap_nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    wrapped_cap = bytes(a ^ b for a, b in zip(cap_secret, wrap_key))
+    return {
+        "salt": salt.hex(),
+        "verifier": verifier.hex(),
+        "wrapped_cap": wrapped_cap.hex(),
+    }
+
+
+def build_offline_pin_bundle(
+    user_id: str,
+    *,
+    real_pin: Optional[str] = None,
+    duress_pin: Optional[str] = None,
+    existing_bundle_json: Optional[str] = None,
+) -> Optional[str]:
+    """Build or merge a student's salted offline PIN verification bundle without storing plaintext PINs."""
+    bundle: Dict[str, Any] = {
+        "v": 1,
+        "alg": "pbkdf2_sha256",
+        "iter": OFFLINE_PBKDF2_ITERATIONS,
+        "cap_nonce": secrets.token_hex(16),
+    }
+    if existing_bundle_json:
+        try:
+            parsed = json.loads(existing_bundle_json)
+            if isinstance(parsed, dict) and isinstance(parsed.get("cap_nonce"), str) and parsed["cap_nonce"]:
+                bundle["cap_nonce"] = parsed["cap_nonce"]
+                for slot in ("real", "duress"):
+                    if isinstance(parsed.get(slot), dict):
+                        bundle[slot] = parsed[slot]
+        except Exception:
+            pass
+
+    cap_nonce = str(bundle["cap_nonce"])
+    if real_pin is not None:
+        bundle["real"] = _derive_offline_slot(user_id, cap_nonce, "real", real_pin)
+    if duress_pin is not None:
+        bundle["duress"] = _derive_offline_slot(user_id, cap_nonce, "duress", duress_pin)
+
+    if "real" not in bundle and "duress" not in bundle:
+        return None
+    return json.dumps(bundle, separators=(",", ":"))
+
+
+def verify_offline_proof(
+    user_record: Optional[Dict[str, Any]],
+    *,
+    student_id: str,
+    target_id: str,
+    proof: Dict[str, Any],
+) -> Optional[str]:
+    """
+    Verify an offline-signed cancel/duress proof without needing the plaintext PIN.
+    Returns 'real' or 'duress' on valid HMAC verification; None otherwise.
+    """
+    if not user_record:
+        return None
+    raw_bundle = user_record.get("offline_pin_bundle")
+    if not raw_bundle:
+        return None
+    try:
+        bundle = json.loads(raw_bundle) if isinstance(raw_bundle, str) else raw_bundle
+    except Exception:
+        return None
+    if not isinstance(bundle, dict):
+        return None
+
+    cap_nonce = bundle.get("cap_nonce")
+    action = proof.get("action")
+    proof_target = proof.get("target_id")
+    nonce = proof.get("nonce")
+    issued_at = proof.get("issued_at")
+    signature = proof.get("signature")
+    if (
+        not isinstance(cap_nonce, str)
+        or not cap_nonce
+        or proof_target != target_id
+        or not isinstance(nonce, str)
+        or len(nonce) < 8
+        or not isinstance(issued_at, str)
+        or not issued_at
+        or not isinstance(signature, str)
+    ):
+        return None
+
+    if action == "STOP_ALL":
+        kind = "real"
+    elif action == "FAKE_CANCEL_CONTINUE_SILENTLY":
+        kind = "duress"
+    else:
+        return None
+
+    if not isinstance(bundle.get(kind), dict):
+        return None
+
+    cap_secret = hmac.new(
+        get_jwt_secret().encode("utf-8"),
+        f"asap:offline_cap:{kind}:{student_id}:{cap_nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    msg = f"{student_id}|{target_id}|{action}|{nonce}|{issued_at}".encode("utf-8")
+    expected_sig = hmac.new(cap_secret, msg, hashlib.sha256).hexdigest()
+    if hmac.compare_digest(expected_sig, signature.lower()):
+        return kind
     return None
 
 

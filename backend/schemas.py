@@ -24,6 +24,7 @@ class LoginResponse(BaseModel):
     role: str
     user_id: str
     campus_id: Optional[str] = None
+    offline_pin_bundle: Optional[str] = None
 
 
 class NearestHavenResponse(BaseModel):
@@ -36,6 +37,7 @@ class NearestHavenResponse(BaseModel):
 
 class SOSTriggerRequest(BaseModel):
     user_id: Optional[str] = None
+    client_sos_id: Optional[str] = Field(default=None, min_length=4, max_length=128)
     latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     location_source: Optional[LocationSource] = None
@@ -91,14 +93,47 @@ class AudioUploadResponse(BaseModel):
     hash_verified: bool
 
 
+class OfflineProofPayload(BaseModel):
+    target_id: str = Field(..., min_length=1, max_length=128)
+    action: Literal["STOP_ALL", "FAKE_CANCEL_CONTINUE_SILENTLY"]
+    nonce: str = Field(..., min_length=8, max_length=128)
+    issued_at: str = Field(..., min_length=1, max_length=64)
+    signature: str = Field(..., min_length=32, max_length=128)
+
+
 class SOSCancelRequest(BaseModel):
     user_id: Optional[str] = None
-    pin: str = Field(..., min_length=1)
+    pin: Optional[str] = Field(default=None, min_length=1)
+    offline_proof: Optional[OfflineProofPayload] = None
+
+    @model_validator(mode="after")
+    def validate_pin_or_proof(self) -> "SOSCancelRequest":
+        if self.pin is None and self.offline_proof is None:
+            raise ValueError("Either pin or offline_proof must be provided")
+        return self
 
 
 class SOSCancelResponse(BaseModel):
     action: str
     status: str
+
+
+class SOSCancelByClientRequest(BaseModel):
+    client_sos_id: str = Field(..., min_length=4, max_length=128)
+    pin: Optional[str] = Field(default=None, min_length=1)
+    offline_proof: Optional[OfflineProofPayload] = None
+
+    @model_validator(mode="after")
+    def validate_pin_or_proof(self) -> "SOSCancelByClientRequest":
+        if self.pin is None and self.offline_proof is None:
+            raise ValueError("Either pin or offline_proof must be provided")
+        return self
+
+
+class SOSCancelByClientResponse(BaseModel):
+    action: str
+    status: str
+    incident_id: Optional[str] = None
 
 
 class PinVerifyRequest(BaseModel):

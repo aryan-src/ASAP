@@ -34,7 +34,8 @@ Rate-limited to **5 failed attempts per `user_id`** and **100 failed attempts pe
   "access_token": "<jwt>",
   "role": "student",
   "user_id": "<campus_reg_id>",
-  "campus_id": "<campus_id>"
+  "campus_id": "<campus_id>",
+  "offline_pin_bundle": "<salted PBKDF2 verifier JSON for student offline PIN cancel (null for non-students)>"
 }
 ```
 
@@ -67,11 +68,12 @@ Verifies the student's deactivation/duress PIN in constant time against hashed `
 
 ## 1. POST /api/v1/sos/trigger
 **Allowed role:** `student` only (`403` for `guard`, `admin`, or an unassigned student without `campus_id`).  
-Student identity (`sub`) and campus (`campus_id`) come from the JWT. Searches `sanctuaries:<campus_id>` using the campus's `radius_m` and `min_radius_m` config when coordinates are available (skips sanctuary matching when `location_status` is `"unavailable"`), and dispatches FCM push alerts only to `guard`/`sanctuary_hub` responders of that campus. Server authoritatively classifies `location_status` as `"unavailable"` (coordinates omitted or `location_source == "unavailable"`), `"stale"` (`location_source == "last_known"` or `location_age_seconds > 60`), or `"live"`. Coordinates `(0, 0)` (Null Island), partial coordinates, and out-of-range coordinates are rejected with `422 Unprocessable Entity`. If `user_id` is included in the body and does not match the token, the request is rejected with `403 Forbidden`.
+Student identity (`sub`) and campus (`campus_id`) come from the JWT. Accepts an optional client-generated `client_sos_id` idempotency key so retries after a dropped/timed-out HTTP response return the existing incident (`200 OK`) instead of creating duplicates; if a real-PIN cancel tombstone already exists for `(sub, client_sos_id)`, returns a resolved response (`200 OK`) without creating an active alert (duress PINs are never tombstoned). Responder FCM token lookup and push dispatch run asynchronously in background tasks. Searches `sanctuaries:<campus_id>` using the campus's `radius_m` and `min_radius_m` config when coordinates are available (skips sanctuary matching when `location_status` is `"unavailable"`), and dispatches FCM push alerts only to `guard`/`sanctuary_hub` responders of that campus. Server authoritatively classifies `location_status` as `"unavailable"` (coordinates omitted or `location_source == "unavailable"`), `"stale"` (`location_source == "last_known"` or `location_age_seconds > 60`), or `"live"`. Coordinates `(0, 0)` (Null Island), partial coordinates, and out-of-range coordinates are rejected with `422 Unprocessable Entity`. If `user_id` is included in the body and does not match the token, the request is rejected with `403 Forbidden`.
 
 ### Request Body (JSON)
 ```json
 {
+  "client_sos_id": "OFFLINE_1766292544583_412093",
   "latitude": 10.000000,
   "longitude": 10.000000,
   "location_source": "live",
@@ -148,9 +150,13 @@ Lists an incident's audio chunks with short-lived signed URLs (10-minute / 600s 
 
 ---
 
-## 3. POST /api/v1/sos/{incident_id}/cancel
+## 3. POST /api/v1/sos/{incident_id}/cancel and POST /api/v1/sos/cancel-by-client
 **Allowed role:** `student` only (`403` for `guard` or `admin`, if the incident belongs to another student, or if a supplied `user_id` mismatches the token).  
-Verifies the submitted PIN in constant time against the student's hashed `real_pin_hash` and `duress_pin_hash` provisioned by the seed script. Shares the per-student **5 wrong attempts per 10-minute window** rate limiter (`429`) with `POST /api/v1/auth/verify-pin`.
+Verifies the submitted PIN in constant time against the student's hashed `real_pin_hash` and `duress_pin_hash` provisioned by the seed script — or verifies an incident-bound `offline_proof` HMAC signed with the student's PIN-unwrapped capability key when syncing an offline real-cancel or duress decision on reconnect (never storing plaintext PINs on disk). Shares the per-student **5 wrong attempts per 10-minute window** rate limiter (`429`) with `POST /api/v1/auth/verify-pin`.
+
+`POST /api/v1/sos/cancel-by-client` reconciles queued or unconfirmed SOS alerts by `client_sos_id`:
+* If the incident already exists on the server (e.g. lost-response `trigger` timeout), Real PIN resolves it (`RESOLVED`, `"student_cancelled"`) and records a `(student_id, client_sos_id)` tombstone; Duress PIN marks `is_duress = true` and keeps it `ACTIVE`.
+* If the server never received the initial trigger, Real PIN records a cancel tombstone (blocking delayed triggers) while Duress PIN **never tombstones** so reconnect delivers the queued alert with `is_duress = true`.
 
 ### Request Body (JSON)
 ```json
@@ -158,6 +164,7 @@ Verifies the submitted PIN in constant time against the student's hashed `real_p
   "pin": "<student_pin>"
 }
 ```
+*(Or `"offline_proof": { "target_id": "...", "action": "...", "nonce": "...", "issued_at": "...", "signature": "..." }` when syncing a locally verified offline decision. `/sos/cancel-by-client` also includes `"client_sos_id": "<local_id>"`.)*
 
 ### Response Scenarios
 * **Real Deactivation PIN:**
