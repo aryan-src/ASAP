@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:asap_core/asap_core.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +12,7 @@ import 'package:mobile_app/services/auth_session_service.dart';
 import 'package:mobile_app/services/device_status_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
 import 'package:mobile_app/services/location_service.dart';
+import 'package:mobile_app/services/offline_pin_service.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -35,6 +37,7 @@ class AsapApp extends StatefulWidget {
   final Future<SosLocationFix> Function()? locationProvider;
   final Future<bool> Function(Uri uri)? smsLauncher;
   final String? smsFallbackPhone;
+  final Duration? myActivePollInterval;
 
   const AsapApp({
     super.key,
@@ -49,6 +52,7 @@ class AsapApp extends StatefulWidget {
     this.locationProvider,
     this.smsLauncher,
     this.smsFallbackPhone,
+    this.myActivePollInterval,
   });
 
   @override
@@ -191,6 +195,7 @@ class _AsapAppState extends State<AsapApp> {
                   locationProvider: widget.locationProvider,
                   smsLauncher: widget.smsLauncher,
                   smsFallbackPhone: widget.smsFallbackPhone,
+                  myActivePollInterval: widget.myActivePollInterval,
                   autoStartCountdown: _autoStartEmergencyCountdown,
                   onEmergencyStateChanged: (active) {
                     _isEmergencyFlowActive = active;
@@ -227,6 +232,7 @@ class SosHomeScreen extends StatefulWidget {
   final Future<SosLocationFix> Function()? locationProvider;
   final Future<bool> Function(Uri uri)? smsLauncher;
   final String? smsFallbackPhone;
+  final Duration? myActivePollInterval;
   final bool autoStartCountdown;
   final void Function(bool isActive)? onEmergencyStateChanged;
   final Future<void> Function()? onSignOutRequested;
@@ -244,6 +250,7 @@ class SosHomeScreen extends StatefulWidget {
     this.locationProvider,
     this.smsLauncher,
     this.smsFallbackPhone,
+    this.myActivePollInterval,
     this.autoStartCountdown = false,
     this.onEmergencyStateChanged,
     this.onSignOutRequested,
@@ -253,7 +260,8 @@ class SosHomeScreen extends StatefulWidget {
   State<SosHomeScreen> createState() => _SosHomeScreenState();
 }
 
-class _SosHomeScreenState extends State<SosHomeScreen> {
+class _SosHomeScreenState extends State<SosHomeScreen>
+    with WidgetsBindingObserver {
   // Configurable via --dart-define=ASAP_API_BASE_URL=... or saved on LoginScreen
   late final TextEditingController _urlController = TextEditingController(
     text: widget.authSession.baseUrl,
@@ -272,6 +280,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   double _cancelSlideValue = 0.0;
 
   // Active SOS response state
+  String? _activeClientSosId;
   SosTriggerResult? _activeResult;
   SosLocationFix? _lastLocation;
   late final AudioEvidenceService _audioService = AudioEvidenceService(
@@ -283,12 +292,18 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   );
   AudioEvidenceState _audioState = const AudioEvidenceState();
   bool _isFakeIdleStealth = false;
+  bool _showCancelledBanner = false;
   bool _isPinDialogOpen = false;
+  bool _isResolveConfirmDialogOpen = false;
+  bool _isMyActivePolling = false;
+  Timer? _myActivePollTimer;
+  String? _lastHandledResolveRequestedAt;
   String? _smsFallbackStatusMessage;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _campusName = widget.authSession.campusName;
     if (Platform.environment['FLUTTER_TEST'] != 'true' ||
         widget.offlineQueue.dbPathOverride != null) {
@@ -306,12 +321,22 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     }
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_pollMyActive());
+    }
+  }
+
   Future<void> _initOfflineQueue() async {
     await widget.offlineQueue.startConnectivityMonitor(
       getBaseUrl: () => _urlController.text,
       getCurrentUserId: () => widget.authSession.userId,
       hasActiveToken: () => widget.authSession.isAuthenticated,
       onSosSynced: _handleOfflineSosSynced,
+      onReconnected: () {
+        unawaited(_pollMyActive());
+      },
     );
     if (widget.authSession.isAuthenticated) {
       unawaited(_syncCampusConfig());
@@ -358,6 +383,8 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         _activeResult = syncedResult;
       });
     }
+    _startMyActivePoller();
+    unawaited(_pollMyActive());
     if (!_isFakeIdleStealth) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -408,8 +435,122 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     );
   }
 
+  void _startMyActivePoller() {
+    if (Platform.environment['FLUTTER_TEST'] == 'true' &&
+        widget.myActivePollInterval == null) {
+      return;
+    }
+    _myActivePollTimer?.cancel();
+    final interval = widget.myActivePollInterval ?? const Duration(seconds: 5);
+    _myActivePollTimer = Timer.periodic(interval, (_) {
+      unawaited(_pollMyActive());
+    });
+  }
+
+  void _stopMyActivePoller({bool resetDedup = true}) {
+    _myActivePollTimer?.cancel();
+    _myActivePollTimer = null;
+    if (resetDedup) {
+      _lastHandledResolveRequestedAt = null;
+    }
+  }
+
+  Future<void> _handleExplicitClosedByServer() async {
+    if (!mounted) return;
+    _stopMyActivePoller();
+    if (_isResolveConfirmDialogOpen || _isPinDialogOpen) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      _isResolveConfirmDialogOpen = false;
+      _isPinDialogOpen = false;
+    }
+    await _audioService.stop();
+    await EmergencyPlatformService.stopForegroundService();
+    widget.onEmergencyStateChanged?.call(false);
+    if (!mounted) return;
+    final wasStealth = _isFakeIdleStealth;
+    setState(() {
+      _screenState = SosScreenState.idle;
+      _isFakeIdleStealth = false;
+      _showCancelledBanner = true;
+      _smsFallbackStatusMessage = null;
+      _activeClientSosId = null;
+      _activeResult = null;
+      _lastLocation = null;
+      _audioState = const AudioEvidenceState();
+      _cancelSlideValue = 0.0;
+    });
+    if (!wasStealth) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Alert Closed — System Normal'),
+          backgroundColor: Color(0xFF1F6F3D),
+          duration: Duration(seconds: 3),
+        ),
+      );
+    }
+  }
+
+  Future<void> _pollMyActive() async {
+    if (_isMyActivePolling || !mounted || !widget.authSession.isAuthenticated) {
+      return;
+    }
+    final activeRes = _activeResult;
+    if (activeRes == null || activeRes.incidentId.startsWith('OFFLINE_')) {
+      return;
+    }
+    if (_screenState != SosScreenState.active && !_isFakeIdleStealth) {
+      return;
+    }
+
+    _isMyActivePolling = true;
+    try {
+      final res = await ApiService.fetchMyActiveSos(
+        _urlController.text,
+        currentIncidentId: activeRes.incidentId,
+        client: widget.httpClient,
+      );
+      if (!mounted) return;
+
+      // Never stop recording or clear state when my-active merely reports no active
+      // incident (which is expected for covert duress). Only an explicit closed signal may stop.
+      if (res.explicitlyClosed &&
+          res.closedIncidentId != null &&
+          res.closedIncidentId == activeRes.incidentId) {
+        await _handleExplicitClosedByServer();
+        return;
+      }
+
+      if (!res.hasActiveIncident || _isFakeIdleStealth) {
+        return;
+      }
+
+      final req = res.resolveRequest;
+      if (req != null && req.isPending) {
+        final targetIncidentId = res.incidentId ?? activeRes.incidentId;
+        final reqKey = req.requestedAt ?? 'pending:$targetIncidentId';
+        if (!_isResolveConfirmDialogOpen &&
+            !_isPinDialogOpen &&
+            _lastHandledResolveRequestedAt != reqKey) {
+          unawaited(
+            _showResolveConfirmDialog(
+              incidentId: targetIncidentId,
+              reqKey: reqKey,
+              resolveRequest: req,
+            ),
+          );
+        }
+      }
+    } catch (_) {
+      // Network/transient poll failure never disrupts active SOS or audio recording.
+    } finally {
+      _isMyActivePolling = false;
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopMyActivePoller();
     widget.onEmergencyStateChanged?.call(false);
     _countdownTimer?.cancel();
     if (identical(widget.offlineQueue, OfflineQueueService.instance)) {
@@ -469,6 +610,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
     setState(() {
       _isFakeIdleStealth = false;
+      _showCancelledBanner = false;
       _smsFallbackStatusMessage = null;
       _screenState = SosScreenState.countdown;
       _secondsRemaining = 5;
@@ -533,11 +675,14 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
     final int? batteryLevel = await widget.deviceStatus.readBatteryLevel();
     final String? queueOwnerId = widget.authSession.lastKnownUserId;
+    final String clientSosId =
+        'OFFLINE_${DateTime.now().millisecondsSinceEpoch}_${math.Random().nextInt(999999).toString().padLeft(6, '0')}';
 
     if (widget.authSession.isAuthenticated) {
       try {
         final SosTriggerResult result = await ApiService.triggerSos(
           rawBaseUrl: _urlController.text,
+          clientSosId: clientSosId,
           latitude: loc.hasCoordinates ? loc.latitude : null,
           longitude: loc.hasCoordinates ? loc.longitude : null,
           locationSource: loc.source,
@@ -552,6 +697,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
         setState(() {
           _lastLocation = loc;
+          _activeClientSosId = clientSosId;
           _activeResult = result;
           _screenState = SosScreenState.active;
         });
@@ -562,6 +708,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
             userId: widget.authSession.userId,
           ),
         );
+        _startMyActivePoller();
         return;
       } catch (_) {
         // Offline, server unreachable, or expired token (401):
@@ -583,7 +730,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         maxRadiusM: widget.authSession.campusRadiusM ?? 500.0,
       );
     }
-    final String localId = 'OFFLINE_${DateTime.now().millisecondsSinceEpoch}';
+    final String localId = clientSosId;
 
     try {
       await widget.offlineQueue.enqueuePendingSos(
@@ -623,6 +770,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
     setState(() {
       _lastLocation = loc;
+      _activeClientSosId = clientSosId;
       _activeResult = offlineResult;
       _screenState = SosScreenState.active;
     });
@@ -650,6 +798,9 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         if (mounted) {
           setState(() => _audioState = state);
         }
+      },
+      onIncidentClosed: () {
+        unawaited(_handleExplicitClosedByServer());
       },
     );
     await EmergencyPlatformService.startForegroundService();
@@ -759,6 +910,8 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
         builder: (_) => _DeactivatePinDialog(
           baseUrl: _urlController.text,
           incidentId: result.incidentId,
+          clientSosId: _activeClientSosId,
+          authSession: widget.authSession,
           offlineQueue: widget.offlineQueue,
           httpClient: widget.httpClient,
         ),
@@ -770,16 +923,18 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
     if (!mounted || cancelRes == null) return;
 
     final String? syncedServerId = result.incidentId.startsWith('OFFLINE_')
-        ? widget.offlineQueue.resolveSyncedIncidentId(result.incidentId)
+        ? (cancelRes.incidentId ??
+            widget.offlineQueue.resolveSyncedIncidentId(result.incidentId))
         : null;
 
     if (cancelRes.isStopAll) {
-      if (result.incidentId.startsWith('OFFLINE_') && syncedServerId == null) {
+      _stopMyActivePoller();
+      if (result.incidentId.startsWith('OFFLINE_')) {
         widget.offlineQueue.markLocalSosCancelled(result.incidentId);
       }
       await _audioService.stop();
       await EmergencyPlatformService.stopForegroundService();
-      if (result.incidentId.startsWith('OFFLINE_') && syncedServerId == null) {
+      if (result.incidentId.startsWith('OFFLINE_')) {
         try {
           await widget.offlineQueue
               .cancelPendingSosAndDeleteAudio(result.incidentId);
@@ -790,7 +945,9 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = false;
+        _showCancelledBanner = true;
         _smsFallbackStatusMessage = null;
+        _activeClientSosId = null;
         _activeResult = null;
         _lastLocation = null;
         _audioState = const AudioEvidenceState();
@@ -798,22 +955,124 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
       });
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('SOS resolved safely.'),
+          content: Text('Alert Cancelled — System Normal'),
           backgroundColor: Color(0xFF1F6F3D),
           duration: Duration(seconds: 3),
         ),
       );
     } else if (cancelRes.isDuressStealth) {
-      if (result.incidentId.startsWith('OFFLINE_') && syncedServerId == null) {
-        try {
-          await widget.offlineQueue.markPendingSosDuress(result.incidentId);
-        } catch (_) {}
+      _stopMyActivePoller();
+      if (result.incidentId.startsWith('OFFLINE_')) {
+        if (syncedServerId != null) {
+          _audioService.updateSyncedIncidentId(syncedServerId);
+          try {
+            await widget.offlineQueue.markLocalSosSynced(
+              result.incidentId,
+              syncedServerId,
+              userId: widget.authSession.lastKnownUserId,
+            );
+          } catch (_) {}
+        } else {
+          try {
+            await widget.offlineQueue.markPendingSosDuress(result.incidentId);
+          } catch (_) {}
+        }
       }
       if (!mounted) return;
-      // Duress PIN: Fake calm idle screen while covert audio & Foreground Service continue!
+      // Duress PIN: identical calm idle screen while covert audio & Foreground Service continue!
       setState(() {
         _screenState = SosScreenState.idle;
         _isFakeIdleStealth = true;
+        _showCancelledBanner = true;
+        _cancelSlideValue = 0.0;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Alert Cancelled — System Normal'),
+          backgroundColor: Color(0xFF1F6F3D),
+          duration: Duration(seconds: 3),
+        ),
+      );
+    }
+  }
+
+  Future<void> _showResolveConfirmDialog({
+    required String incidentId,
+    required String reqKey,
+    required StudentResolveRequest resolveRequest,
+  }) async {
+    if (_isResolveConfirmDialogOpen || !mounted) return;
+    _isResolveConfirmDialogOpen = true;
+    ResolveRespondResult? respondRes;
+    try {
+      respondRes = await showDialog<ResolveRespondResult>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _ResolveConfirmDialog(
+          baseUrl: _urlController.text,
+          incidentId: incidentId,
+          clientSosId: _activeClientSosId,
+          remainingSeconds: resolveRequest.remainingSeconds,
+          authSession: widget.authSession,
+          offlineQueue: widget.offlineQueue,
+          httpClient: widget.httpClient,
+        ),
+      );
+    } finally {
+      _isResolveConfirmDialogOpen = false;
+    }
+
+    if (!mounted || respondRes == null) return;
+
+    _lastHandledResolveRequestedAt = reqKey;
+
+    if (respondRes.isRejected) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'SOS stays ACTIVE — campus responders alerted for admin review.',
+          ),
+          backgroundColor: Color(0xFF9A3412),
+          duration: Duration(seconds: 4),
+        ),
+      );
+      return;
+    }
+
+    if (respondRes.isStopAll) {
+      _stopMyActivePoller();
+      await _audioService.stop();
+      await EmergencyPlatformService.stopForegroundService();
+      widget.onEmergencyStateChanged?.call(false);
+      if (!mounted) return;
+      setState(() {
+        _screenState = SosScreenState.idle;
+        _isFakeIdleStealth = false;
+        _showCancelledBanner = true;
+        _smsFallbackStatusMessage = null;
+        _activeClientSosId = null;
+        _activeResult = null;
+        _lastLocation = null;
+        _audioState = const AudioEvidenceState();
+        _cancelSlideValue = 0.0;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Alert Cancelled — System Normal'),
+          backgroundColor: Color(0xFF1F6F3D),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+
+    if (respondRes.isDuressStealth) {
+      // Identical screen & snackbar to a real confirm while covert recording & Foreground Service continue.
+      _stopMyActivePoller();
+      setState(() {
+        _screenState = SosScreenState.idle;
+        _isFakeIdleStealth = true;
+        _showCancelledBanner = true;
         _cancelSlideValue = 0.0;
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -887,7 +1146,6 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
             ),
           ),
           if (_screenState == SosScreenState.idle &&
-              !_isFakeIdleStealth &&
               widget.onSignOutRequested != null)
             IconButton(
               key: const ValueKey('logout_button'),
@@ -912,7 +1170,9 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
   }
 
   Widget _buildOfflineQueueBanner() {
-    if (_isFakeIdleStealth) return const SizedBox.shrink();
+    if (_isFakeIdleStealth || _showCancelledBanner) {
+      return const SizedBox.shrink();
+    }
     return ValueListenableBuilder<OfflineQueueStatus>(
       valueListenable: widget.offlineQueue.statusNotifier,
       builder: (context, status, _) {
@@ -970,7 +1230,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
 
     return Column(
       children: [
-        if (!_isFakeIdleStealth && (_campusName?.isNotEmpty ?? false)) ...[
+        if (_campusName?.isNotEmpty ?? false) ...[
           Container(
             key: const ValueKey('campus_name_pill'),
             width: double.infinity,
@@ -1072,7 +1332,7 @@ class _SosHomeScreenState extends State<SosHomeScreen> {
           ),
         ),
         _buildOfflineQueueBanner(),
-        if (_isFakeIdleStealth) ...[
+        if (_showCancelledBanner) ...[
           const SizedBox(height: 12),
           Container(
             width: double.infinity,
@@ -1708,12 +1968,16 @@ class FullScreenVisualOtpScreen extends StatelessWidget {
 class _DeactivatePinDialog extends StatefulWidget {
   final String baseUrl;
   final String incidentId;
+  final String? clientSosId;
+  final AuthSessionService authSession;
   final OfflineQueueService offlineQueue;
   final http.Client? httpClient;
 
   const _DeactivatePinDialog({
     required this.baseUrl,
     required this.incidentId,
+    this.clientSosId,
+    required this.authSession,
     required this.offlineQueue,
     this.httpClient,
   });
@@ -1733,6 +1997,77 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
     super.dispose();
   }
 
+  Future<void> _saveEnrolledBundleIfPresent(String? bundle) async {
+    if (bundle == null || bundle.isEmpty) return;
+    final ownerId = widget.authSession.lastKnownUserId;
+    if (ownerId == null || ownerId.isEmpty) return;
+    await widget.authSession.saveOfflinePinBundle(ownerId, bundle);
+  }
+
+  Future<bool> _tryOfflinePinFallback({
+    required String targetId,
+    String? clientSosId,
+    String? serverIncidentId,
+    required String enteredPin,
+  }) async {
+    final ownerId = widget.authSession.lastKnownUserId?.trim() ?? '';
+    final bundleJson =
+        ownerId.isNotEmpty ? widget.authSession.getOfflinePinBundle(ownerId) : null;
+    if (ownerId.isEmpty || bundleJson == null) {
+      return false;
+    }
+
+    if (widget.authSession.isOfflinePinLockedOut(ownerId)) {
+      if (mounted) {
+        setState(() {
+          _isSubmitting = false;
+          _inlineError = 'Too many failed PIN attempts. Please try again later.';
+        });
+      }
+      return true;
+    }
+
+    final checkRes = OfflinePinService.verifyPinAndCreateProof(
+      userId: ownerId,
+      targetId: targetId,
+      candidatePin: enteredPin,
+      bundleJson: bundleJson,
+    );
+    if (checkRes == null) {
+      final lockedOut =
+          await widget.authSession.recordOfflinePinFailure(ownerId);
+      if (mounted) {
+        setState(() {
+          _isSubmitting = false;
+          _inlineError = lockedOut
+              ? 'Too many failed PIN attempts. Please try again later.'
+              : 'Invalid PIN';
+        });
+      }
+      return true;
+    }
+
+    await widget.authSession.resetOfflinePinFailures(ownerId);
+    await widget.offlineQueue.recordPendingOfflineCancel(
+      targetId: targetId,
+      clientSosId: clientSosId,
+      serverIncidentId: serverIncidentId,
+      userId: ownerId,
+      proof: checkRes.proof,
+    );
+
+    if (mounted) {
+      Navigator.of(context).pop(
+        SosCancelResult(
+          action: checkRes.action,
+          status: checkRes.isStopAll ? 'RESOLVED' : 'ACTIVE',
+          incidentId: serverIncidentId,
+        ),
+      );
+    }
+    return true;
+  }
+
   Future<void> _submitPin() async {
     final enteredPin = _pinController.text.trim();
     if (enteredPin.length != 4) {
@@ -1748,6 +2083,36 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
     String targetIncidentId = widget.incidentId;
     String? heldOfflineId;
 
+    Future<void> handleFallbackOrError({
+      required String fallbackMessage,
+      required bool allowOfflinePinFallback,
+    }) async {
+      if (allowOfflinePinFallback) {
+        final isOfflineLocal = targetIncidentId.startsWith('OFFLINE_');
+        final handled = await _tryOfflinePinFallback(
+          targetId: targetIncidentId,
+          clientSosId: widget.clientSosId ??
+              (isOfflineLocal ? targetIncidentId : null),
+          serverIncidentId: isOfflineLocal ? null : targetIncidentId,
+          enteredPin: enteredPin,
+        );
+        if (handled) {
+          if (heldOfflineId != null && _inlineError != null) {
+            widget.offlineQueue.endPinVerification(heldOfflineId);
+          }
+          return;
+        }
+      }
+      if (heldOfflineId != null) {
+        widget.offlineQueue.endPinVerification(heldOfflineId);
+      }
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError = fallbackMessage;
+      });
+    }
+
     try {
       if (targetIncidentId.startsWith('OFFLINE_')) {
         final syncedId =
@@ -1761,25 +2126,52 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
       }
 
       if (targetIncidentId.startsWith('OFFLINE_')) {
-        final verifyRes = await ApiService.verifyPin(
-          rawBaseUrl: widget.baseUrl,
-          pin: enteredPin,
-          client: widget.httpClient,
-        );
-        if (verifyRes.isStopAll) {
+        SosCancelResult? cancelResult;
+        try {
+          cancelResult = await ApiService.cancelSosByClient(
+            baseUrl: widget.baseUrl,
+            clientSosId: targetIncidentId,
+            pin: enteredPin,
+            client: widget.httpClient,
+          );
+          await _saveEnrolledBundleIfPresent(
+            cancelResult.enrolledOfflinePinBundle,
+          );
+        } on ApiHttpException catch (e) {
+          if (e.statusCode != 404) {
+            rethrow;
+          }
+          final verifyRes = await ApiService.verifyPin(
+            rawBaseUrl: widget.baseUrl,
+            pin: enteredPin,
+            client: widget.httpClient,
+          );
+          await _saveEnrolledBundleIfPresent(
+            verifyRes.enrolledOfflinePinBundle,
+          );
+          cancelResult = SosCancelResult(
+            action: verifyRes.action,
+            status: verifyRes.isStopAll ? 'RESOLVED' : 'ACTIVE',
+          );
+        }
+
+        if (cancelResult.isStopAll) {
           widget.offlineQueue.markLocalSosCancelled(targetIncidentId);
-        } else if (verifyRes.isDuressStealth) {
-          await widget.offlineQueue.markPendingSosDuress(targetIncidentId);
+        } else if (cancelResult.isDuressStealth) {
+          if (cancelResult.incidentId != null) {
+            await widget.offlineQueue.markLocalSosSynced(
+              targetIncidentId,
+              cancelResult.incidentId!,
+              userId: widget.authSession.lastKnownUserId,
+            );
+          } else {
+            await widget.offlineQueue.markPendingSosDuress(targetIncidentId);
+          }
           widget.offlineQueue.endPinVerification(targetIncidentId);
         }
         heldOfflineId = null;
         if (!mounted) return;
-        Navigator.of(context).pop(
-          SosCancelResult(
-            action: verifyRes.action,
-            status: verifyRes.isStopAll ? 'RESOLVED' : 'ACTIVE',
-          ),
-        );
+        Navigator.of(context).pop(cancelResult);
         return;
       }
 
@@ -1789,40 +2181,29 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
         pin: enteredPin,
         client: widget.httpClient,
       );
+      await _saveEnrolledBundleIfPresent(result.enrolledOfflinePinBundle);
       if (!mounted) return;
       Navigator.of(context).pop(result);
     } on ApiUnauthorizedException {
-      if (heldOfflineId != null) {
-        widget.offlineQueue.endPinVerification(heldOfflineId);
-      }
-      if (!mounted) return;
-      setState(() {
-        _isSubmitting = false;
-        _inlineError = 'Unable to verify right now. SOS remains active.';
-      });
+      await handleFallbackOrError(
+        fallbackMessage: 'Unable to verify right now. SOS remains active.',
+        allowOfflinePinFallback: false,
+      );
     } on ApiHttpException catch (e) {
-      if (heldOfflineId != null) {
-        widget.offlineQueue.endPinVerification(heldOfflineId);
-      }
-      if (!mounted) return;
       final String message = (e.statusCode == 400 ||
               e.statusCode == 403 ||
               e.statusCode == 429)
           ? e.message
           : 'Cannot reach server right now. SOS remains active.';
-      setState(() {
-        _isSubmitting = false;
-        _inlineError = message;
-      });
+      await handleFallbackOrError(
+        fallbackMessage: message,
+        allowOfflinePinFallback: e.statusCode >= 500,
+      );
     } catch (_) {
-      if (heldOfflineId != null) {
-        widget.offlineQueue.endPinVerification(heldOfflineId);
-      }
-      if (!mounted) return;
-      setState(() {
-        _isSubmitting = false;
-        _inlineError = 'Cannot reach server right now. SOS remains active.';
-      });
+      await handleFallbackOrError(
+        fallbackMessage: 'Cannot reach server right now. SOS remains active.',
+        allowOfflinePinFallback: true,
+      );
     }
   }
 
@@ -1878,6 +2259,300 @@ class _DeactivatePinDialogState extends State<_DeactivatePinDialog> {
                   ),
                 )
               : const Text('Confirm'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ResolveConfirmDialog extends StatefulWidget {
+  final String baseUrl;
+  final String incidentId;
+  final String? clientSosId;
+  final int? remainingSeconds;
+  final AuthSessionService authSession;
+  final OfflineQueueService offlineQueue;
+  final http.Client? httpClient;
+
+  const _ResolveConfirmDialog({
+    required this.baseUrl,
+    required this.incidentId,
+    this.clientSosId,
+    this.remainingSeconds,
+    required this.authSession,
+    required this.offlineQueue,
+    this.httpClient,
+  });
+
+  @override
+  State<_ResolveConfirmDialog> createState() => _ResolveConfirmDialogState();
+}
+
+class _ResolveConfirmDialogState extends State<_ResolveConfirmDialog> {
+  final TextEditingController _pinController = TextEditingController();
+  String? _inlineError;
+  bool _isSubmitting = false;
+
+  @override
+  void dispose() {
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveEnrolledBundleIfPresent(String? bundle) async {
+    if (bundle == null || bundle.isEmpty) return;
+    final ownerId = widget.authSession.lastKnownUserId;
+    if (ownerId == null || ownerId.isEmpty) return;
+    await widget.authSession.saveOfflinePinBundle(ownerId, bundle);
+  }
+
+  Future<void> _handleReject() async {
+    if (_isSubmitting) return;
+    setState(() {
+      _isSubmitting = true;
+      _inlineError = null;
+    });
+    try {
+      final res = await ApiService.respondToResolveRequest(
+        baseUrl: widget.baseUrl,
+        incidentId: widget.incidentId,
+        decision: 'reject',
+        client: widget.httpClient,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(res);
+    } on ApiHttpException catch (e) {
+      if (e.statusCode == 409) {
+        if (!mounted) return;
+        Navigator.of(context).pop(
+          ResolveRespondResult(
+            decision: 'reject',
+            action: 'REJECTED',
+            status: 'ACTIVE',
+            incidentId: widget.incidentId,
+          ),
+        );
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError =
+            'Unable to reach server right now — alert stays ACTIVE and recording continues.';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError =
+            'Offline — alert stays ACTIVE and recording continues.';
+      });
+    }
+  }
+
+  Future<void> _handleConfirmOfflineOrError({
+    required String enteredPin,
+  }) async {
+    final ownerId = widget.authSession.lastKnownUserId?.trim() ?? '';
+    final bundleJson =
+        ownerId.isNotEmpty ? widget.authSession.getOfflinePinBundle(ownerId) : null;
+    if (ownerId.isEmpty || bundleJson == null) {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError =
+            'Offline — alert is NOT closed yet. Connection required to confirm safe; your SOS and recording remain active.';
+      });
+      return;
+    }
+
+    if (widget.authSession.isOfflinePinLockedOut(ownerId)) {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError = 'Too many failed PIN attempts. Please try again later.';
+      });
+      return;
+    }
+
+    final checkRes = OfflinePinService.verifyPinAndCreateProof(
+      userId: ownerId,
+      targetId: widget.incidentId,
+      candidatePin: enteredPin,
+      bundleJson: bundleJson,
+    );
+    if (checkRes == null) {
+      final lockedOut =
+          await widget.authSession.recordOfflinePinFailure(ownerId);
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError = lockedOut
+            ? 'Too many failed PIN attempts. Please try again later.'
+            : 'Invalid PIN';
+      });
+      return;
+    }
+
+    await widget.authSession.resetOfflinePinFailures(ownerId);
+
+    if (checkRes.isDuressStealth) {
+      await widget.offlineQueue.recordPendingOfflineCancel(
+        targetId: widget.incidentId,
+        clientSosId: widget.clientSosId,
+        serverIncidentId: widget.incidentId,
+        userId: ownerId,
+        proof: checkRes.proof,
+        isResolveConfirmDuress: true,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(
+        ResolveRespondResult(
+          decision: 'confirm',
+          action: 'FAKE_CANCEL_CONTINUE_SILENTLY',
+          status: 'ACTIVE',
+          incidentId: widget.incidentId,
+        ),
+      );
+      return;
+    }
+
+    // Real PIN while offline: NEVER close locally; tell the student explicitly.
+    if (!mounted) return;
+    setState(() {
+      _isSubmitting = false;
+      _inlineError =
+          'Offline — alert is NOT closed yet. Connect to server and tap Confirm Safe again; SOS and recording remain active.';
+    });
+  }
+
+  Future<void> _submitConfirm() async {
+    final enteredPin = _pinController.text.trim();
+    if (enteredPin.length != 4) {
+      setState(() => _inlineError = 'Enter your 4-digit PIN.');
+      return;
+    }
+
+    setState(() {
+      _isSubmitting = true;
+      _inlineError = null;
+    });
+
+    try {
+      final res = await ApiService.respondToResolveRequest(
+        baseUrl: widget.baseUrl,
+        incidentId: widget.incidentId,
+        decision: 'confirm',
+        pin: enteredPin,
+        client: widget.httpClient,
+      );
+      await _saveEnrolledBundleIfPresent(res.enrolledOfflinePinBundle);
+      if (!mounted) return;
+      Navigator.of(context).pop(res);
+    } on ApiUnauthorizedException {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _inlineError =
+            'Session error — alert is NOT closed yet. SOS remains active.';
+      });
+    } on ApiHttpException catch (e) {
+      if (e.statusCode == 400 || e.statusCode == 403 || e.statusCode == 429) {
+        if (!mounted) return;
+        setState(() {
+          _isSubmitting = false;
+          _inlineError = e.message;
+        });
+        return;
+      }
+      if (e.statusCode == 409) {
+        if (!mounted) return;
+        setState(() {
+          _isSubmitting = false;
+          _inlineError = e.message;
+        });
+        return;
+      }
+      await _handleConfirmOfflineOrError(enteredPin: enteredPin);
+    } catch (_) {
+      await _handleConfirmOfflineOrError(enteredPin: enteredPin);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const ValueKey('resolve_confirm_dialog'),
+      backgroundColor: const Color(0xFF161B22),
+      title: const Text('Confirm Safety Verification'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              widget.remainingSeconds != null
+                  ? 'Safety responders asked if this emergency can be closed (~${widget.remainingSeconds}s to respond). Enter your 4-digit PIN only if you are safe, or tap "I still need help".'
+                  : 'Safety responders asked if this emergency can be closed. Enter your 4-digit PIN only if you are safe, or tap "I still need help".',
+              style: const TextStyle(fontSize: 13, color: Colors.white70),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              key: const ValueKey('resolve_confirm_pin_field'),
+              controller: _pinController,
+              keyboardType: TextInputType.number,
+              maxLength: 4,
+              obscureText: true,
+              autofocus: true,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: InputDecoration(
+                labelText: '4-Digit PIN',
+                errorText: _inlineError,
+                errorMaxLines: 4,
+                border: const OutlineInputBorder(),
+                counterText: '',
+              ),
+              onSubmitted: (_) => _isSubmitting ? null : _submitConfirm(),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              key: const ValueKey('resolve_confirm_reject_btn'),
+              onPressed: _isSubmitting ? null : _handleReject,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFFFCA5A5),
+                side: const BorderSide(color: Color(0xFFEF4444)),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+              icon: const Icon(Icons.warning_amber_rounded),
+              label: const Text('I still need help'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        if (_inlineError != null)
+          TextButton(
+            key: const ValueKey('resolve_confirm_keep_active_btn'),
+            onPressed: _isSubmitting ? null : () => Navigator.of(context).pop(),
+            child: const Text('Keep SOS Active'),
+          ),
+        ElevatedButton(
+          key: const ValueKey('resolve_confirm_submit_btn'),
+          onPressed: _isSubmitting ? null : _submitConfirm,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF1F6F3D),
+            foregroundColor: Colors.white,
+          ),
+          child: _isSubmitting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Text('Confirm Safe'),
         ),
       ],
     );

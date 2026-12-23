@@ -2,8 +2,8 @@ import logging
 import os
 import secrets
 import threading
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from supabase import Client, create_client
 
@@ -99,6 +99,7 @@ local_incidents_db: Dict[str, Dict[str, Any]] = {}
 local_incident_events: List[Dict[str, Any]] = []
 local_fcm_tokens: Dict[str, Dict[str, Any]] = {}
 local_users_db: Dict[str, Dict[str, Any]] = {}
+local_cancelled_client_sos: set[Tuple[str, str]] = set()
 _local_lifecycle_lock = threading.RLock()
 
 _supabase_client: Optional[Client] = None
@@ -117,6 +118,7 @@ def clear_local_mock_stores() -> None:
         local_incident_events.clear()
         local_fcm_tokens.clear()
         local_users_db.clear()
+        local_cancelled_client_sos.clear()
 
 
 def seed_mock_defaults() -> None:
@@ -128,7 +130,10 @@ def seed_mock_defaults() -> None:
         local_sanctuaries_db[item["id"]] = dict(item)
 
 
-def seed_mock_users(hash_fn: Callable[[str], str]) -> List[Dict[str, str]]:
+def seed_mock_users(
+    hash_fn: Callable[[str], str],
+    offline_bundle_fn: Optional[Callable[..., Optional[str]]] = None,
+) -> List[Dict[str, str]]:
     """
     Dev-only helper: seed in-memory ADM_01, GRD_01, and STU_101 on Test Campus (mock)
     with random one-time credentials. Refuses to run unless ASAP_USE_LOCAL_MOCK=1.
@@ -170,6 +175,13 @@ def seed_mock_users(hash_fn: Callable[[str], str]) -> List[Dict[str, str]]:
             duress_pin_hash = hash_fn(duress_pin)
             entry["real_pin"] = real_pin
             entry["duress_pin"] = duress_pin
+            offline_bundle = (
+                offline_bundle_fn(uid, real_pin=real_pin, duress_pin=duress_pin)
+                if offline_bundle_fn is not None
+                else None
+            )
+        else:
+            offline_bundle = None
 
         upsert_user(
             campus_reg_id=uid,
@@ -179,6 +191,7 @@ def seed_mock_users(hash_fn: Callable[[str], str]) -> List[Dict[str, str]]:
             password_hash=hash_fn(password),
             real_pin_hash=real_pin_hash,
             duress_pin_hash=duress_pin_hash,
+            offline_pin_bundle=offline_bundle,
         )
         created.append(entry)
 
@@ -409,7 +422,7 @@ def get_user_by_reg_id(campus_reg_id: str) -> Optional[Dict[str, Any]]:
                 client.table("users")
                 .select(
                     "campus_reg_id, full_name, role, campus_id, "
-                    "password_hash, real_pin_hash, duress_pin_hash"
+                    "password_hash, real_pin_hash, duress_pin_hash, offline_pin_bundle"
                 )
                 .eq("campus_reg_id", campus_reg_id)
                 .limit(1)
@@ -436,6 +449,7 @@ def upsert_user(
     campus_id: Optional[str] = None,
     real_pin_hash: Optional[str] = None,
     duress_pin_hash: Optional[str] = None,
+    offline_pin_bundle: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create or update a user with hashed credentials (never plaintext PINs)."""
     client = get_supabase_client()
@@ -451,6 +465,11 @@ def upsert_user(
             "password_hash": password_hash,
             "real_pin_hash": real_pin_hash,
             "duress_pin_hash": duress_pin_hash,
+            "offline_pin_bundle": (
+                offline_pin_bundle
+                if offline_pin_bundle is not None
+                else existing.get("offline_pin_bundle")
+            ),
             "fcm_token": existing.get("fcm_token"),
         }
         local_users_db[campus_reg_id] = record
@@ -465,6 +484,8 @@ def upsert_user(
         "real_pin_hash": real_pin_hash,
         "duress_pin_hash": duress_pin_hash,
     }
+    if offline_pin_bundle is not None:
+        payload["offline_pin_bundle"] = offline_pin_bundle
     try:
         existing = (
             client.table("users")
@@ -481,6 +502,33 @@ def upsert_user(
     except Exception as exc:
         logger.error("Failed to upsert user %s: %s", campus_reg_id, exc, exc_info=True)
         raise
+
+
+def update_user_offline_pin_bundle(
+    campus_reg_id: str,
+    offline_pin_bundle: str,
+) -> None:
+    """Persist a student's salted PBKDF2 offline PIN verifier bundle."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return
+        with _local_lifecycle_lock:
+            user = local_users_db.get(campus_reg_id)
+            if user is not None:
+                user["offline_pin_bundle"] = offline_pin_bundle
+        return
+
+    try:
+        client.table("users").update(
+            {"offline_pin_bundle": offline_pin_bundle}
+        ).eq("campus_reg_id", campus_reg_id).execute()
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist offline_pin_bundle for %s: %s",
+            campus_reg_id,
+            exc,
+        )
 
 
 def upsert_user_fcm_token(
@@ -595,11 +643,37 @@ def clear_user_fcm_token(campus_reg_id: str) -> Optional[Dict[str, Any]]:
         raise
 
 
-def get_responder_fcm_tokens(campus_id: Optional[str] = None) -> List[str]:
+class AudioConflictError(RuntimeError):
+    """Raised when attempting to overwrite an immutable audio evidence chunk."""
+
+
+def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def get_responder_fcm_tokens(
+    campus_id: Optional[str] = None,
+    *,
+    exclude_user_ids: Optional[Sequence[str]] = None,
+) -> List[str]:
     """
     Fetch active guard & safe-haven FCM tokens for emergency wake alerts,
-    strictly scoped to campus_id when provided.
+    strictly scoped to campus_id when provided and optionally excluding specific guard IDs.
     """
+    exclude_set = {uid.strip() for uid in (exclude_user_ids or ()) if uid and uid.strip()}
     client = get_supabase_client()
     if client is None:
         if not _is_test_mock_mode():
@@ -609,6 +683,7 @@ def get_responder_fcm_tokens(campus_id: Optional[str] = None) -> List[str]:
             for entry in local_fcm_tokens.values()
             if entry.get("role") in ("guard", "sanctuary_hub")
             and entry.get("fcm_token")
+            and entry.get("campus_reg_id") not in exclude_set
             and (campus_id is None or entry.get("campus_id") == campus_id)
         ]
         for sanc in local_sanctuaries_db.values():
@@ -624,7 +699,7 @@ def get_responder_fcm_tokens(campus_id: Optional[str] = None) -> List[str]:
     try:
         users_query = (
             client.table("users")
-            .select("fcm_token")
+            .select("campus_reg_id, fcm_token")
             .in_("role", ["guard", "sanctuary_hub"])
             .not_.is_("fcm_token", "null")
         )
@@ -632,6 +707,8 @@ def get_responder_fcm_tokens(campus_id: Optional[str] = None) -> List[str]:
             users_query = users_query.eq("campus_id", campus_id)
         users_resp = users_query.execute()
         for row in users_resp.data or []:
+            if row.get("campus_reg_id") in exclude_set:
+                continue
             if row.get("fcm_token"):
                 tokens.append(row["fcm_token"])
 
@@ -651,6 +728,42 @@ def get_responder_fcm_tokens(campus_id: Optional[str] = None) -> List[str]:
         logger.error("Failed to fetch responder FCM tokens: %s", exc, exc_info=True)
 
     return list(dict.fromkeys(tokens))
+
+
+def get_user_fcm_tokens(user_ids: Sequence[str]) -> List[str]:
+    """Fetch active FCM token(s) for specific campus_reg_id(s)."""
+    target_ids = [uid.strip() for uid in user_ids if uid and uid.strip()]
+    if not target_ids:
+        return []
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return []
+        target_set = set(target_ids)
+        return list(
+            dict.fromkeys(
+                entry["fcm_token"]
+                for entry in local_fcm_tokens.values()
+                if entry.get("campus_reg_id") in target_set and entry.get("fcm_token")
+            )
+        )
+
+    try:
+        resp = (
+            client.table("users")
+            .select("fcm_token")
+            .in_("campus_reg_id", target_ids)
+            .not_.is_("fcm_token", "null")
+            .execute()
+        )
+        return list(
+            dict.fromkeys(
+                row["fcm_token"] for row in (resp.data or []) if row.get("fcm_token")
+            )
+        )
+    except Exception as exc:
+        logger.error("Failed to fetch targeted user FCM tokens: %s", exc, exc_info=True)
+        return []
 
 
 def append_incident_event(
@@ -702,8 +815,111 @@ def get_incident_events(incident_id: str) -> List[Dict[str, Any]]:
     return list(resp.data or [])
 
 
-def create_incident(incident_record: Dict[str, Any]) -> None:
-    """Persist a newly triggered SOS incident and initial event to PostgreSQL or mock."""
+def _build_nearest_haven_summary(
+    row: Dict[str, Any],
+    sanc_map: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    lat = row.get("latitude")
+    lon = row.get("longitude")
+    sanc_id = row.get("nearest_sanctuary_id")
+    if not sanc_id or sanc_id not in sanc_map or lat is None or lon is None:
+        return None
+    s = sanc_map[sanc_id]
+    dist = haversine_meters(lat, lon, s["latitude"], s["longitude"])
+    return {
+        "id": s["id"],
+        "name": s["name"],
+        "distance_m": round(dist, 1),
+        "latitude": s["latitude"],
+        "longitude": s["longitude"],
+    }
+
+
+def is_client_sos_cancelled(student_id: str, client_sos_id: str) -> bool:
+    """Return True if a real-PIN cancel tombstone exists for (student_id, client_sos_id)."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return False
+        with _local_lifecycle_lock:
+            return (student_id, client_sos_id) in local_cancelled_client_sos
+
+    resp = (
+        client.table("cancelled_client_sos")
+        .select("client_sos_id")
+        .eq("user_id", student_id)
+        .eq("client_sos_id", client_sos_id)
+        .limit(1)
+        .execute()
+    )
+    return bool(resp.data)
+
+
+def record_cancelled_client_sos(student_id: str, client_sos_id: str) -> None:
+    """Record a real-PIN cancel tombstone so delayed trigger retries cannot resurrect it."""
+    ts = datetime.now(timezone.utc).isoformat()
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            local_cancelled_client_sos.add((student_id, client_sos_id))
+        return
+
+    client.table("cancelled_client_sos").upsert(
+        {
+            "user_id": student_id,
+            "client_sos_id": client_sos_id,
+            "cancelled_at": ts,
+        },
+        on_conflict="user_id,client_sos_id",
+    ).execute()
+
+
+def get_incident_by_client_sos_id(
+    student_id: str,
+    client_sos_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Look up an incident by (user_id, client_sos_id) for idempotency / offline cancel."""
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return None
+        with _local_lifecycle_lock:
+            for inc in local_incidents_db.values():
+                if (
+                    inc.get("user_id") == student_id
+                    and inc.get("client_sos_id") == client_sos_id
+                ):
+                    return _normalize_incident_id_key(inc)
+            return None
+
+    resp = (
+        client.table("incidents")
+        .select("*")
+        .eq("user_id", student_id)
+        .eq("client_sos_id", client_sos_id)
+        .limit(1)
+        .execute()
+    )
+    if not resp.data:
+        return None
+    row = _normalize_incident_id_key(resp.data[0])
+    if row.get("nearest_haven") is None and row.get("nearest_sanctuary_id"):
+        sanc_map = get_sanctuaries_map(
+            campus_id=row.get("campus_id"),
+            active_only=False,
+        )
+        row["nearest_haven"] = _build_nearest_haven_summary(row, sanc_map)
+    return row
+
+
+def create_incident(incident_record: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """
+    Persist a newly triggered SOS incident and initial event to PostgreSQL or mock.
+    Returns (incident_record, created) so concurrent idempotent retries with the same
+    (user_id, client_sos_id) resolve to the existing incident without duplicating.
+    """
     incident_record.setdefault("lifecycle_state", "triggered")
     incident_record.setdefault("acknowledged_by", None)
     incident_record.setdefault("acknowledged_at", None)
@@ -714,6 +930,8 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
     incident_record.setdefault("resolved_outcome", None)
     incident_record.setdefault("resolved_note", None)
 
+    client_sos_id = incident_record.get("client_sos_id")
+
     client = get_supabase_client()
     if client is None:
         if not _is_test_mock_mode():
@@ -723,6 +941,13 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
             incident_record["incident_id"],
         )
         with _local_lifecycle_lock:
+            if client_sos_id:
+                for existing in local_incidents_db.values():
+                    if (
+                        existing.get("user_id") == incident_record["user_id"]
+                        and existing.get("client_sos_id") == client_sos_id
+                    ):
+                        return _normalize_incident_id_key(existing), False
             local_incidents_db[incident_record["incident_id"]] = incident_record
             local_incident_events.append(
                 {
@@ -734,12 +959,13 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
                     "created_at": incident_record["created_at"],
                 }
             )
-        return
+        return _normalize_incident_id_key(incident_record), True
 
     nearest = incident_record.get("nearest_haven")
     row = {
         "id": incident_record["incident_id"],
         "user_id": incident_record["user_id"],
+        "client_sos_id": client_sos_id,
         "campus_id": incident_record.get("campus_id"),
         "latitude": incident_record.get("latitude"),
         "longitude": incident_record.get("longitude"),
@@ -767,7 +993,14 @@ def create_incident(incident_record: Dict[str, Any]) -> None:
             created_at=row["created_at"],
         )
         logger.info("Persisted incident %s to Supabase PostgreSQL.", row["id"])
+        return _normalize_incident_id_key(incident_record), True
     except Exception as exc:
+        err_text = str(exc).lower()
+        err_code = getattr(exc, "code", None)
+        if client_sos_id and (err_code == "23505" or "23505" in err_text or "duplicate key" in err_text):
+            existing = get_incident_by_client_sos_id(incident_record["user_id"], client_sos_id)
+            if existing is not None:
+                return existing, False
         logger.error("Supabase incident insert failed for %s: %s", row["id"], exc, exc_info=True)
         raise
 
@@ -791,6 +1024,22 @@ def _normalize_incident_id_key(row: Dict[str, Any]) -> Dict[str, Any]:
     if "incident_id" not in out and "id" in out:
         out["incident_id"] = out["id"]
     out.setdefault("lifecycle_state", "triggered")
+    out.setdefault("resolve_request_status", "none")
+    out.setdefault("resolve_requested_by", None)
+    out.setdefault("resolve_requested_at", None)
+    out.setdefault("resolve_request_expires_at", None)
+    out.setdefault("resolve_requested_outcome", None)
+    out.setdefault("resolve_requested_note", None)
+    out.setdefault("resolve_responded_at", None)
+    out.setdefault("needs_admin_review", False)
+    out.setdefault("needs_admin_review_reason", None)
+    out.setdefault("needs_admin_review_at", None)
+    out.setdefault("admin_closed_by", None)
+    out.setdefault("admin_closed_at", None)
+    out.setdefault("admin_close_reason", None)
+    out.setdefault("duress_masked_for_guard", None)
+    out.setdefault("duress_masked_at", None)
+    out.setdefault("duress_masked_outcome", None)
     return out
 
 
@@ -962,9 +1211,9 @@ def cancel_incident_by_student(
     now_iso: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
     """
-    Apply real-PIN cancel (transitions any non-resolved incident to resolved/student_cancelled)
-    or duress-PIN mark (sets is_duress=True internally while leaving guard lifecycle_state,
-    acknowledged_by, responding_*, and resolved state completely untouched).
+    Apply real-PIN cancel (transitions a non-duress active incident to resolved/student_cancelled)
+    or duress-PIN mark (always accepted, sets is_duress=True and status='DURESS_ACTIVE').
+    Real-PIN cancel can NEVER close an already-duress incident.
     Returns (incident_row, should_notify_guards_cancelled).
     """
     ts = now_iso or datetime.now(timezone.utc).isoformat()
@@ -977,34 +1226,43 @@ def cancel_incident_by_student(
             if inc is None:
                 return None, False
             if is_duress:
+                if inc.get("status") in ("RESOLVED", "CANCELLED") or inc.get("lifecycle_state") == "resolved":
+                    return _normalize_incident_id_key(inc), False
                 inc["is_duress"] = True
+                if inc.get("resolve_request_status") == "pending":
+                    inc["resolve_request_status"] = "none"
+                    inc["resolve_request_expires_at"] = None
                 local_incident_events.append(
                     {
                         "incident_id": incident_id,
                         "event_type": "duress_pin_entered",
                         "actor_id": student_id,
                         "actor_role": "student",
-                        "metadata": {},
+                        "metadata": {"via": "student_cancel"},
                         "created_at": ts,
                     }
                 )
                 return _normalize_incident_id_key(inc), False
 
             if (
-                inc.get("lifecycle_state") == "resolved"
+                inc.get("is_duress")
+                or inc.get("status") == "DURESS_ACTIVE"
+                or inc.get("lifecycle_state") == "resolved"
                 or inc.get("status") in ("RESOLVED", "CANCELLED")
             ):
                 return _normalize_incident_id_key(inc), False
 
-            inc.update(
-                {
-                    "lifecycle_state": "resolved",
-                    "status": "RESOLVED",
-                    "resolved_by": student_id,
-                    "resolved_at": ts,
-                    "resolved_outcome": "student_cancelled",
-                }
-            )
+            updates = {
+                "lifecycle_state": "resolved",
+                "status": "RESOLVED",
+                "resolved_by": student_id,
+                "resolved_at": ts,
+                "resolved_outcome": "student_cancelled",
+            }
+            if inc.get("resolve_request_status") == "pending":
+                updates["resolve_request_status"] = "confirmed"
+                updates["resolve_responded_at"] = ts
+            inc.update(updates)
             local_incident_events.append(
                 {
                     "incident_id": incident_id,
@@ -1017,18 +1275,35 @@ def cancel_incident_by_student(
             )
             return _normalize_incident_id_key(inc), True
 
+    cur = get_incident(incident_id)
+    if cur is None:
+        return None, False
+
     if is_duress:
-        client.table("incidents").update({"is_duress": True}).eq("id", incident_id).execute()
+        if cur.get("status") in ("RESOLVED", "CANCELLED") or cur.get("lifecycle_state") == "resolved":
+            return _normalize_incident_id_key(cur), False
+        duress_updates: Dict[str, Any] = {
+            "is_duress": True,
+        }
+        if cur.get("resolve_request_status") == "pending":
+            duress_updates["resolve_request_status"] = "none"
+            duress_updates["resolve_request_expires_at"] = None
+        client.table("incidents").update(duress_updates).eq("id", incident_id).in_(
+            "status", ["ACTIVE", "DURESS_ACTIVE"]
+        ).execute()
         append_incident_event(
             incident_id=incident_id,
             event_type="duress_pin_entered",
             actor_id=student_id,
             actor_role="student",
-            metadata={},
+            metadata={"via": "student_cancel"},
             created_at=ts,
         )
-        cur = get_incident(incident_id)
-        return (_normalize_incident_id_key(cur) if cur else None), False
+        updated = get_incident(incident_id)
+        return (_normalize_incident_id_key(updated) if updated else None), False
+
+    if cur.get("is_duress") or cur.get("status") == "DURESS_ACTIVE":
+        return _normalize_incident_id_key(cur), False
 
     resp = (
         client.table("incidents")
@@ -1042,11 +1317,19 @@ def cancel_incident_by_student(
             }
         )
         .eq("id", incident_id)
+        .eq("is_duress", False)
+        .eq("status", "ACTIVE")
         .neq("lifecycle_state", "resolved")
-        .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
         .execute()
     )
     if resp.data:
+        updated_row = dict(resp.data[0])
+        if updated_row.get("resolve_request_status") == "pending":
+            client.table("incidents").update(
+                {"resolve_request_status": "confirmed", "resolve_responded_at": ts}
+            ).eq("id", incident_id).eq("resolve_request_status", "pending").execute()
+            updated_row["resolve_request_status"] = "confirmed"
+            updated_row["resolve_responded_at"] = ts
         append_incident_event(
             incident_id=incident_id,
             event_type="student_cancelled",
@@ -1055,10 +1338,668 @@ def cancel_incident_by_student(
             metadata={"outcome": "student_cancelled"},
             created_at=ts,
         )
-        return _normalize_incident_id_key(resp.data[0]), True
+        return _normalize_incident_id_key(updated_row), True
+
+    cur_after = get_incident(incident_id)
+    return (_normalize_incident_id_key(cur_after) if cur_after else None), False
+
+
+def request_incident_resolve(
+    incident_id: str,
+    *,
+    actor_id: str,
+    actor_role: str,
+    outcome: str,
+    note: Optional[str],
+    expires_at_iso: str,
+    now_iso: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Request student confirmation to resolve an ACTIVE non-duress incident.
+    Incident stays ACTIVE and recording continues.
+    """
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    clean_note = note.strip() if note and note.strip() else None
+    updates = {
+        "resolve_request_status": "pending",
+        "resolve_requested_by": actor_id,
+        "resolve_requested_at": ts,
+        "resolve_request_expires_at": expires_at_iso,
+        "resolve_requested_outcome": outcome,
+        "resolve_requested_note": clean_note,
+    }
+
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            inc = local_incidents_db.get(incident_id)
+            if inc is None:
+                return None, "not_found"
+            if (
+                inc.get("status") != "ACTIVE"
+                or bool(inc.get("is_duress"))
+                or inc.get("lifecycle_state", "triggered") not in ("acknowledged", "responding")
+                or inc.get("resolve_request_status", "none") != "none"
+                or bool(inc.get("needs_admin_review", False))
+            ):
+                return _normalize_incident_id_key(inc), "conflict"
+
+            inc.update(updates)
+            local_incident_events.append(
+                {
+                    "incident_id": incident_id,
+                    "event_type": "resolve_requested",
+                    "actor_id": actor_id,
+                    "actor_role": actor_role,
+                    "metadata": {
+                        "outcome": outcome,
+                        **({"note": clean_note} if clean_note else {}),
+                        "expires_at": expires_at_iso,
+                    },
+                    "created_at": ts,
+                }
+            )
+            return _normalize_incident_id_key(inc), "ok"
+
+    resp = (
+        client.table("incidents")
+        .update(updates)
+        .eq("id", incident_id)
+        .eq("status", "ACTIVE")
+        .eq("is_duress", False)
+        .in_("lifecycle_state", ["acknowledged", "responding"])
+        .eq("resolve_request_status", "none")
+        .eq("needs_admin_review", False)
+        .execute()
+    )
+    if resp.data:
+        updated = _normalize_incident_id_key(resp.data[0])
+        append_incident_event(
+            incident_id=incident_id,
+            event_type="resolve_requested",
+            actor_id=actor_id,
+            actor_role=actor_role,
+            metadata={
+                "outcome": outcome,
+                **({"note": clean_note} if clean_note else {}),
+                "expires_at": expires_at_iso,
+            },
+            created_at=ts,
+        )
+        return updated, "ok"
+
+    current = get_incident(incident_id)
+    if current is None:
+        return None, "not_found"
+    return _normalize_incident_id_key(current), "conflict"
+
+
+def expire_overdue_resolve_requests(
+    *,
+    now_iso: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Atomically flag overdue pending resolve requests as timed_out + needs_admin_review=True.
+    Never auto-closes the incident. Returns the list of incidents transitioned by this call.
+    """
+    now_dt = _parse_iso_utc(now_iso) or datetime.now(timezone.utc)
+    ts = now_iso or now_dt.isoformat()
+    transitioned: List[Dict[str, Any]] = []
+
+    client = get_supabase_client()
+    if client is None:
+        if not _is_test_mock_mode():
+            return []
+        with _local_lifecycle_lock:
+            for inc in local_incidents_db.values():
+                if (
+                    inc.get("status") != "ACTIVE"
+                    or bool(inc.get("is_duress"))
+                    or inc.get("resolve_request_status", "none") != "pending"
+                ):
+                    continue
+                expires_dt = _parse_iso_utc(inc.get("resolve_request_expires_at"))
+                if expires_dt is None or expires_dt > now_dt:
+                    continue
+                inc["resolve_request_status"] = "timed_out"
+                inc["needs_admin_review"] = True
+                inc["needs_admin_review_reason"] = "timeout"
+                inc["needs_admin_review_at"] = ts
+                local_incident_events.append(
+                    {
+                        "incident_id": inc.get("incident_id") or inc["id"],
+                        "event_type": "resolve_request_timed_out",
+                        "actor_id": "SYSTEM",
+                        "actor_role": "system",
+                        "metadata": {
+                            "requested_by": inc.get("resolve_requested_by"),
+                            "expires_at": inc.get("resolve_request_expires_at"),
+                        },
+                        "created_at": ts,
+                    }
+                )
+                transitioned.append(_normalize_incident_id_key(inc))
+            return transitioned
+
+    try:
+        candidates_resp = (
+            client.table("incidents")
+            .select("*")
+            .eq("status", "ACTIVE")
+            .eq("is_duress", False)
+            .eq("resolve_request_status", "pending")
+            .lte("resolve_request_expires_at", ts)
+            .execute()
+        )
+        for row in candidates_resp.data or []:
+            exp_dt = _parse_iso_utc(row.get("resolve_request_expires_at"))
+            if exp_dt is None or exp_dt > now_dt:
+                continue
+            upd_resp = (
+                client.table("incidents")
+                .update(
+                    {
+                        "resolve_request_status": "timed_out",
+                        "needs_admin_review": True,
+                        "needs_admin_review_reason": "timeout",
+                        "needs_admin_review_at": ts,
+                    }
+                )
+                .eq("id", row["id"])
+                .eq("status", "ACTIVE")
+                .eq("is_duress", False)
+                .eq("resolve_request_status", "pending")
+                .execute()
+            )
+            if upd_resp.data:
+                updated = _normalize_incident_id_key(upd_resp.data[0])
+                append_incident_event(
+                    incident_id=row["id"],
+                    event_type="resolve_request_timed_out",
+                    actor_id="SYSTEM",
+                    actor_role="system",
+                    metadata={
+                        "requested_by": row.get("resolve_requested_by"),
+                        "expires_at": row.get("resolve_request_expires_at"),
+                    },
+                    created_at=ts,
+                )
+                transitioned.append(updated)
+    except Exception as exc:
+        logger.warning("Overdue resolve-request sweep failed: %s", exc, exc_info=True)
+
+    return transitioned
+
+
+def respond_to_resolve_request(
+    incident_id: str,
+    *,
+    student_id: str,
+    decision: str,
+    pin_match: Optional[str] = None,
+    now_iso: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Apply student response ('reject' or 'confirm' with validated 'real'/'duress' PIN).
+    Returns (incident_row, outcome_tag):
+      - 'rejected': active stays ACTIVE, flagged needs_admin_review='rejected_by_student'
+      - 'confirmed': Real PIN closed a non-duress incident (including after timeout/reject)
+      - 'duress': Duress PIN always accepted (including after timeout/offline); masked for requester
+      - 'duress_protected': Real PIN cannot close a DURESS_ACTIVE incident
+      - 'already_closed': Incident was already resolved/cancelled
+      - 'conflict': No active pending/post-request state to respond to
+      - 'not_found': Missing incident
+    """
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    client = get_supabase_client()
+
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            inc = local_incidents_db.get(incident_id)
+            if inc is None:
+                return None, "not_found"
+            cur_status = inc.get("status", "ACTIVE")
+            cur_req = inc.get("resolve_request_status", "none")
+
+            if decision == "reject":
+                if (
+                    cur_status != "ACTIVE"
+                    or bool(inc.get("is_duress"))
+                    or cur_req != "pending"
+                ):
+                    return _normalize_incident_id_key(inc), "conflict"
+                inc.update(
+                    {
+                        "resolve_request_status": "rejected",
+                        "resolve_responded_at": ts,
+                        "needs_admin_review": True,
+                        "needs_admin_review_reason": "rejected_by_student",
+                        "needs_admin_review_at": ts,
+                    }
+                )
+                local_incident_events.append(
+                    {
+                        "incident_id": incident_id,
+                        "event_type": "resolve_request_rejected",
+                        "actor_id": student_id,
+                        "actor_role": "student",
+                        "metadata": {
+                            "requested_by": inc.get("resolve_requested_by"),
+                            "reason": "rejected_by_student",
+                        },
+                        "created_at": ts,
+                    }
+                )
+                return _normalize_incident_id_key(inc), "rejected"
+
+            if pin_match == "duress":
+                if cur_status in ("RESOLVED", "CANCELLED") or inc.get("lifecycle_state") == "resolved":
+                    return _normalize_incident_id_key(inc), "already_closed"
+                masked_guard = inc.get("duress_masked_for_guard") or inc.get("resolve_requested_by")
+                masked_outcome = (
+                    inc.get("duress_masked_outcome")
+                    or inc.get("resolve_requested_outcome")
+                    or "student_cancelled"
+                )
+                updates: Dict[str, Any] = {
+                    "status": "DURESS_ACTIVE",
+                    "is_duress": True,
+                    "resolve_request_status": "none",
+                    "resolve_request_expires_at": None,
+                    "resolve_responded_at": ts,
+                }
+                if masked_guard:
+                    updates["duress_masked_for_guard"] = masked_guard
+                    updates["duress_masked_at"] = inc.get("duress_masked_at") or ts
+                    updates["duress_masked_outcome"] = masked_outcome
+                inc.update(updates)
+                local_incident_events.append(
+                    {
+                        "incident_id": incident_id,
+                        "event_type": "duress_pin_entered",
+                        "actor_id": student_id,
+                        "actor_role": "student",
+                        "metadata": {
+                            "via": "resolve_request_confirm",
+                            "requested_by": masked_guard,
+                            "after_timeout": cur_req == "timed_out",
+                        },
+                        "created_at": ts,
+                    }
+                )
+                return _normalize_incident_id_key(inc), "duress"
+
+            # decision == "confirm" and pin_match == "real"
+            if bool(inc.get("is_duress")) or cur_status == "DURESS_ACTIVE":
+                return _normalize_incident_id_key(inc), "duress_protected"
+            if cur_status in ("RESOLVED", "CANCELLED") or inc.get("lifecycle_state") == "resolved":
+                return _normalize_incident_id_key(inc), "already_closed"
+            if cur_req not in ("pending", "timed_out", "rejected"):
+                return _normalize_incident_id_key(inc), "conflict"
+
+            resolved_outcome = inc.get("resolve_requested_outcome") or "student_cancelled"
+            inc.update(
+                {
+                    "status": "RESOLVED",
+                    "lifecycle_state": "resolved",
+                    "resolve_request_status": "confirmed",
+                    "resolve_responded_at": ts,
+                    "resolved_by": student_id,
+                    "resolved_at": ts,
+                    "resolved_outcome": resolved_outcome,
+                    "resolved_note": inc.get("resolve_requested_note"),
+                }
+            )
+            local_incident_events.append(
+                {
+                    "incident_id": incident_id,
+                    "event_type": "resolve_request_confirmed",
+                    "actor_id": student_id,
+                    "actor_role": "student",
+                    "metadata": {
+                        "requested_by": inc.get("resolve_requested_by"),
+                        "after_timeout": cur_req == "timed_out",
+                        "outcome": resolved_outcome,
+                    },
+                    "created_at": ts,
+                }
+            )
+            return _normalize_incident_id_key(inc), "confirmed"
+
+    # Supabase path
+    cur = get_incident(incident_id)
+    if cur is None:
+        return None, "not_found"
+
+    if decision == "reject":
+        resp = (
+            client.table("incidents")
+            .update(
+                {
+                    "resolve_request_status": "rejected",
+                    "resolve_responded_at": ts,
+                    "needs_admin_review": True,
+                    "needs_admin_review_reason": "rejected_by_student",
+                    "needs_admin_review_at": ts,
+                }
+            )
+            .eq("id", incident_id)
+            .eq("status", "ACTIVE")
+            .eq("is_duress", False)
+            .eq("resolve_request_status", "pending")
+            .execute()
+        )
+        if not resp.data:
+            after = get_incident(incident_id)
+            return (_normalize_incident_id_key(after) if after else None), "conflict"
+        updated = _normalize_incident_id_key(resp.data[0])
+        append_incident_event(
+            incident_id=incident_id,
+            event_type="resolve_request_rejected",
+            actor_id=student_id,
+            actor_role="student",
+            metadata={
+                "requested_by": updated.get("resolve_requested_by"),
+                "reason": "rejected_by_student",
+            },
+            created_at=ts,
+        )
+        return updated, "rejected"
+
+    if pin_match == "duress":
+        if cur.get("status") in ("RESOLVED", "CANCELLED") or cur.get("lifecycle_state") == "resolved":
+            return _normalize_incident_id_key(cur), "already_closed"
+        prev_req = cur.get("resolve_request_status", "none")
+        masked_guard = cur.get("duress_masked_for_guard") or cur.get("resolve_requested_by")
+        masked_outcome = (
+            cur.get("duress_masked_outcome")
+            or cur.get("resolve_requested_outcome")
+            or "student_cancelled"
+        )
+        updates = {
+            "status": "DURESS_ACTIVE",
+            "is_duress": True,
+            "resolve_request_status": "none",
+            "resolve_request_expires_at": None,
+            "resolve_responded_at": ts,
+        }
+        if masked_guard:
+            updates["duress_masked_for_guard"] = masked_guard
+            updates["duress_masked_at"] = cur.get("duress_masked_at") or ts
+            updates["duress_masked_outcome"] = masked_outcome
+        resp = (
+            client.table("incidents")
+            .update(updates)
+            .eq("id", incident_id)
+            .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
+            .neq("lifecycle_state", "resolved")
+            .execute()
+        )
+        if not resp.data:
+            after = get_incident(incident_id)
+            return (_normalize_incident_id_key(after) if after else None), "already_closed"
+        updated = _normalize_incident_id_key(resp.data[0])
+        append_incident_event(
+            incident_id=incident_id,
+            event_type="duress_pin_entered",
+            actor_id=student_id,
+            actor_role="student",
+            metadata={
+                "via": "resolve_request_confirm",
+                "requested_by": masked_guard,
+                "after_timeout": prev_req == "timed_out",
+            },
+            created_at=ts,
+        )
+        return updated, "duress"
+
+    if bool(cur.get("is_duress")) or cur.get("status") == "DURESS_ACTIVE":
+        return _normalize_incident_id_key(cur), "duress_protected"
+    if cur.get("status") in ("RESOLVED", "CANCELLED") or cur.get("lifecycle_state") == "resolved":
+        return _normalize_incident_id_key(cur), "already_closed"
+
+    prev_req = cur.get("resolve_request_status", "none")
+    resolved_outcome = cur.get("resolve_requested_outcome") or "student_cancelled"
+    resp = (
+        client.table("incidents")
+        .update(
+            {
+                "status": "RESOLVED",
+                "lifecycle_state": "resolved",
+                "resolve_request_status": "confirmed",
+                "resolve_responded_at": ts,
+                "resolved_by": student_id,
+                "resolved_at": ts,
+                "resolved_outcome": resolved_outcome,
+                "resolved_note": cur.get("resolve_requested_note"),
+            }
+        )
+        .eq("id", incident_id)
+        .eq("status", "ACTIVE")
+        .eq("is_duress", False)
+        .in_("resolve_request_status", ["pending", "timed_out", "rejected"])
+        .execute()
+    )
+    if not resp.data:
+        after = get_incident(incident_id)
+        if after and (bool(after.get("is_duress")) or after.get("status") == "DURESS_ACTIVE"):
+            return _normalize_incident_id_key(after), "duress_protected"
+        if after and after.get("status") in ("RESOLVED", "CANCELLED"):
+            return _normalize_incident_id_key(after), "already_closed"
+        return (_normalize_incident_id_key(after) if after else None), "conflict"
+
+    updated = _normalize_incident_id_key(resp.data[0])
+    append_incident_event(
+        incident_id=incident_id,
+        event_type="resolve_request_confirmed",
+        actor_id=student_id,
+        actor_role="student",
+        metadata={
+            "requested_by": updated.get("resolve_requested_by"),
+            "after_timeout": prev_req == "timed_out",
+            "outcome": resolved_outcome,
+        },
+        created_at=ts,
+    )
+    return updated, "confirmed"
+
+
+def admin_close_incident(
+    incident_id: str,
+    *,
+    actor_id: str,
+    reason: str,
+    outcome: Optional[str] = None,
+    now_iso: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Close any active or duress incident as admin with a mandatory audit reason.
+    """
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    clean_reason = reason.strip()
+    final_outcome = outcome or "admin_closed"
+    client = get_supabase_client()
+
+    if client is None:
+        if not _is_test_mock_mode():
+            raise RuntimeError("Supabase client is not configured.")
+        with _local_lifecycle_lock:
+            inc = local_incidents_db.get(incident_id)
+            if inc is None:
+                return None, "not_found"
+            if (
+                inc.get("status") not in ("ACTIVE", "DURESS_ACTIVE")
+                or inc.get("lifecycle_state") == "resolved"
+            ):
+                return _normalize_incident_id_key(inc), "conflict"
+            prev_req_status = inc.get("resolve_request_status", "none")
+            was_duress = bool(inc.get("is_duress")) or inc.get("status") == "DURESS_ACTIVE"
+            was_needs_review = bool(inc.get("needs_admin_review", False))
+            review_reason = inc.get("needs_admin_review_reason")
+            updates: Dict[str, Any] = {
+                "status": "RESOLVED",
+                "lifecycle_state": "resolved",
+                "admin_closed_by": actor_id,
+                "admin_closed_at": ts,
+                "admin_close_reason": clean_reason,
+                "resolved_by": actor_id,
+                "resolved_at": ts,
+                "resolved_outcome": final_outcome,
+                "resolved_note": clean_reason,
+            }
+            if prev_req_status == "pending":
+                updates["resolve_request_status"] = "none"
+                updates["resolve_request_expires_at"] = None
+            inc.update(updates)
+            local_incident_events.append(
+                {
+                    "incident_id": incident_id,
+                    "event_type": "admin_closed",
+                    "actor_id": actor_id,
+                    "actor_role": "admin",
+                    "metadata": {
+                        "reason": clean_reason,
+                        "outcome": final_outcome,
+                        "was_duress": was_duress,
+                        "previous_resolve_request_status": prev_req_status,
+                        "needs_admin_review": was_needs_review,
+                        "needs_admin_review_reason": review_reason,
+                    },
+                    "created_at": ts,
+                }
+            )
+            return _normalize_incident_id_key(inc), "ok"
 
     cur = get_incident(incident_id)
-    return (_normalize_incident_id_key(cur) if cur else None), False
+    if cur is None:
+        return None, "not_found"
+    prev_req_status = cur.get("resolve_request_status", "none")
+    was_duress = bool(cur.get("is_duress")) or cur.get("status") == "DURESS_ACTIVE"
+    was_needs_review = bool(cur.get("needs_admin_review", False))
+    review_reason = cur.get("needs_admin_review_reason")
+
+    updates = {
+        "status": "RESOLVED",
+        "lifecycle_state": "resolved",
+        "admin_closed_by": actor_id,
+        "admin_closed_at": ts,
+        "admin_close_reason": clean_reason,
+        "resolved_by": actor_id,
+        "resolved_at": ts,
+        "resolved_outcome": final_outcome,
+        "resolved_note": clean_reason,
+    }
+    if prev_req_status == "pending":
+        updates["resolve_request_status"] = "none"
+        updates["resolve_request_expires_at"] = None
+
+    resp = (
+        client.table("incidents")
+        .update(updates)
+        .eq("id", incident_id)
+        .in_("status", ["ACTIVE", "DURESS_ACTIVE"])
+        .neq("lifecycle_state", "resolved")
+        .execute()
+    )
+    if resp.data:
+        updated = _normalize_incident_id_key(resp.data[0])
+        append_incident_event(
+            incident_id=incident_id,
+            event_type="admin_closed",
+            actor_id=actor_id,
+            actor_role="admin",
+            metadata={
+                "reason": clean_reason,
+                "outcome": final_outcome,
+                "was_duress": was_duress,
+                "previous_resolve_request_status": prev_req_status,
+                "needs_admin_review": was_needs_review,
+                "needs_admin_review_reason": review_reason,
+            },
+            created_at=ts,
+        )
+        return updated, "ok"
+
+    after = get_incident(incident_id)
+    if after is None:
+        return None, "not_found"
+    return _normalize_incident_id_key(after), "conflict"
+
+
+def get_student_active_incident(
+    student_id: str,
+    *,
+    requested_incident_id: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Return (active_non_duress_incident, explicitly_closed_incident_id).
+    Never exposes DURESS_ACTIVE incidents as active OR explicitly closed unless
+    the incident status actually transitioned to RESOLVED/CANCELLED (e.g. admin close).
+    """
+    client = get_supabase_client()
+    closed_id: Optional[str] = None
+
+    if client is None:
+        if not _is_test_mock_mode():
+            return None, None
+        with _local_lifecycle_lock:
+            if requested_incident_id:
+                req_row = local_incidents_db.get(requested_incident_id)
+                if (
+                    req_row is not None
+                    and req_row.get("user_id") == student_id
+                    and (
+                        req_row.get("status") in ("RESOLVED", "CANCELLED")
+                        or req_row.get("lifecycle_state") == "resolved"
+                    )
+                ):
+                    closed_id = requested_incident_id
+
+            matches = [
+                _normalize_incident_id_key(inc)
+                for inc in local_incidents_db.values()
+                if inc.get("user_id") == student_id
+                and inc.get("status") == "ACTIVE"
+                and not bool(inc.get("is_duress"))
+                and inc.get("lifecycle_state", "triggered") != "resolved"
+            ]
+            matches.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+            return (matches[0] if matches else None), closed_id
+
+    if requested_incident_id:
+        req_row = get_incident(requested_incident_id)
+        if (
+            req_row is not None
+            and req_row.get("user_id") == student_id
+            and (
+                req_row.get("status") in ("RESOLVED", "CANCELLED")
+                or req_row.get("lifecycle_state") == "resolved"
+            )
+        ):
+            closed_id = requested_incident_id
+
+    resp = (
+        client.table("incidents")
+        .select("*")
+        .eq("user_id", student_id)
+        .eq("status", "ACTIVE")
+        .eq("is_duress", False)
+        .neq("lifecycle_state", "resolved")
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    if not resp.data:
+        return None, closed_id
+
+    row = _normalize_incident_id_key(resp.data[0])
+    sanc_map = get_sanctuaries_map(campus_id=row.get("campus_id"), active_only=False)
+    row["nearest_haven"] = _build_nearest_haven_summary(row, sanc_map)
+    return row, closed_id
 
 
 def update_incident_status(
@@ -1124,7 +2065,8 @@ def save_audio_evidence(
 ) -> str:
     """
     Upload a .m4a audio chunk to the private Supabase Storage ('sos-audio') bucket
-    with content-type 'audio/mp4' and store its object path + SHA-256 hash.
+    with content-type 'audio/mp4' and upsert='false' so recorded evidence can
+    never be overwritten (idempotent only if exact hash already exists).
     """
     file_path = f"{incident_id}_chunk_{chunk_index}.m4a"
     client = get_supabase_client()
@@ -1132,23 +2074,67 @@ def save_audio_evidence(
     if client is None:
         if not _is_test_mock_mode():
             raise RuntimeError("Supabase client is not configured.")
-        local_incidents_db[incident_id]["audio_evidence"].append(
-            {
-                "chunk_index": chunk_index,
-                "storage_path": file_path,
-                "sha256_hash": sha256_hash,
-                "hash_verified": hash_verified,
-                "recorded_at": recorded_at,
-            }
-        )
-        return file_path
+        with _local_lifecycle_lock:
+            existing_chunks = local_incidents_db[incident_id]["audio_evidence"]
+            for existing in existing_chunks:
+                if existing.get("chunk_index") == chunk_index:
+                    if str(existing.get("sha256_hash", "")).lower() == sha256_hash.lower():
+                        return file_path
+                    raise AudioConflictError(
+                        f"Audio chunk {chunk_index} for {incident_id} already exists and cannot be overwritten"
+                    )
+            existing_chunks.append(
+                {
+                    "chunk_index": chunk_index,
+                    "storage_path": file_path,
+                    "sha256_hash": sha256_hash,
+                    "hash_verified": hash_verified,
+                    "recorded_at": recorded_at,
+                }
+            )
+            return file_path
 
-    # Upload binary .m4a audio bytes to private Supabase Storage
-    client.storage.from_(STORAGE_BUCKET).upload(
-        path=file_path,
-        file=audio_bytes,
-        file_options={"content-type": "audio/mp4", "upsert": "true"},
+    # Check existing metadata first so retries with matching hash are idempotent
+    existing_meta = (
+        client.table("audio_evidence")
+        .select("chunk_index, sha256_hash, storage_path")
+        .eq("incident_id", incident_id)
+        .eq("chunk_index", chunk_index)
+        .limit(1)
+        .execute()
     )
+    if existing_meta.data:
+        existing_hash = str(existing_meta.data[0].get("sha256_hash") or "").lower()
+        if existing_hash == sha256_hash.lower():
+            return file_path
+        raise AudioConflictError(
+            f"Audio chunk {chunk_index} for {incident_id} already exists and cannot be overwritten"
+        )
+
+    # Upload binary .m4a audio bytes to private Supabase Storage without overwriting
+    try:
+        client.storage.from_(STORAGE_BUCKET).upload(
+            path=file_path,
+            file=audio_bytes,
+            file_options={"content-type": "audio/mp4", "upsert": "false"},
+        )
+    except Exception as exc:
+        err_lower = str(exc).lower()
+        if "409" in err_lower or "already exists" in err_lower or "duplicate" in err_lower:
+            retry_meta = (
+                client.table("audio_evidence")
+                .select("sha256_hash")
+                .eq("incident_id", incident_id)
+                .eq("chunk_index", chunk_index)
+                .limit(1)
+                .execute()
+            )
+            if retry_meta.data and str(retry_meta.data[0].get("sha256_hash") or "").lower() == sha256_hash.lower():
+                return file_path
+            raise AudioConflictError(
+                f"Audio chunk {chunk_index} for {incident_id} already exists in storage"
+            ) from exc
+        raise
 
     # Record tamper-proof chain-of-custody entry in PostgreSQL (object path only, never public URL)
     client.table("audio_evidence").insert(
@@ -1244,10 +2230,16 @@ def list_incident_audio_signed_urls(
 def list_active_incidents(
     campus_id: Optional[str] = None,
     sanctuary_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
+    *,
+    viewer_user_id: Optional[str] = None,
+    viewer_role: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Return ACTIVE and DURESS_ACTIVE incidents (filtered by campus_id when given)
     with matched sanctuary details and nested audio_evidence metadata.
+    Hides requester-masked confirm duress incidents from the requesting guard so
+    their view is identical to a normal confirmation, while admin & other guards
+    see DURESS_ACTIVE.
     """
     client = get_supabase_client()
     if client is None:
@@ -1263,8 +2255,13 @@ def list_active_incidents(
                     continue
                 if campus_id is not None and inc.get("campus_id") != campus_id:
                     continue
-                copy_inc = dict(inc)
-                copy_inc.setdefault("lifecycle_state", "triggered")
+                if (
+                    viewer_role == "guard"
+                    and viewer_user_id
+                    and inc.get("duress_masked_for_guard") == viewer_user_id
+                ):
+                    continue
+                copy_inc = _normalize_incident_id_key(inc)
                 copy_inc["audio_evidence"] = [
                     _normalize_audio_item(clip)
                     for clip in inc.get("audio_evidence", [])
@@ -1281,7 +2278,15 @@ def list_active_incidents(
     if campus_id is not None:
         inc_query = inc_query.eq("campus_id", campus_id)
     inc_resp = inc_query.order("created_at", desc=True).execute()
-    rows = inc_resp.data or []
+    rows = [
+        row
+        for row in (inc_resp.data or [])
+        if not (
+            viewer_role == "guard"
+            and viewer_user_id
+            and row.get("duress_masked_for_guard") == viewer_user_id
+        )
+    ]
     if not rows:
         return []
 
@@ -1320,18 +2325,7 @@ def list_active_incidents(
     for row in rows:
         lat = row.get("latitude")
         lon = row.get("longitude")
-        sanc_id = row.get("nearest_sanctuary_id")
-        nearest_haven = None
-        if sanc_id and sanc_id in sanc_map and lat is not None and lon is not None:
-            s = sanc_map[sanc_id]
-            dist = haversine_meters(lat, lon, s["latitude"], s["longitude"])
-            nearest_haven = {
-                "id": s["id"],
-                "name": s["name"],
-                "distance_m": round(dist, 1),
-                "latitude": s["latitude"],
-                "longitude": s["longitude"],
-            }
+        nearest_haven = _build_nearest_haven_summary(row, sanc_map)
 
         loc_status = row.get("location_status") or (
             "unavailable" if (lat is None or lon is None) else "live"
@@ -1359,6 +2353,19 @@ def list_active_incidents(
                 "resolved_at": row.get("resolved_at"),
                 "resolved_outcome": row.get("resolved_outcome"),
                 "resolved_note": row.get("resolved_note"),
+                "resolve_request_status": row.get("resolve_request_status") or "none",
+                "resolve_requested_by": row.get("resolve_requested_by"),
+                "resolve_requested_at": row.get("resolve_requested_at"),
+                "resolve_request_expires_at": row.get("resolve_request_expires_at"),
+                "resolve_requested_outcome": row.get("resolve_requested_outcome"),
+                "resolve_requested_note": row.get("resolve_requested_note"),
+                "resolve_responded_at": row.get("resolve_responded_at"),
+                "needs_admin_review": bool(row.get("needs_admin_review", False)),
+                "needs_admin_review_reason": row.get("needs_admin_review_reason"),
+                "needs_admin_review_at": row.get("needs_admin_review_at"),
+                "admin_closed_by": row.get("admin_closed_by"),
+                "admin_closed_at": row.get("admin_closed_at"),
+                "admin_close_reason": row.get("admin_close_reason"),
                 "is_duress": row.get("is_duress", False),
                 "visual_otp_color": row["visual_otp_color"],
                 "visual_otp_code": row["visual_otp_code"],

@@ -41,6 +41,8 @@ class _FakeMessaging implements GuardMessagingClient {
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<String> regCtrl = StreamController<String>.broadcast();
 
+  bool throwOnRegister = false;
+
   @override
   Stream<Map<String, dynamic>> get onForegroundMessageData => fgCtrl.stream;
 
@@ -55,6 +57,9 @@ class _FakeMessaging implements GuardMessagingClient {
 
   @override
   Future<void> register() async {
+    if (throwOnRegister) {
+      throw StateError('API disabled');
+    }
     if (!regCtrl.isClosed) regCtrl.add('fid_test_guard');
   }
 
@@ -532,22 +537,37 @@ void main() {
           200,
         );
       }
-      if (request.url.path == '/api/v1/sos/INC_HANDOFF/resolve') {
+      if (request.url.path == '/api/v1/sos/INC_HANDOFF/resolve-request') {
         final body = jsonDecode(request.body) as Map<String, dynamic>;
         nextResolveOutcome = body['outcome'] as String?;
         nextResolveNote = body['note'] as String?;
-        activeList = [];
+        activeList = [
+          {
+            ..._incidentJson(
+              id: 'INC_HANDOFF',
+              lifecycleState: 'responding',
+              ackBy: 'GRD_01',
+              respBy: 'GRD_02',
+            ),
+            'resolve_request_status': 'pending',
+            'resolve_requested_by': 'GRD_02',
+            'resolve_requested_outcome': nextResolveOutcome,
+            'resolve_requested_note': nextResolveNote,
+          },
+        ];
         return http.Response(
           jsonEncode({
             'incident_id': 'INC_HANDOFF',
-            'status': 'RESOLVED',
-            'lifecycle_state': 'resolved',
+            'status': 'ACTIVE',
+            'lifecycle_state': 'responding',
             'actor_id': 'GRD_02',
             'is_original_handler': false,
             'acknowledged_by': 'GRD_01',
-            'resolved_by': 'GRD_02',
-            'resolved_outcome': nextResolveOutcome,
-            'resolved_note': nextResolveNote,
+            'responding_by': 'GRD_02',
+            'resolve_request_status': 'pending',
+            'resolve_requested_by': 'GRD_02',
+            'resolve_requested_outcome': nextResolveOutcome,
+            'resolve_requested_note': nextResolveNote,
           }),
           200,
         );
@@ -656,6 +676,118 @@ void main() {
 
     expect(nextResolveOutcome, 'referred_112');
     expect(nextResolveNote, 'Ambulance arrived');
+    // Request resolve MUST keep incident open in pending state rather than popping
+    expect(find.byType(GuardIncidentDetailScreen), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail_resolve_pending_banner')), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail_resolve_button')), findsNothing);
+  });
+
+  testWidgets(
+      'Needs Admin Review & Duress alerts exclude requester, and duress hides Request Resolve in detail view',
+      (tester) async {
+    final store = _MemStore()
+      ..values.addAll({
+        'asap_guard_access_token': 'guard_jwt',
+        'asap_guard_user_id': 'GRD_02',
+        'asap_guard_role': 'guard',
+        'asap_guard_campus_id': 'pw_lko_demo',
+        'asap_guard_api_base_url': 'https://guard.example.com',
+      });
+    final messaging = _FakeMessaging();
+    addTearDown(messaging.dispose);
+
+    final activeList = [
+      {
+        ..._incidentJson(
+          id: 'INC_REV',
+          lifecycleState: 'responding',
+          ackBy: 'GRD_01',
+          respBy: 'GRD_01',
+        ),
+        'resolve_request_status': 'pending',
+        'resolve_requested_by': 'GRD_01',
+        'needs_admin_review': false,
+      },
+      {
+        ..._incidentJson(
+          id: 'INC_DUR',
+          lifecycleState: 'responding',
+          ackBy: 'GRD_01',
+          respBy: 'GRD_01',
+        ),
+        'status': 'DURESS_ACTIVE',
+        'is_duress': true,
+      },
+    ];
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(jsonEncode(_mockCampusJson()), 200);
+      }
+      if (request.url.path == '/api/v1/sos/active') {
+        return http.Response(jsonEncode(activeList), 200);
+      }
+      return http.Response('[]', 200);
+    });
+
+    final controller = GuardAppController(
+      session: GuardSessionService(store: store),
+      fcmService: GuardFcmService(
+        messagingFactory: () => messaging,
+        localNotifier: _FakeLocalNotifier(),
+        httpClient: mockClient,
+      ),
+      poller: GuardIncidentPoller(
+        httpClient: mockClient,
+        observeLifecycle: false,
+      ),
+      alarmPlatform: _FakeAlarmPlatform(),
+      httpClient: mockClient,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(
+      AsapGuardApp(
+        controller: controller,
+        audioPlayerFactory: () => _NoopAudioPlayer(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Push targeted with excluded_guard_id = GRD_02 is ignored by GRD_02
+    messaging.fgCtrl.add({
+      'type': 'ASAP_NEEDS_ADMIN_REVIEW',
+      'incident_id': 'INC_EXCLUDED',
+      'student_id': 'STU_999',
+      'reason': 'timeout',
+      'excluded_guard_id': 'GRD_02',
+    });
+    await tester.pumpAndSettle();
+    expect(controller.activeBanner, isNull);
+
+    // Push excluding GRD_01 DOES alert GRD_02
+    messaging.fgCtrl.add({
+      'type': 'ASAP_NEEDS_ADMIN_REVIEW',
+      'incident_id': 'INC_REV',
+      'student_id': 'STU_101',
+      'reason': 'rejected_by_student',
+      'excluded_guard_id': 'GRD_01',
+    });
+    await tester.pumpAndSettle();
+    expect(controller.activeBanner, isNotNull);
+    expect(controller.activeBanner!.title, contains('NEEDS ADMIN REVIEW'));
+    controller.dismissBanner();
+    await tester.pumpAndSettle();
+
+    // Duress incident shows Admin Only banner and hides Request Resolve button
+    await tester.tap(find.byKey(const ValueKey('incident_card_INC_DUR')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('detail_duress_admin_only_banner')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('detail_resolve_button')), findsNothing);
   });
 
   testWidgets(
@@ -767,5 +899,121 @@ void main() {
     await tester.tap(find.text('Allow Override'));
     await tester.pumpAndSettle();
     expect(alarmPlatform.dndSettingsCalls, 1);
+
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('setup_item_push_registration')),
+      200,
+    );
+    expect(
+      find.byKey(const ValueKey('setup_item_push_registration')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+      'Setup Check clearly surfaces push registration and backend sync failures and supports retry',
+      timeout: const Timeout(Duration(seconds: 15)),
+      (tester) async {
+    final store = _MemStore()
+      ..values.addAll({
+        'asap_guard_access_token': 'guard_jwt',
+        'asap_guard_user_id': 'GRD_01',
+        'asap_guard_role': 'guard',
+        'asap_guard_campus_id': 'pw_lko_demo',
+        'asap_guard_api_base_url': 'https://guard.example.com',
+      });
+    final alarmPlatform = _FakeAlarmPlatform()
+      ..setupStatus = const GuardSetupCheckStatus(
+        notificationsGranted: true,
+        fullScreenIntentGranted: true,
+        batteryOptimizationIgnored: true,
+        alarmVolumePercent: 100,
+        dndPolicyAccessGranted: true,
+        interruptionFilter: 'all',
+      );
+    final messaging = _FakeMessaging()..throwOnRegister = true;
+    addTearDown(messaging.dispose);
+
+    var failBackendSync = true;
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/users/fcm-token') {
+        if (failBackendSync) {
+          return http.Response(jsonEncode({'detail': 'Backend unavailable'}), 503);
+        }
+        return http.Response(
+          jsonEncode({
+            'status': 'registered',
+            'campus_reg_id': 'GRD_01',
+            'role': 'guard',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(jsonEncode(_mockCampusJson()), 200);
+      }
+      if (request.url.path == '/api/v1/sos/active') {
+        return http.Response('[]', 200);
+      }
+      return http.Response('[]', 200);
+    });
+
+    final controller = GuardAppController(
+      session: GuardSessionService(store: store),
+      fcmService: GuardFcmService(
+        messagingFactory: () => messaging,
+        localNotifier: _FakeLocalNotifier(),
+        httpClient: mockClient,
+      ),
+      poller: GuardIncidentPoller(
+        httpClient: mockClient,
+        observeLifecycle: false,
+      ),
+      alarmPlatform: alarmPlatform,
+      httpClient: mockClient,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(AsapGuardApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('guard_push_failed_banner')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('guard_setup_check_button')));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('setup_item_push_registration')),
+      200,
+    );
+    expect(find.byKey(const ValueKey('setup_item_push_registration')), findsOneWidget);
+    expect(find.textContaining('Push registration failed'), findsAtLeastNWidgets(1));
+
+    // Allow register() to succeed, while backend token sync still fails -> surface backend error
+    messaging.throwOnRegister = false;
+    await tester.ensureVisible(find.text('Retry'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('No push token reached backend'), findsAtLeastNWidgets(1));
+
+    // Backend recovers -> Retry succeeds -> all 6 checks pass
+    failBackendSync = false;
+    await tester.ensureVisible(find.text('Retry'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Synced — Firebase push ID registered and confirmed by backend.'),
+      findsOneWidget,
+    );
+    await tester.scrollUntilVisible(
+      find.text('All 6 locked-screen alarm & push checks passed.'),
+      -200,
+    );
+    expect(
+      find.text('All 6 locked-screen alarm & push checks passed.'),
+      findsOneWidget,
+    );
   });
 }

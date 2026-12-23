@@ -19,12 +19,14 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterActivity() {
+open class MainActivity : FlutterActivity() {
 
+    protected open val isAlarmOverlayActivity: Boolean = false
     private var methodChannel: MethodChannel? = null
     private var pendingNotificationResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        syncLockScreenFlagsWithActiveAlarm()
         super.onCreate(savedInstanceState)
         syncLockScreenFlagsWithActiveAlarm()
     }
@@ -39,17 +41,39 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
+    override fun onStart() {
+        super.onStart()
         syncLockScreenFlagsWithActiveAlarm()
     }
 
-    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-        super.configureFlutterEngine(flutterEngine)
+    override fun onResume() {
+        super.onResume()
+        attachAlarmServiceListeners()
+        if (isAlarmOverlayActivity && !hasVisibleAlarmOverlay() && isDeviceLocked()) {
+            updateLockScreenFlags(active = false, keepShowWhenLocked = false)
+            finish()
+            return
+        }
+        syncLockScreenFlagsWithActiveAlarm()
+    }
 
-        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_NAME)
-        methodChannel = channel
+    override fun onPause() {
+        super.onPause()
+        if (!isAlarmOverlayActivity || !hasVisibleAlarmOverlay()) {
+            updateLockScreenFlags(active = false, keepShowWhenLocked = false)
+        }
+    }
 
+    private fun finishAlarmOverlayIfLocked() {
+        if (isAlarmOverlayActivity && !isFinishing && !isDestroyed && isDeviceLocked()) {
+            updateLockScreenFlags(active = false, keepShowWhenLocked = false)
+            finish()
+        }
+    }
+
+    private fun attachAlarmServiceListeners() {
+        if (methodChannel == null) return
+        activeListenerHost = this
         GuardAlarmForegroundService.onAlarmStateChangedListener = { state ->
             runOnUiThread {
                 syncLockScreenFlagsWithActiveAlarm()
@@ -63,13 +87,23 @@ class MainActivity : FlutterActivity() {
                     "onAlarmStopped",
                     mapOf("incident_id" to incidentId, "reason" to reason),
                 )
+                finishAlarmOverlayIfLocked()
             }
         }
         GuardAlarmForegroundService.onCancelledNoticeListener = { notice ->
             runOnUiThread {
                 methodChannel?.invokeMethod("onCancelledNotice", notice)
+                finishAlarmOverlayIfLocked()
             }
         }
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_NAME)
+        methodChannel = channel
+        attachAlarmServiceListeners()
 
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -98,6 +132,7 @@ class MainActivity : FlutterActivity() {
                     GuardAlarmForegroundService.silenceAlarm(this)
                     updateLockScreenFlags(active = false)
                     result.success(true)
+                    finishAlarmOverlayIfLocked()
                 }
 
                 "stopAlarm" -> {
@@ -106,6 +141,7 @@ class MainActivity : FlutterActivity() {
                     GuardAlarmForegroundService.stopAlarm(this, incidentId = incidentId, reason = reason)
                     updateLockScreenFlags(active = false)
                     result.success(true)
+                    finishAlarmOverlayIfLocked()
                 }
 
                 "getSetupCheckStatus" -> {
@@ -287,16 +323,32 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun syncLockScreenFlagsWithActiveAlarm() {
-        val activeState = GuardAlarmForegroundService.getActiveAlarmState(this)
-        val isAlerting = activeState != null
-        val isRinging = activeState != null &&
-            activeState["silenced"] != "true" &&
-            activeState["timed_out"] != "true"
+    protected fun hasVisibleAlarmOverlay(): Boolean {
+        val loggedIn = GuardAlarmForegroundService.isGuardLoggedIn(this)
+        val activeState = if (loggedIn) GuardAlarmForegroundService.getActiveAlarmState(this) else null
+        return activeState != null && activeState["silenced"] != "true"
+    }
+
+    protected fun isDeviceLocked(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        return km.isKeyguardLocked
+    }
+
+    protected fun syncLockScreenFlagsWithActiveAlarm() {
+        if (!isAlarmOverlayActivity) {
+            // Normal MainActivity (dashboard / incident list / details) must never
+            // wake the screen or appear over keyguard when no overlay alarm runs.
+            updateLockScreenFlags(active = false, keepShowWhenLocked = false)
+            return
+        }
+        val loggedIn = GuardAlarmForegroundService.isGuardLoggedIn(this)
+        val activeState = if (loggedIn) GuardAlarmForegroundService.getActiveAlarmState(this) else null
+        val isAlerting = activeState != null && activeState["silenced"] != "true"
+        val isRinging = isAlerting && activeState["timed_out"] != "true"
         updateLockScreenFlags(active = isRinging, keepShowWhenLocked = isAlerting)
     }
 
-    private fun updateLockScreenFlags(active: Boolean, keepShowWhenLocked: Boolean = active) {
+    protected fun updateLockScreenFlags(active: Boolean, keepShowWhenLocked: Boolean = active) {
         val showLocked = active || keepShowWhenLocked
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(showLocked)
@@ -349,14 +401,18 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        GuardAlarmForegroundService.onAlarmStateChangedListener = null
-        GuardAlarmForegroundService.onAlarmStoppedListener = null
-        GuardAlarmForegroundService.onCancelledNoticeListener = null
+        if (activeListenerHost === this) {
+            activeListenerHost = null
+            GuardAlarmForegroundService.onAlarmStateChangedListener = null
+            GuardAlarmForegroundService.onAlarmStoppedListener = null
+            GuardAlarmForegroundService.onCancelledNoticeListener = null
+        }
         super.onDestroy()
     }
 
     companion object {
         private const val CHANNEL_NAME = "com.asap.guard/alarm"
         private const val REQ_POST_NOTIFICATIONS = 4302
+        private var activeListenerHost: MainActivity? = null
     }
 }

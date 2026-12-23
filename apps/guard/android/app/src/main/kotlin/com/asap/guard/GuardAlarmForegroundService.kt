@@ -126,6 +126,7 @@ class GuardAlarmForegroundService : Service() {
             "ring_phase" to "initial_ring",
             "started_at_ms" to startedAtMs.toString(),
         )
+        Log.i(TAG, "Starting locked-screen alarm for $incidentId")
         saveActiveAlarmState(applicationContext, fullState)
 
         acquireWakeLocks()
@@ -338,11 +339,12 @@ class GuardAlarmForegroundService : Service() {
         val locSummary = payload["location_summary"] ?: "location status pending"
         val otpCode = payload["visual_otp_code"] ?: ""
 
-        val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
+        val targetActivity = if (silenced) MainActivity::class.java else GuardAlarmActivity::class.java
+        val launchIntent = Intent(applicationContext, targetActivity).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_ASAP_ALARM, true)
+            putExtra(EXTRA_ASAP_ALARM, !silenced)
             putExtra(EXTRA_INCIDENT_ID, incidentId)
         }
         val fullScreenPendingIntent = PendingIntent.getActivity(
@@ -554,6 +556,7 @@ class GuardAlarmForegroundService : Service() {
         const val CANCELLED_CHANNEL_ID = "asap_guard_sos_alerts"
         const val ALARM_NOTIFICATION_ID = 4201
         const val CANCELLED_NOTIFICATION_ID = 4202
+        const val URGENT_REVIEW_NOTIFICATION_ID = 4203
 
         const val INITIAL_CONTINUOUS_RING_MS = 5 * 60 * 1000L
         const val RERING_BURST_MS = 30 * 1000L
@@ -620,7 +623,7 @@ class GuardAlarmForegroundService : Service() {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_ACTIVE_ALARM_JSON, obj.toString())
-                .apply()
+                .commit()
         }
 
         private fun clearActiveAlarmState(context: Context) {
@@ -628,7 +631,7 @@ class GuardAlarmForegroundService : Service() {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .remove(KEY_ACTIVE_ALARM_JSON)
-                .apply()
+                .commit()
         }
 
         fun recordCancelledNotice(context: Context, incidentId: String, studentId: String) {
@@ -679,6 +682,38 @@ class GuardAlarmForegroundService : Service() {
                 .build()
             appCtx.getSystemService(NotificationManager::class.java)
                 .notify(CANCELLED_NOTIFICATION_ID, notif)
+        }
+
+        fun showUrgentReviewNotification(
+            context: Context,
+            incidentId: String,
+            title: String,
+            body: String,
+        ) {
+            val appCtx = context.applicationContext
+            ensureCancelledChannel(appCtx)
+            val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_INCIDENT_ID, incidentId)
+            }
+            val pi = PendingIntent.getActivity(
+                appCtx,
+                URGENT_REVIEW_NOTIFICATION_ID + incidentId.hashCode(),
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(appCtx, CANCELLED_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            appCtx.getSystemService(NotificationManager::class.java)
+                .notify(URGENT_REVIEW_NOTIFICATION_ID + (incidentId.hashCode() and 0x0FFF), notif)
         }
 
         fun startAlarm(context: Context, payload: Map<String, String>) {

@@ -17,6 +17,7 @@ import 'package:mobile_app/services/auth_session_service.dart';
 import 'package:mobile_app/services/device_status_service.dart';
 import 'package:mobile_app/services/emergency_platform_service.dart';
 import 'package:mobile_app/services/location_service.dart';
+import 'package:mobile_app/services/offline_pin_service.dart';
 import 'package:mobile_app/services/offline_queue_service.dart';
 import 'package:record/record.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -85,6 +86,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   List<CachedSanctuary> _sanctuaries = [];
   final List<Map<String, dynamic>> _pendingSos = [];
   final List<Map<String, dynamic>> _pendingAudio = [];
+  final List<Map<String, dynamic>> _pendingCancels = [];
   final Map<String, String> _syncedIds = {};
   final Set<String> _pausedIds = {};
   final Set<String> _cancelledIds = {};
@@ -141,6 +143,7 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
     required String? Function() getCurrentUserId,
     required bool Function() hasActiveToken,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
+    VoidCallback? onReconnected,
   }) async {
     _emitStatus();
   }
@@ -204,6 +207,55 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   }
 
   @override
+  Future<void> markLocalSosSynced(
+    String localId,
+    String serverIncidentId, {
+    String? userId,
+  }) async {
+    markSyncedForTest(localId, serverIncidentId);
+  }
+
+  @override
+  Future<void> recordPendingOfflineCancel({
+    required String targetId,
+    String? clientSosId,
+    String? serverIncidentId,
+    required String userId,
+    required OfflineCancelProof proof,
+    bool isResolveConfirmDuress = false,
+  }) async {
+    final effectiveClientId =
+        clientSosId ?? (targetId.startsWith('OFFLINE_') ? targetId : null);
+    if (proof.action == 'STOP_ALL') {
+      markLocalSosCancelled(targetId);
+      if (effectiveClientId != null) {
+        markLocalSosCancelled(effectiveClientId);
+      }
+    } else if (effectiveClientId != null) {
+      await markPendingSosDuress(effectiveClientId);
+      endPinVerification(effectiveClientId);
+    }
+
+    _pendingCancels.removeWhere((row) => row['target_id'] == targetId);
+    _pendingCancels.add({
+      'target_id': targetId,
+      'client_sos_id': effectiveClientId,
+      'server_incident_id': serverIncidentId ?? _syncedIds[targetId],
+      'user_id': userId,
+      'action': isResolveConfirmDuress ? 'RESOLVE_CONFIRM_DURESS' : proof.action,
+      'proof_nonce': proof.nonce,
+      'proof_issued_at': proof.issuedAt,
+      'proof_signature': proof.signature,
+      'created_at': DateTime.now().toUtc().toIso8601String(),
+    });
+    if (proof.action == 'STOP_ALL' && effectiveClientId != null) {
+      await cancelPendingSosAndDeleteAudio(effectiveClientId);
+    } else {
+      _emitStatus();
+    }
+  }
+
+  @override
   Future<void> cancelPendingSosAndDeleteAudio(String localId) async {
     _cancelledIds.add(localId);
     _pausedIds.remove(localId);
@@ -261,16 +313,98 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   }) async {
     final normalizedUser = currentUserId?.trim() ?? '';
     if (normalizedUser.isEmpty || !hasActiveToken) return 0;
-    for (final row in _pendingSos) {
+    int synced = 0;
+
+    final pendingCopy = List<Map<String, dynamic>>.from(_pendingSos);
+    for (final row in pendingCopy) {
       final localId = row['local_id'] as String;
       if (_pausedIds.contains(localId) || _cancelledIds.contains(localId)) {
         continue;
       }
       if (row['user_id'] == normalizedUser) {
         triggerFlushCalls++;
+        if (client != null) {
+          try {
+            final res = await ApiService.triggerSos(
+              rawBaseUrl: baseUrl,
+              clientSosId: localId,
+              latitude: (row['latitude'] as num?)?.toDouble(),
+              longitude: (row['longitude'] as num?)?.toDouble(),
+              locationSource:
+                  (row['location_source'] as String?) ?? SosLocationFix.sourceUnavailable,
+              batteryLevel: (row['battery_level'] as num?)?.toInt(),
+              timestamp: row['created_at'] as String?,
+              isDuress: ((row['is_duress'] as num?) ?? 0) == 1,
+              client: client,
+            );
+            markSyncedForTest(localId, res.incidentId);
+            onSosSynced?.call(localId, res);
+            synced++;
+          } catch (_) {
+            break;
+          }
+        }
       }
     }
-    return 0;
+
+    if (client != null) {
+      final cancelsCopy = List<Map<String, dynamic>>.from(_pendingCancels);
+      for (final row in cancelsCopy) {
+        if (row['user_id'] != normalizedUser) continue;
+        final targetId = row['target_id'] as String;
+        final clientSosId = row['client_sos_id'] as String?;
+        final serverId = row['server_incident_id'] as String?;
+        final rowAction = row['action'] as String;
+        final bool isResolveConfirmDuress =
+            rowAction == 'RESOLVE_CONFIRM_DURESS';
+        final String action = isResolveConfirmDuress
+            ? 'FAKE_CANCEL_CONTINUE_SILENTLY'
+            : rowAction;
+        if (action == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
+            serverId == null &&
+            clientSosId != null &&
+            _pendingSos.any((s) => s['local_id'] == clientSosId)) {
+          continue;
+        }
+        final proof = OfflineCancelProof(
+          targetId: targetId,
+          action: action,
+          nonce: row['proof_nonce'] as String,
+          issuedAt: row['proof_issued_at'] as String,
+          signature: row['proof_signature'] as String,
+        );
+        try {
+          if (isResolveConfirmDuress) {
+            await ApiService.respondToResolveRequest(
+              baseUrl: baseUrl,
+              incidentId: serverId ?? targetId,
+              decision: 'confirm',
+              offlineProof: proof,
+              client: client,
+            );
+          } else if (serverId != null && targetId == serverId) {
+            await ApiService.cancelSos(
+              baseUrl: baseUrl,
+              incidentId: serverId,
+              offlineProof: proof,
+              client: client,
+            );
+          } else {
+            await ApiService.cancelSosByClient(
+              baseUrl: baseUrl,
+              clientSosId: clientSosId ?? targetId,
+              offlineProof: proof,
+              client: client,
+            );
+          }
+          _pendingCancels.removeWhere((c) => c['target_id'] == targetId);
+          synced++;
+        } catch (_) {
+          break;
+        }
+      }
+    }
+    return synced;
   }
 
   @override
@@ -280,6 +414,10 @@ class _InMemoryOfflineQueueService extends OfflineQueueService {
   @override
   Future<List<Map<String, dynamic>>> debugDumpPendingAudio() async =>
       List<Map<String, dynamic>>.from(_pendingAudio);
+
+  @override
+  Future<List<Map<String, dynamic>>> debugDumpPendingCancels() async =>
+      List<Map<String, dynamic>>.from(_pendingCancels);
 
   @override
   Future<void> close() async {}
@@ -309,8 +447,9 @@ Future<AuthSessionService> _seedSignedInSession({
   String campusId = 'test_campus',
   String campusName = 'Test Safety Campus',
   String baseUrl = 'http://localhost:8000',
+  String? offlinePinBundle,
 }) async {
-  FlutterSecureStorage.setMockInitialValues({
+  final values = <String, String>{
     'asap_access_token': token,
     'asap_user_id': userId,
     'asap_role': 'student',
@@ -318,10 +457,102 @@ Future<AuthSessionService> _seedSignedInSession({
     'asap_campus_name': campusName,
     'asap_last_known_user_id': userId,
     'asap_api_base_url': baseUrl,
-  });
+  };
+  if (offlinePinBundle != null) {
+    values['asap_offline_pin_bundle_$userId'] = offlinePinBundle;
+  }
+  FlutterSecureStorage.setMockInitialValues(values);
   final session = AuthSessionService();
   await session.load();
   return session;
+}
+
+String _hexEncodeBytes(List<int> bytes) {
+  final sb = StringBuffer();
+  for (final b in bytes) {
+    sb.write(b.toRadixString(16).padLeft(2, '0'));
+  }
+  return sb.toString();
+}
+
+Map<String, dynamic> _buildTestBundleSlot({
+  required String userId,
+  required String capNonce,
+  required String kind,
+  required String pin,
+  required String serverSecret,
+  required int saltByte,
+}) {
+  final salt = List<int>.filled(16, saltByte);
+  final derived = OfflinePinService.pbkdf2HmacSha256(
+    password: utf8.encode(pin),
+    salt: salt,
+    iterations: 100,
+    keyLength: 64,
+  );
+  final capSecret = Hmac(sha256, utf8.encode(serverSecret))
+      .convert(utf8.encode('asap:offline_cap:$kind:$userId:$capNonce'))
+      .bytes;
+  final wrapped = Uint8List(32);
+  for (int i = 0; i < 32; i++) {
+    wrapped[i] = capSecret[i] ^ derived[32 + i];
+  }
+  return {
+    'salt': _hexEncodeBytes(salt),
+    'verifier': _hexEncodeBytes(derived.sublist(0, 32)),
+    'wrapped_cap': _hexEncodeBytes(wrapped),
+  };
+}
+
+String _buildTestOfflinePinBundle({
+  String userId = 'STU_101',
+  String realPin = '4821',
+  String duressPin = '7395',
+  String serverSecret = 'test-jwt-secret-for-offline-proof!',
+  String capNonce = '11223344556677889900aabbccddeeff',
+}) {
+  return jsonEncode({
+    'v': 1,
+    'alg': 'pbkdf2_sha256',
+    'iter': 100,
+    'cap_nonce': capNonce,
+    'real': _buildTestBundleSlot(
+      userId: userId,
+      capNonce: capNonce,
+      kind: 'real',
+      pin: realPin,
+      serverSecret: serverSecret,
+      saltByte: 0x1a,
+    ),
+    'duress': _buildTestBundleSlot(
+      userId: userId,
+      capNonce: capNonce,
+      kind: 'duress',
+      pin: duressPin,
+      serverSecret: serverSecret,
+      saltByte: 0x2b,
+    ),
+  });
+}
+
+bool _verifyTestProofSignature({
+  required String userId,
+  required String targetId,
+  required Map<String, dynamic> proof,
+  String serverSecret = 'test-jwt-secret-for-offline-proof!',
+  String capNonce = '11223344556677889900aabbccddeeff',
+}) {
+  final action = proof['action'] as String;
+  final kind = action == 'STOP_ALL' ? 'real' : 'duress';
+  if (proof['target_id'] != targetId) return false;
+  final capSecret = Hmac(sha256, utf8.encode(serverSecret))
+      .convert(utf8.encode('asap:offline_cap:$kind:$userId:$capNonce'))
+      .bytes;
+  final msg = utf8.encode(
+    '$userId|$targetId|$action|${proof['nonce']}|${proof['issued_at']}',
+  );
+  final expectedSig = Hmac(sha256, capSecret).convert(msg).toString();
+  return expectedSig == proof['signature'];
 }
 
 void main() {
@@ -2350,4 +2581,795 @@ void main() {
       }
     }
   });
+
+  test(
+      'Real SQLite OfflineQueueService + OfflinePinService: lost-response retry deduplicates, offline real cancel & offline duress persist without plaintext PIN and sync on reconnect',
+      () async {
+    final tempDir = Directory.systemTemp.createTempSync('asap_offline_sync_');
+    final dbPath = '${tempDir.path}/offline_cancel_duress.db';
+    final queue = OfflineQueueService(dbPathOverride: dbPath);
+    final bundleJson = _buildTestOfflinePinBundle(
+      userId: 'STU_101',
+      realPin: '4821',
+      duressPin: '7395',
+    );
+    expect(bundleJson.contains('4821'), isFalse);
+    expect(bundleJson.contains('7395'), isFalse);
+
+    final serverIncidents = <String, Map<String, dynamic>>{};
+    final clientSosMap = <String, String>{};
+    final tombstones = <String>{};
+    int nextServerId = 1;
+    bool simulateResponseLostAfterCreate = false;
+
+    final audioRealLost = File('${tempDir.path}/lost_real.m4a')
+      ..writeAsBytesSync(utf8.encode('lost-real-audio'));
+    final audioDuressNew = File('${tempDir.path}/duress_new.m4a')
+      ..writeAsBytesSync(utf8.encode('duress-new-audio'));
+
+    final serverClient = MockClient((req) async {
+      if (req.url.path == '/api/v1/sos/trigger') {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        final cid = body['client_sos_id'] as String;
+        if (tombstones.contains(cid)) {
+          return http.Response(
+            jsonEncode({
+              'incident_id': 'CANCELLED_$cid',
+              'status': 'RESOLVED',
+              'visual_otp_color': '#1F6F3D',
+              'visual_otp_code': 'RESOLVED SAFE',
+            }),
+            200,
+          );
+        }
+        final existingId = clientSosMap[cid];
+        if (existingId != null) {
+          final existing = serverIncidents[existingId]!;
+          return http.Response(jsonEncode(existing), 200);
+        }
+        final incId = 'INC_SRV_${nextServerId++}';
+        final record = {
+          'incident_id': incId,
+          'client_sos_id': cid,
+          'status': (body['is_duress'] == true) ? 'DURESS_ACTIVE' : 'ACTIVE',
+          'is_duress': body['is_duress'] == true,
+          'visual_otp_color': '#FFBF00',
+          'visual_otp_code': 'AMBER FALCON',
+        };
+        serverIncidents[incId] = record;
+        clientSosMap[cid] = incId;
+        if (simulateResponseLostAfterCreate) {
+          throw const SocketException('Response lost after server persisted');
+        }
+        return http.Response(jsonEncode(record), 201);
+      }
+      if (req.url.path == '/api/v1/sos/cancel-by-client') {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        final cid = body['client_sos_id'] as String;
+        final proof = body['offline_proof'] as Map<String, dynamic>;
+        if (!_verifyTestProofSignature(userId: 'STU_101', targetId: cid, proof: proof)) {
+          return http.Response(jsonEncode({'detail': 'Invalid PIN'}), 403);
+        }
+        final existingId = clientSosMap[cid];
+        if (proof['action'] == 'STOP_ALL') {
+          tombstones.add(cid);
+          if (existingId != null) {
+            serverIncidents[existingId]!['status'] = 'RESOLVED';
+          }
+          return http.Response(
+            jsonEncode({'action': 'STOP_ALL', 'status': 'RESOLVED', 'incident_id': existingId}),
+            200,
+          );
+        } else {
+          // NEVER tombstone on duress!
+          if (existingId != null) {
+            serverIncidents[existingId]!['is_duress'] = true;
+          }
+          return http.Response(
+            jsonEncode({
+              'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+              'status': 'ACTIVE',
+              'incident_id': existingId,
+            }),
+            200,
+          );
+        }
+      }
+      if (req.url.path.endsWith('/cancel')) {
+        final incId = req.url.pathSegments[req.url.pathSegments.length - 2];
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        final proof = body['offline_proof'] as Map<String, dynamic>;
+        if (!_verifyTestProofSignature(userId: 'STU_101', targetId: incId, proof: proof)) {
+          return http.Response(jsonEncode({'detail': 'Invalid PIN'}), 403);
+        }
+        if (proof['action'] == 'STOP_ALL') {
+          serverIncidents[incId]!['status'] = 'RESOLVED';
+          return http.Response(jsonEncode({'action': 'STOP_ALL', 'status': 'RESOLVED'}), 200);
+        }
+        serverIncidents[incId]!['is_duress'] = true;
+        return http.Response(
+          jsonEncode({'action': 'FAKE_CANCEL_CONTINUE_SILENTLY', 'status': 'ACTIVE'}),
+          200,
+        );
+      }
+      if (req.url.path.endsWith('/audio')) {
+        return http.Response(
+          jsonEncode({
+            'status': 'saved',
+            'incident_id': req.url.pathSegments[req.url.pathSegments.length - 2],
+            'chunk_index': 1,
+            'storage_path': 'clip.m4a',
+            'hash_verified': true,
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    try {
+      await queue.init();
+
+      // A. Server receives SOS (INC_SRV_1), response is lost -> queued -> retry deduplicates via client_sos_id
+      simulateResponseLostAfterCreate = true;
+      await expectLater(
+        () => ApiService.triggerSos(
+          rawBaseUrl: 'http://localhost:8000',
+          clientSosId: 'OFFLINE_DEDUP_1',
+          latitude: 26.78,
+          longitude: 80.99,
+          client: serverClient,
+        ),
+        throwsA(isA<SocketException>()),
+      );
+      expect(serverIncidents.length, 1);
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_DEDUP_1',
+        userId: 'STU_101',
+        latitude: 26.78,
+        longitude: 80.99,
+        createdAt: '2026-12-21T05:00:00Z',
+      );
+      simulateResponseLostAfterCreate = false;
+      final retrySynced = await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: serverClient,
+      );
+      expect(retrySynced, 1);
+      expect(serverIncidents.length, 1); // No duplicate created on retry!
+
+      // B. Offline Real Cancel when server ALREADY has INC_SRV_2 (response lost) -> persists without PIN -> syncs on reconnect
+      simulateResponseLostAfterCreate = true;
+      await expectLater(
+        () => ApiService.triggerSos(
+          rawBaseUrl: 'http://localhost:8000',
+          clientSosId: 'OFFLINE_LOST_CANCEL',
+          latitude: 26.78,
+          longitude: 80.99,
+          client: serverClient,
+        ),
+        throwsA(isA<SocketException>()),
+      );
+      simulateResponseLostAfterCreate = false;
+      expect(serverIncidents['INC_SRV_2']!['status'], 'ACTIVE');
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_LOST_CANCEL',
+        userId: 'STU_101',
+        latitude: 26.78,
+        longitude: 80.99,
+        createdAt: '2026-12-21T05:01:00Z',
+      );
+      await queue.enqueuePendingAudio(
+        localSosId: 'OFFLINE_LOST_CANCEL',
+        userId: 'STU_101',
+        filePath: audioRealLost.path,
+        chunkIndex: 1,
+        sha256Hash: 'a' * 64,
+        recordedAt: '2026-12-21T05:01:30Z',
+      );
+
+      final realProof = OfflinePinService.verifyPinAndCreateProof(
+        userId: 'STU_101',
+        targetId: 'OFFLINE_LOST_CANCEL',
+        candidatePin: '4821',
+        bundleJson: bundleJson,
+      );
+      expect(realProof, isNotNull);
+      expect(realProof!.isStopAll, isTrue);
+
+      await queue.recordPendingOfflineCancel(
+        targetId: 'OFFLINE_LOST_CANCEL',
+        clientSosId: 'OFFLINE_LOST_CANCEL',
+        userId: 'STU_101',
+        proof: realProof.proof,
+      );
+      expect(audioRealLost.existsSync(), isFalse);
+      expect(await queue.debugDumpPendingSos(), isEmpty);
+      final cancelsDump = await queue.debugDumpPendingCancels();
+      expect(cancelsDump.length, 1);
+      expect(jsonEncode(cancelsDump), isNot(contains('4821')));
+
+      // Offline Real Cancel on an already-synced server incident INC_SRV_1 too
+      final syncedRealProof = OfflinePinService.verifyPinAndCreateProof(
+        userId: 'STU_101',
+        targetId: 'INC_SRV_1',
+        candidatePin: '4821',
+        bundleJson: bundleJson,
+      )!;
+      await queue.recordPendingOfflineCancel(
+        targetId: 'INC_SRV_1',
+        serverIncidentId: 'INC_SRV_1',
+        userId: 'STU_101',
+        proof: syncedRealProof.proof,
+      );
+
+      // Reconnect flushes both without creating duplicates and resolves INC_SRV_1 + INC_SRV_2
+      await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: serverClient,
+      );
+      expect(await queue.debugDumpPendingCancels(), isEmpty);
+      expect(serverIncidents['INC_SRV_1']!['status'], 'RESOLVED');
+      expect(serverIncidents['INC_SRV_2']!['status'], 'RESOLVED');
+      expect(serverIncidents.length, 2);
+
+      // C. Duress PIN on offline SOS NEVER sent to server -> NOT tombstoned, delivers marked duress on reconnect!
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_DURESS_NEVER_SENT',
+        userId: 'STU_101',
+        latitude: 26.79,
+        longitude: 80.99,
+        createdAt: '2026-12-21T05:02:00Z',
+      );
+      await queue.enqueuePendingAudio(
+        localSosId: 'OFFLINE_DURESS_NEVER_SENT',
+        userId: 'STU_101',
+        filePath: audioDuressNew.path,
+        chunkIndex: 1,
+        sha256Hash: sha256.convert(utf8.encode('duress-new-audio')).toString(),
+        recordedAt: '2026-12-21T05:02:30Z',
+      );
+      final duressNeverSentProof = OfflinePinService.verifyPinAndCreateProof(
+        userId: 'STU_101',
+        targetId: 'OFFLINE_DURESS_NEVER_SENT',
+        candidatePin: '7395',
+        bundleJson: bundleJson,
+      )!;
+      await queue.recordPendingOfflineCancel(
+        targetId: 'OFFLINE_DURESS_NEVER_SENT',
+        clientSosId: 'OFFLINE_DURESS_NEVER_SENT',
+        userId: 'STU_101',
+        proof: duressNeverSentProof.proof,
+      );
+
+      // Plus Duress PIN entered offline when server ALREADY has INC_SRV_3 (response lost)
+      simulateResponseLostAfterCreate = true;
+      await expectLater(
+        () => ApiService.triggerSos(
+          rawBaseUrl: 'http://localhost:8000',
+          clientSosId: 'OFFLINE_DURESS_LOST',
+          latitude: 26.80,
+          longitude: 80.99,
+          client: serverClient,
+        ),
+        throwsA(isA<SocketException>()),
+      );
+      simulateResponseLostAfterCreate = false;
+      expect(serverIncidents['INC_SRV_3']!['is_duress'], isFalse);
+      await queue.enqueuePendingSos(
+        localId: 'OFFLINE_DURESS_LOST',
+        userId: 'STU_101',
+        latitude: 26.80,
+        longitude: 80.99,
+        createdAt: '2026-12-21T05:03:00Z',
+      );
+      final duressLostProof = OfflinePinService.verifyPinAndCreateProof(
+        userId: 'STU_101',
+        targetId: 'OFFLINE_DURESS_LOST',
+        candidatePin: '7395',
+        bundleJson: bundleJson,
+      )!;
+      await queue.recordPendingOfflineCancel(
+        targetId: 'OFFLINE_DURESS_LOST',
+        clientSosId: 'OFFLINE_DURESS_LOST',
+        userId: 'STU_101',
+        proof: duressLostProof.proof,
+      );
+      expect(tombstones.contains('OFFLINE_DURESS_NEVER_SENT'), isFalse);
+      expect(jsonEncode(await queue.debugDumpPendingCancels()), isNot(contains('7395')));
+
+      // Reconnect delivers OFFLINE_DURESS_NEVER_SENT as INC_SRV_4 (is_duress: true) + audio
+      // AND marks pre-existing INC_SRV_3 as is_duress: true!
+      await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: serverClient,
+      );
+      expect(tombstones.contains('OFFLINE_DURESS_NEVER_SENT'), isFalse);
+      expect(await queue.debugDumpPendingSos(), isEmpty);
+      expect(await queue.debugDumpPendingCancels(), isEmpty);
+      expect(serverIncidents['INC_SRV_3']!['is_duress'], isTrue);
+      expect(serverIncidents['INC_SRV_4']!['is_duress'], isTrue);
+      expect(serverIncidents['INC_SRV_4']!['status'], 'DURESS_ACTIVE');
+    } finally {
+      await queue.close();
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  });
+
+  testWidgets(
+      'Offline real cancel and duress screens look identical, store zero plaintext PIN, and reconcile with server on reconnect',
+      (WidgetTester tester) async {
+    final bundleJson = _buildTestOfflinePinBundle(
+      userId: 'STU_101',
+      realPin: '4821',
+      duressPin: '7395',
+    );
+    final session = await _seedSignedInSession(
+      userId: 'STU_101',
+      token: 'tok_offline_ui',
+      offlinePinBundle: bundleJson,
+    );
+    final queue = _InMemoryOfflineQueueService();
+    final tempDir = Directory.systemTemp.createTempSync('asap_offline_ui_');
+    final recorder = _FakeAudioRecorderClient(
+      permissionGranted: true,
+      createAudioFileOnStart: true,
+    );
+
+    bool offlineMode = false;
+    bool loseTriggerResponse = true;
+    final serverIncidents = <String, Map<String, dynamic>>{};
+    final clientSosMap = <String, String>{};
+    int nextId = 1;
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({
+            'campus_id': 'test_campus',
+            'name': 'Test Safety Campus',
+            'center_lat': 10.0,
+            'center_lon': 10.0,
+            'radius_m': 500.0,
+            'sanctuaries': [],
+          }),
+          200,
+        );
+      }
+      if (offlineMode) {
+        throw const SocketException('Device offline');
+      }
+      if (request.url.path == '/api/v1/sos/trigger') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        final cid = body['client_sos_id'] as String;
+        final existingId = clientSosMap[cid];
+        if (existingId != null) {
+          return http.Response(jsonEncode(serverIncidents[existingId]!), 200);
+        }
+        final incId = 'INC_UI_${nextId++}';
+        final rec = {
+          'incident_id': incId,
+          'client_sos_id': cid,
+          'status': (body['is_duress'] == true) ? 'DURESS_ACTIVE' : 'ACTIVE',
+          'is_duress': body['is_duress'] == true,
+          'visual_otp_color': '#FFBF00',
+          'visual_otp_code': 'AMBER FALCON',
+        };
+        serverIncidents[incId] = rec;
+        clientSosMap[cid] = incId;
+        if (loseTriggerResponse) {
+          throw const SocketException('Trigger timeout after server save');
+        }
+        return http.Response(jsonEncode(rec), 201);
+      }
+      if (request.url.path == '/api/v1/sos/cancel-by-client') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        final cid = body['client_sos_id'] as String;
+        final proof = body['offline_proof'] as Map<String, dynamic>;
+        if (!_verifyTestProofSignature(userId: 'STU_101', targetId: cid, proof: proof)) {
+          return http.Response(jsonEncode({'detail': 'Invalid PIN'}), 403);
+        }
+        final existingId = clientSosMap[cid];
+        if (proof['action'] == 'STOP_ALL') {
+          if (existingId != null) serverIncidents[existingId]!['status'] = 'RESOLVED';
+          return http.Response(
+            jsonEncode({'action': 'STOP_ALL', 'status': 'RESOLVED', 'incident_id': existingId}),
+            200,
+          );
+        }
+        if (existingId != null) serverIncidents[existingId]!['is_duress'] = true;
+        return http.Response(
+          jsonEncode({
+            'action': 'FAKE_CANCEL_CONTINUE_SILENTLY',
+            'status': 'ACTIVE',
+            'incident_id': existingId,
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: session,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 65),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempDir,
+          audioFileReader: (path) async =>
+              File(path).existsSync() ? File(path).readAsBytesSync() : null,
+          audioFileDeleter: (path) async {
+            if (File(path).existsSync()) File(path).deleteSync();
+          },
+          httpClient: mockClient,
+          locationProvider: () async => _fixtureLocationFix(26.78, 80.99),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Server creates INC_UI_1, response lost -> shows QUEUED_OFFLINE -> go offline -> Real PIN cancel
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(serverIncidents.length, 1);
+      expect(find.text('SOS QUEUED_OFFLINE'), findsOneWidget);
+
+      offlineMode = true;
+      final statusCard =
+          find.byKey(const ValueKey('active_incident_status_card'));
+      await tester.ensureVisible(statusCard);
+      await tester.pumpAndSettle();
+      final holdReal = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await holdReal.up();
+      await tester.pumpAndSettle();
+
+      // Wrong PIN offline rejected
+      await tester.enterText(find.byType(TextField).last, '0000');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(find.text('Invalid PIN'), findsOneWidget);
+
+      // Real PIN offline persists pending_cancels without plaintext PIN & returns to clean Idle
+      await tester.enterText(find.byType(TextField).last, '4821');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+      expect(find.text('Alert Cancelled — System Normal'), findsWidgets);
+      expect(find.byKey(const ValueKey('campus_name_pill')), findsOneWidget);
+      expect(find.byKey(const ValueKey('logout_button')), findsOneWidget);
+      expect(find.textContaining('Offline Queue:'), findsNothing);
+      expect(recorder.isCurrentlyRecording, isFalse);
+      expect((await queue.debugDumpPendingCancels()).length, 1);
+      expect(jsonEncode(await queue.debugDumpPendingCancels()), isNot(contains('4821')));
+
+      // Reconnect reconciles INC_UI_1 on server without creating a duplicate!
+      offlineMode = false;
+      loseTriggerResponse = false;
+      await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: mockClient,
+      );
+      expect(serverIncidents.length, 1);
+      expect(serverIncidents['INC_UI_1']!['status'], 'RESOLVED');
+      expect(await queue.debugDumpPendingCancels(), isEmpty);
+
+      // 2. Offline trigger -> Offline Duress PIN -> UI is IDENTICAL to Real Cancel!
+      offlineMode = true;
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      final holdDuress = await tester.startGesture(tester.getCenter(statusCard));
+      await tester.pump(const Duration(seconds: 3, milliseconds: 100));
+      await holdDuress.up();
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).last, '7395');
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+
+      // Exact same UI elements as Real Cancel:
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+      expect(find.text('Alert Cancelled — System Normal'), findsWidgets);
+      expect(find.byKey(const ValueKey('campus_name_pill')), findsOneWidget);
+      expect(find.byKey(const ValueKey('logout_button')), findsOneWidget);
+      expect(find.textContaining('Offline Queue:'), findsNothing);
+      // Covert audio keeps running and SOS is queued with is_duress = 1
+      expect(recorder.isCurrentlyRecording, isTrue);
+      final duressQueue = await queue.debugDumpPendingSos();
+      expect(duressQueue.length, 1);
+      expect(duressQueue.first['is_duress'], 1);
+
+      // Reconnect delivers INC_UI_2 marked duress!
+      offlineMode = false;
+      await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: mockClient,
+      );
+      expect(serverIncidents['INC_UI_2']!['is_duress'], isTrue);
+      expect(serverIncidents['INC_UI_2']!['status'], 'DURESS_ACTIVE');
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  testWidgets(
+      'Student confirm prompt: my-active never stops on no-active, offline real PIN says NOT closed, reject keeps active, duress looks identical',
+      (WidgetTester tester) async {
+    final bundleJson = _buildTestOfflinePinBundle(
+      userId: 'STU_101',
+      realPin: '4821',
+      duressPin: '7395',
+    );
+    final session = await _seedSignedInSession(
+      userId: 'STU_101',
+      token: 'tok_confirm_ui',
+      offlinePinBundle: bundleJson,
+    );
+    final queue = _InMemoryOfflineQueueService();
+    final tempDir = Directory.systemTemp.createTempSync('asap_confirm_ui_');
+    final recorder = _FakeAudioRecorderClient(
+      permissionGranted: true,
+      createAudioFileOnStart: true,
+    );
+
+    bool offlineMode = false;
+    bool returnPendingResolve = false;
+    bool returnExplicitClosed = false;
+    final sentRespondPayloads = <Map<String, dynamic>>[];
+
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/health') {
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(
+          jsonEncode({
+            'campus_id': 'test_campus',
+            'name': 'Test Safety Campus',
+            'center_lat': 10.0,
+            'center_lon': 10.0,
+            'radius_m': 500.0,
+            'sanctuaries': [],
+          }),
+          200,
+        );
+      }
+      if (offlineMode) {
+        throw const SocketException('Device offline');
+      }
+      if (request.url.path == '/api/v1/sos/trigger') {
+        return http.Response(
+          jsonEncode({
+            'incident_id': 'INC_CONF_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+          }),
+          201,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/my-active') {
+        if (returnExplicitClosed) {
+          return http.Response(
+            jsonEncode({
+              'has_active_incident': false,
+              'explicitly_closed': true,
+              'closed_incident_id': 'INC_CONF_1',
+            }),
+            200,
+          );
+        }
+        if (!returnPendingResolve) {
+          // Simulates "no active incident" (e.g. covert duress or mask) -> MUST NEVER stop recording
+          return http.Response(
+            jsonEncode({
+              'has_active_incident': false,
+              'explicitly_closed': false,
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'has_active_incident': true,
+            'explicitly_closed': false,
+            'incident_id': 'INC_CONF_1',
+            'status': 'ACTIVE',
+            'visual_otp_color': '#FFBF00',
+            'visual_otp_code': 'AMBER FALCON',
+            'resolve_request': {
+              'status': 'pending',
+              'requested_at': '2026-12-21T12:00:00Z',
+              'remaining_seconds': 90,
+            },
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/sos/INC_CONF_1/resolve-request/respond') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        sentRespondPayloads.add(body);
+        if (body['decision'] == 'reject') {
+          returnPendingResolve = false;
+          return http.Response(
+            jsonEncode({
+              'decision': 'reject',
+              'action': 'REJECTED',
+              'status': 'ACTIVE',
+              'incident_id': 'INC_CONF_1',
+            }),
+            200,
+          );
+        }
+        final pin = body['pin'] as String?;
+        final proof = body['offline_proof'] as Map<String, dynamic>?;
+        final isDuress = pin == '7395' ||
+            proof?['action'] == 'FAKE_CANCEL_CONTINUE_SILENTLY';
+        return http.Response(
+          jsonEncode({
+            'decision': 'confirm',
+            'action': isDuress ? 'FAKE_CANCEL_CONTINUE_SILENTLY' : 'STOP_ALL',
+            'status': isDuress ? 'ACTIVE' : 'RESOLVED',
+            'incident_id': 'INC_CONF_1',
+          }),
+          200,
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    try {
+      await tester.pumpWidget(
+        AsapApp(
+          authSession: session,
+          deviceStatus: DeviceStatusService(batteryReader: () async => 88),
+          offlineQueue: queue,
+          audioRecorder: recorder,
+          audioDirectoryProvider: () async => tempDir,
+          audioFileReader: (p) async => utf8.encode('audio-bytes'),
+          audioFileDeleter: (_) async {},
+          httpClient: mockClient,
+          myActivePollInterval: const Duration(milliseconds: 50),
+          locationProvider: () async => SosLocationFix(
+            latitude: 10.0,
+            longitude: 10.0,
+            source: SosLocationFix.sourceLive,
+            capturedAt: DateTime.now().toUtc().toIso8601String(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Trigger SOS -> stays active even when my-active returns has_active_incident=false (Change 3)
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(find.text('INC_CONF_1'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+
+      // Guard sends resolve request -> my-active poll opens Confirm Prompt
+      returnPendingResolve = true;
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsOneWidget,
+      );
+
+      // Offline + Real PIN confirm -> MUST explicitly state alert is NOT closed yet (Change 4)
+      offlineMode = true;
+      await tester.enterText(
+        find.byKey(const ValueKey('resolve_confirm_pin_field')),
+        '4821',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('resolve_confirm_submit_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('NOT closed yet'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+
+      // Back online -> tap "I still need help" -> keeps SOS & recording active
+      offlineMode = false;
+      await tester.tap(
+        find.byKey(const ValueKey('resolve_confirm_reject_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsNothing,
+      );
+      expect(find.text('INC_CONF_1'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isTrue);
+      expect(sentRespondPayloads.last['decision'], 'reject');
+
+      // Explicit closed signal from server closes cleanly back to Idle
+      returnExplicitClosed = true;
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+      expect(recorder.isCurrentlyRecording, isFalse);
+
+      // Part B: Trigger again -> Guard requests resolve -> Offline Duress PIN looks identical & syncs proof
+      returnExplicitClosed = false;
+      returnPendingResolve = false;
+      await tester.tap(find.text('TRIGGER SOS'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      returnPendingResolve = true;
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('resolve_confirm_dialog')),
+        findsOneWidget,
+      );
+
+      offlineMode = true;
+      await tester.enterText(
+        find.byKey(const ValueKey('resolve_confirm_pin_field')),
+        '7395',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('resolve_confirm_submit_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      // Identical UI to real confirm while stealth audio keeps running and offline proof queued!
+      expect(find.text('TRIGGER SOS'), findsOneWidget);
+      expect(find.text('Alert Cancelled — System Normal'), findsWidgets);
+      expect(recorder.isCurrentlyRecording, isTrue);
+      final cancels = await queue.debugDumpPendingCancels();
+      expect(cancels.length, 1);
+      expect(cancels.first['action'], 'RESOLVE_CONFIRM_DURESS');
+      expect(jsonEncode(cancels), isNot(contains('7395')));
+
+      // Reconnect flushes RESOLVE_CONFIRM_DURESS to /resolve-request/respond with offline_proof!
+      offlineMode = false;
+      await queue.flushPending(
+        baseUrl: 'http://localhost:8000',
+        currentUserId: 'STU_101',
+        hasActiveToken: true,
+        client: mockClient,
+      );
+      expect(await queue.debugDumpPendingCancels(), isEmpty);
+      expect(sentRespondPayloads.last['decision'], 'confirm');
+      expect(
+        sentRespondPayloads.last['offline_proof']['action'],
+        'FAKE_CANCEL_CONTINUE_SILENTLY',
+      );
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    }
+  }, timeout: const Timeout(Duration(seconds: 20)));
 }

@@ -4,6 +4,7 @@ import 'package:flutter_map/flutter_map.dart';
 
 import '../services/guard_app_controller.dart';
 import '../services/guard_audio_controller.dart';
+import '../services/guard_fcm_service.dart';
 import 'guard_incident_detail_screen.dart';
 import 'guard_setup_check_screen.dart';
 
@@ -89,7 +90,9 @@ class _GuardIncidentsScreenState extends State<GuardIncidentsScreen> {
     final lifecycleNotice = controller.lifecycleNoticeMessage;
     final unackAlarm = controller.activeAlarm;
     final setupStatus = controller.setupCheckStatus;
-    final missingSetup = setupStatus?.missingCount ?? 0;
+    final pushState = controller.pushRegistrationState;
+    final missingSetup =
+        (setupStatus?.missingCount ?? 0) + (pushState.isReady ? 0 : 1);
     final guardId = controller.session.userId ?? 'Guard';
     final campusName = controller.campusDisplayName;
 
@@ -179,6 +182,50 @@ class _GuardIncidentsScreenState extends State<GuardIncidentsScreen> {
             pollError: controller.pollError,
             campusError: controller.campusError,
           ),
+          if (pushState.phase == GuardPushRegistrationPhase.failed)
+            Container(
+              key: const ValueKey('guard_push_failed_banner'),
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF7F1D1D).withValues(alpha: 0.75),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFF87171)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.notifications_off_outlined,
+                    color: Color(0xFFFCA5A5),
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      pushState.errorMessage ??
+                          'Push alerts not registered — locked-screen wake unavailable.',
+                      style: const TextStyle(
+                        color: Color(0xFFFEE2E2),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              GuardSetupCheckScreen(controller: controller),
+                        ),
+                      );
+                    },
+                    child: const Text('Setup Check'),
+                  ),
+                ],
+              ),
+            ),
           if (cancelledNotice != null)
             Container(
               key: const ValueKey('guard_cancelled_banner'),
@@ -470,9 +517,11 @@ class _IncidentCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final havenText = incident.nearestHaven == null
-        ? 'Unavailable (no GPS)'
-        : '${incident.nearestHaven!.name} (${_formatDistance(incident.nearestHaven!.distanceM)})';
+    final havenText =
+        incident.locationStatus == SosLocationFix.sourceUnavailable ||
+                incident.nearestHaven == null
+            ? 'Unavailable (no GPS)'
+            : '${incident.nearestHaven!.name} (${_formatDistance(incident.nearestHaven!.distanceM)})';
     final batteryText = incident.batteryLevel != null
         ? '${incident.batteryLevel}%'
         : 'N/A';
@@ -497,6 +546,7 @@ class _IncidentCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Expanded(
                     child: Text(
@@ -511,18 +561,35 @@ class _IncidentCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (incident.isDuress) ...[
-                    const _BadgeChip(
-                      label: 'DURESS',
-                      backgroundColor: Color(0xFF78350F),
-                      borderColor: Color(0xFFF59E0B),
-                      textColor: Color(0xFFFDE68A),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  LifecycleStateChip(incident: incident),
-                  const SizedBox(width: 6),
-                  LocationStatusChip(incident: incident),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      if (incident.isDuress)
+                        const _BadgeChip(
+                          label: 'DURESS',
+                          backgroundColor: Color(0xFF78350F),
+                          borderColor: Color(0xFFF59E0B),
+                          textColor: Color(0xFFFDE68A),
+                        ),
+                      if (incident.needsAdminReview)
+                        const _BadgeChip(
+                          label: 'NEEDS ADMIN REVIEW',
+                          backgroundColor: Color(0xFF7F1D1D),
+                          borderColor: Color(0xFFF87171),
+                          textColor: Color(0xFFFECACA),
+                        ),
+                      if (incident.isResolvePending)
+                        const _BadgeChip(
+                          label: 'CONFIRM PENDING',
+                          backgroundColor: Color(0xFF0C4A6E),
+                          borderColor: Color(0xFF38BDF8),
+                          textColor: Color(0xFFBAE6FD),
+                        ),
+                      LifecycleStateChip(incident: incident),
+                      LocationStatusChip(incident: incident),
+                    ],
+                  ),
                 ],
               ),
               const SizedBox(height: 6),

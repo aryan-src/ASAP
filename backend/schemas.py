@@ -11,7 +11,17 @@ ResolveOutcomeStored = Literal[
     "referred_112",
     "other",
     "student_cancelled",
+    "admin_closed",
 ]
+ResolveRequestStatus = Literal[
+    "none",
+    "pending",
+    "confirmed",
+    "rejected",
+    "timed_out",
+]
+NeedsAdminReviewReason = Literal["rejected_by_student", "timeout"]
+ResolveDecision = Literal["confirm", "reject"]
 
 
 class LoginRequest(BaseModel):
@@ -24,6 +34,7 @@ class LoginResponse(BaseModel):
     role: str
     user_id: str
     campus_id: Optional[str] = None
+    offline_pin_bundle: Optional[str] = None
 
 
 class NearestHavenResponse(BaseModel):
@@ -36,6 +47,7 @@ class NearestHavenResponse(BaseModel):
 
 class SOSTriggerRequest(BaseModel):
     user_id: Optional[str] = None
+    client_sos_id: Optional[str] = Field(default=None, min_length=4, max_length=128)
     latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     location_source: Optional[LocationSource] = None
@@ -89,16 +101,50 @@ class AudioUploadResponse(BaseModel):
     chunk_index: int
     storage_path: str
     hash_verified: bool
+    incident_closed: bool = False
+
+
+class OfflineProofPayload(BaseModel):
+    target_id: str = Field(..., min_length=1, max_length=128)
+    action: Literal["STOP_ALL", "FAKE_CANCEL_CONTINUE_SILENTLY"]
+    nonce: str = Field(..., min_length=8, max_length=128)
+    issued_at: str = Field(..., min_length=1, max_length=64)
+    signature: str = Field(..., min_length=32, max_length=128)
 
 
 class SOSCancelRequest(BaseModel):
     user_id: Optional[str] = None
-    pin: str = Field(..., min_length=1)
+    pin: Optional[str] = Field(default=None, min_length=1)
+    offline_proof: Optional[OfflineProofPayload] = None
+
+    @model_validator(mode="after")
+    def validate_pin_or_proof(self) -> "SOSCancelRequest":
+        if self.pin is None and self.offline_proof is None:
+            raise ValueError("Either pin or offline_proof must be provided")
+        return self
 
 
 class SOSCancelResponse(BaseModel):
     action: str
     status: str
+
+
+class SOSCancelByClientRequest(BaseModel):
+    client_sos_id: str = Field(..., min_length=4, max_length=128)
+    pin: Optional[str] = Field(default=None, min_length=1)
+    offline_proof: Optional[OfflineProofPayload] = None
+
+    @model_validator(mode="after")
+    def validate_pin_or_proof(self) -> "SOSCancelByClientRequest":
+        if self.pin is None and self.offline_proof is None:
+            raise ValueError("Either pin or offline_proof must be provided")
+        return self
+
+
+class SOSCancelByClientResponse(BaseModel):
+    action: str
+    status: str
+    incident_id: Optional[str] = None
 
 
 class PinVerifyRequest(BaseModel):
@@ -132,6 +178,57 @@ class ResolveIncidentRequest(BaseModel):
     note: Optional[str] = Field(default=None, max_length=500)
 
 
+class ResolveRequestRespondRequest(BaseModel):
+    decision: ResolveDecision
+    pin: Optional[str] = Field(default=None, min_length=1)
+    offline_proof: Optional[OfflineProofPayload] = None
+
+    @model_validator(mode="after")
+    def validate_confirm_credentials(self) -> "ResolveRequestRespondRequest":
+        if self.decision == "confirm" and self.pin is None and self.offline_proof is None:
+            raise ValueError("Either pin or offline_proof is required when decision is confirm")
+        return self
+
+
+class ResolveRequestRespondResponse(BaseModel):
+    decision: ResolveDecision
+    action: str
+    status: str
+    incident_id: str
+
+
+class AdminCloseIncidentRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=1000)
+    outcome: Optional[ResolveOutcomeInput] = None
+
+    @model_validator(mode="after")
+    def validate_non_blank_reason(self) -> "AdminCloseIncidentRequest":
+        if len(self.reason.strip()) < 3:
+            raise ValueError("reason must contain at least 3 non-whitespace characters")
+        return self
+
+
+class StudentResolveRequestView(BaseModel):
+    status: ResolveRequestStatus = "none"
+    requested_at: Optional[str] = None
+    expires_at: Optional[str] = None
+    remaining_seconds: Optional[int] = None
+
+
+class StudentMyActiveSosResponse(BaseModel):
+    has_active_incident: bool
+    explicitly_closed: bool = False
+    closed_incident_id: Optional[str] = None
+    incident_id: Optional[str] = None
+    client_sos_id: Optional[str] = None
+    status: Optional[str] = None
+    visual_otp_color: Optional[str] = None
+    visual_otp_code: Optional[str] = None
+    nearest_haven: Optional[NearestHavenResponse] = None
+    created_at: Optional[str] = None
+    resolve_request: Optional[StudentResolveRequestView] = None
+
+
 class IncidentTransitionResponse(BaseModel):
     incident_id: str
     status: str
@@ -146,6 +243,19 @@ class IncidentTransitionResponse(BaseModel):
     resolved_at: Optional[str] = None
     resolved_outcome: Optional[ResolveOutcomeStored] = None
     resolved_note: Optional[str] = None
+    resolve_request_status: ResolveRequestStatus = "none"
+    resolve_requested_by: Optional[str] = None
+    resolve_requested_at: Optional[str] = None
+    resolve_request_expires_at: Optional[str] = None
+    resolve_requested_outcome: Optional[ResolveOutcomeInput] = None
+    resolve_requested_note: Optional[str] = None
+    resolve_responded_at: Optional[str] = None
+    needs_admin_review: bool = False
+    needs_admin_review_reason: Optional[NeedsAdminReviewReason] = None
+    needs_admin_review_at: Optional[str] = None
+    admin_closed_by: Optional[str] = None
+    admin_closed_at: Optional[str] = None
+    admin_close_reason: Optional[str] = None
 
 
 class IncidentActiveResponse(BaseModel):
@@ -170,6 +280,19 @@ class IncidentActiveResponse(BaseModel):
     resolved_at: Optional[str] = None
     resolved_outcome: Optional[ResolveOutcomeStored] = None
     resolved_note: Optional[str] = None
+    resolve_request_status: ResolveRequestStatus = "none"
+    resolve_requested_by: Optional[str] = None
+    resolve_requested_at: Optional[str] = None
+    resolve_request_expires_at: Optional[str] = None
+    resolve_requested_outcome: Optional[ResolveOutcomeInput] = None
+    resolve_requested_note: Optional[str] = None
+    resolve_responded_at: Optional[str] = None
+    needs_admin_review: bool = False
+    needs_admin_review_reason: Optional[NeedsAdminReviewReason] = None
+    needs_admin_review_at: Optional[str] = None
+    admin_closed_by: Optional[str] = None
+    admin_closed_at: Optional[str] = None
+    admin_close_reason: Optional[str] = None
     is_duress: bool
     visual_otp_color: str
     visual_otp_code: str

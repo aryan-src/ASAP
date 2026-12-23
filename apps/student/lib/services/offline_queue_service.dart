@@ -10,7 +10,7 @@ import 'package:sqflite/sqflite.dart';
 
 import 'package:asap_core/asap_core.dart';
 
-const int _offlineDbVersion = 3;
+const int _offlineDbVersion = 4;
 
 class OfflineQueueStatus {
   final int pendingSosCount;
@@ -112,6 +112,20 @@ class OfflineQueueService {
             chunk_index INTEGER NOT NULL,
             sha256_hash TEXT NOT NULL,
             recorded_at TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE pending_cancels (
+            target_id TEXT PRIMARY KEY,
+            client_sos_id TEXT,
+            server_incident_id TEXT,
+            user_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            proof_nonce TEXT NOT NULL,
+            proof_issued_at TEXT NOT NULL,
+            proof_signature TEXT NOT NULL,
+            created_at TEXT NOT NULL
           )
         ''');
       },
@@ -219,6 +233,21 @@ class OfflineQueueService {
           await db.execute('DROP TABLE pending_sos');
           await db.execute('ALTER TABLE pending_sos_v3 RENAME TO pending_sos');
         }
+        if (oldVersion < 4) {
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS pending_cancels (
+              target_id TEXT PRIMARY KEY,
+              client_sos_id TEXT,
+              server_incident_id TEXT,
+              user_id TEXT NOT NULL,
+              action TEXT NOT NULL,
+              proof_nonce TEXT NOT NULL,
+              proof_issued_at TEXT NOT NULL,
+              proof_signature TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            )
+          ''');
+        }
       },
     );
 
@@ -313,6 +342,121 @@ class OfflineQueueService {
       where: 'local_id = ?',
       whereArgs: [localId],
     );
+  }
+
+  /// Links a previously unconfirmed local SOS ID to a known [serverIncidentId]
+  /// (e.g. when cancel-by-client under duress reveals the server already had it).
+  Future<void> markLocalSosSynced(
+    String localId,
+    String serverIncidentId, {
+    String? userId,
+  }) async {
+    _syncedLocalToServerIds[localId] = serverIncidentId;
+    final db = await _database();
+    final batch = db.batch();
+    if (userId != null && userId.trim().isNotEmpty) {
+      batch.update(
+        'pending_audio',
+        {'incident_id': serverIncidentId},
+        where: 'local_sos_id = ? AND user_id = ?',
+        whereArgs: [localId, userId.trim()],
+      );
+      batch.delete(
+        'pending_sos',
+        where: 'local_id = ? AND user_id = ?',
+        whereArgs: [localId, userId.trim()],
+      );
+    } else {
+      batch.update(
+        'pending_audio',
+        {'incident_id': serverIncidentId},
+        where: 'local_sos_id = ?',
+        whereArgs: [localId],
+      );
+      batch.delete(
+        'pending_sos',
+        where: 'local_id = ?',
+        whereArgs: [localId],
+      );
+    }
+    await batch.commit(noResult: true);
+    await _refreshStatus();
+  }
+
+  /// Persists an offline real-cancel or duress decision using an incident-scoped
+  /// HMAC [OfflineCancelProof] (never storing the plaintext PIN) so reconnect sync
+  /// applies the exact state even if the server already has the incident.
+  Future<void> recordPendingOfflineCancel({
+    required String targetId,
+    String? clientSosId,
+    String? serverIncidentId,
+    required String userId,
+    required OfflineCancelProof proof,
+    bool isResolveConfirmDuress = false,
+  }) async {
+    final normalizedUserId = userId.trim();
+    if (normalizedUserId.isEmpty) return;
+
+    final String? effectiveClientSosId =
+        clientSosId ?? (targetId.startsWith('OFFLINE_') ? targetId : null);
+
+    if (proof.action == 'STOP_ALL') {
+      _cancelledLocalIds.add(targetId);
+      if (effectiveClientSosId != null) {
+        _cancelledLocalIds.add(effectiveClientSosId);
+      }
+      _pausedForCancelLocalIds.remove(targetId);
+      if (effectiveClientSosId != null) {
+        _pausedForCancelLocalIds.remove(effectiveClientSosId);
+      }
+    }
+
+    final inFlightCompleter = (_inFlightTriggerLocalId == targetId ||
+            (effectiveClientSosId != null &&
+                _inFlightTriggerLocalId == effectiveClientSosId))
+        ? _inFlightTriggerCompleter
+        : null;
+    if (inFlightCompleter != null && !inFlightCompleter.isCompleted) {
+      await inFlightCompleter.future;
+    }
+
+    final String? resolvedServerId = serverIncidentId ??
+        _syncedLocalToServerIds[targetId] ??
+        (effectiveClientSosId != null
+            ? _syncedLocalToServerIds[effectiveClientSosId]
+            : null);
+
+    if (proof.action == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
+        effectiveClientSosId != null) {
+      await markPendingSosDuress(effectiveClientSosId);
+      endPinVerification(effectiveClientSosId);
+    }
+
+    final db = await _database();
+    final String dbAction = isResolveConfirmDuress
+        ? 'RESOLVE_CONFIRM_DURESS'
+        : proof.action;
+    await db.insert(
+      'pending_cancels',
+      {
+        'target_id': targetId,
+        'client_sos_id': effectiveClientSosId,
+        'server_incident_id': resolvedServerId,
+        'user_id': normalizedUserId,
+        'action': dbAction,
+        'proof_nonce': proof.nonce,
+        'proof_issued_at': proof.issuedAt,
+        'proof_signature': proof.signature,
+        'created_at': _nowProvider().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+
+    if (proof.action == 'STOP_ALL' && effectiveClientSosId != null) {
+      await cancelPendingSosAndDeleteAudio(effectiveClientSosId);
+    } else {
+      await _refreshStatus();
+    }
   }
 
   /// Returns the server `incident_id` if [localId] has already flushed.
@@ -461,6 +605,7 @@ class OfflineQueueService {
     required String? Function() getCurrentUserId,
     required bool Function() hasActiveToken,
     void Function(String localId, SosTriggerResult result)? onSosSynced,
+    VoidCallback? onReconnected,
   }) async {
     await init();
     if (Platform.environment['FLUTTER_TEST'] == 'true') {
@@ -481,6 +626,7 @@ class OfflineQueueService {
       unawaited(_refreshStatus());
 
       if (!offline) {
+        onReconnected?.call();
         unawaited(
           flushPending(
             baseUrl: getBaseUrl(),
@@ -557,6 +703,7 @@ class OfflineQueueService {
 
           final result = await ApiService.triggerSos(
             rawBaseUrl: baseUrl,
+            clientSosId: localId,
             latitude: rowHasCoords ? rawLat.toDouble() : null,
             longitude: rowHasCoords ? rawLon.toDouble() : null,
             locationSource: rowSource,
@@ -656,6 +803,106 @@ class OfflineQueueService {
         }
       }
 
+      // 3. Flush persisted offline real-cancel and duress state cleanly via scoped HMAC proofs
+      final pendingCancelRows = await db.query(
+        'pending_cancels',
+        where: 'user_id = ?',
+        whereArgs: [normalizedUserId],
+        orderBy: 'created_at ASC',
+      );
+
+      for (final row in pendingCancelRows) {
+        final targetId = row['target_id'] as String;
+        final clientSosId = row['client_sos_id'] as String?;
+        final serverIncidentId = row['server_incident_id'] as String?;
+        final rowAction = row['action'] as String;
+        final bool isResolveConfirmDuress =
+            rowAction == 'RESOLVE_CONFIRM_DURESS';
+        final String proofAction = isResolveConfirmDuress
+            ? 'FAKE_CANCEL_CONTINUE_SILENTLY'
+            : rowAction;
+
+        // If a queued duress SOS failed to trigger in step 1, wait until step 1
+        // delivers it before sending a cancel-by-client duress sync.
+        if (proofAction == 'FAKE_CANCEL_CONTINUE_SILENTLY' &&
+            serverIncidentId == null &&
+            clientSosId != null) {
+          final stillQueued = await db.query(
+            'pending_sos',
+            columns: ['local_id'],
+            where: 'local_id = ? AND user_id = ?',
+            whereArgs: [clientSosId, normalizedUserId],
+            limit: 1,
+          );
+          if (stillQueued.isNotEmpty) {
+            continue;
+          }
+        }
+
+        final proof = OfflineCancelProof(
+          targetId: targetId,
+          action: proofAction,
+          nonce: row['proof_nonce'] as String,
+          issuedAt: row['proof_issued_at'] as String,
+          signature: row['proof_signature'] as String,
+        );
+
+        try {
+          if (isResolveConfirmDuress) {
+            final targetInc = (serverIncidentId != null &&
+                    serverIncidentId.trim().isNotEmpty)
+                ? serverIncidentId
+                : targetId;
+            await ApiService.respondToResolveRequest(
+              baseUrl: baseUrl,
+              incidentId: targetInc,
+              decision: 'confirm',
+              offlineProof: proof,
+              client: client,
+            );
+          } else if (serverIncidentId != null &&
+              serverIncidentId.trim().isNotEmpty &&
+              targetId == serverIncidentId) {
+            await ApiService.cancelSos(
+              baseUrl: baseUrl,
+              incidentId: serverIncidentId,
+              offlineProof: proof,
+              client: client,
+            );
+          } else {
+            final targetClientId =
+                (clientSosId != null && targetId == clientSosId)
+                    ? clientSosId
+                    : targetId;
+            await ApiService.cancelSosByClient(
+              baseUrl: baseUrl,
+              clientSosId: targetClientId,
+              offlineProof: proof,
+              client: client,
+            );
+          }
+
+          await db.delete(
+            'pending_cancels',
+            where: 'target_id = ? AND user_id = ?',
+            whereArgs: [targetId, normalizedUserId],
+          );
+          syncedCount++;
+        } on ApiHttpException catch (e) {
+          if (proofAction == 'STOP_ALL' && (e.statusCode == 404 || e.statusCode == 409)) {
+            await db.delete(
+              'pending_cancels',
+              where: 'target_id = ? AND user_id = ?',
+              whereArgs: [targetId, normalizedUserId],
+            );
+          } else {
+            break;
+          }
+        } catch (_) {
+          break;
+        }
+      }
+
       if (syncedCount > 0) {
         _lastSyncNote = 'Synced $syncedCount queued item(s) cleanly';
       }
@@ -677,6 +924,12 @@ class OfflineQueueService {
   Future<List<Map<String, dynamic>>> debugDumpPendingAudio() async {
     final db = await _database();
     return db.query('pending_audio', orderBy: 'id ASC');
+  }
+
+  @visibleForTesting
+  Future<List<Map<String, dynamic>>> debugDumpPendingCancels() async {
+    final db = await _database();
+    return db.query('pending_cancels', orderBy: 'created_at ASC');
   }
 
   Future<void> _refreshStatus() async {

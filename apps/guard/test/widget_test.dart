@@ -6,6 +6,7 @@ import 'package:asap_core/asap_core.dart';
 import 'package:asap_guard/main.dart';
 import 'package:asap_guard/screens/guard_incident_detail_screen.dart';
 import 'package:asap_guard/services/guard_alarm_platform.dart';
+import 'package:asap_guard/services/guard_alert_deduplicator.dart';
 import 'package:asap_guard/services/guard_app_controller.dart';
 import 'package:asap_guard/services/guard_audio_controller.dart';
 import 'package:asap_guard/services/guard_fcm_service.dart';
@@ -685,5 +686,107 @@ void main() {
 
     // Explicit unused class reference check for detail screen test import lint cleanly
     expect(GuardIncidentDetailScreen, isNotNull);
+  });
+
+  testWidgets('Incident card matches alert banner when location_status is unavailable despite nearest_haven',
+      (tester) async {
+    final incWithStaleHaven = ActiveIncident.fromJson({
+      'incident_id': 'INC_CARD_UNAVAIL',
+      'user_id': 'STU_109',
+      'user_name': 'Student 109',
+      'latitude': null,
+      'longitude': null,
+      'location_status': 'unavailable',
+      'status': 'ACTIVE',
+      'is_duress': false,
+      'visual_otp_color': '#FFBF00',
+      'visual_otp_code': 'AMBER FALCON',
+      'nearest_haven': {
+        'id': 'SANC_01',
+        'name': 'Lulu Mall',
+        'distance_m': 95.0,
+        'latitude': 26.7843,
+        'longitude': 80.9915,
+      },
+      'created_at': '2026-12-20T10:19:04Z',
+      'audio_evidence': [],
+    });
+
+    final banner = GuardAlertBanner.fromIncident(incWithStaleHaven);
+    expect(banner.body, 'Nearest Safe Haven: Unavailable • GPS unavailable');
+
+    final store = _FakeStore()
+      ..values.addAll({
+        'asap_guard_access_token': 'guard_jwt',
+        'asap_guard_user_id': 'GRD_01',
+        'asap_guard_role': 'guard',
+        'asap_guard_campus_id': 'pw_lko_demo',
+        'asap_guard_api_base_url': 'https://guard.example.com',
+      });
+    final messaging = _FakeMessaging();
+    addTearDown(messaging.dispose);
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/users/fcm-token') {
+        return http.Response(
+          jsonEncode({'status': 'registered', 'campus_reg_id': 'GRD_01', 'role': 'guard'}),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/campus/config') {
+        return http.Response(jsonEncode(_campusConfigJson()), 200);
+      }
+      if (request.url.path == '/api/v1/sos/active') {
+        return http.Response(
+          jsonEncode([
+            {
+              'incident_id': 'INC_CARD_UNAVAIL',
+              'user_id': 'STU_109',
+              'user_name': 'Student 109',
+              'latitude': null,
+              'longitude': null,
+              'location_status': 'unavailable',
+              'status': 'ACTIVE',
+              'is_duress': false,
+              'visual_otp_color': '#FFBF00',
+              'visual_otp_code': 'AMBER FALCON',
+              'nearest_haven': {
+                'id': 'SANC_01',
+                'name': 'Lulu Mall',
+                'distance_m': 95.0,
+                'latitude': 26.7843,
+                'longitude': 80.9915,
+              },
+              'created_at': '2026-12-20T10:19:04Z',
+              'audio_evidence': [],
+            }
+          ]),
+          200,
+        );
+      }
+      return http.Response('[]', 200);
+    });
+
+    final controller = GuardAppController(
+      session: GuardSessionService(store: store),
+      fcmService: GuardFcmService(
+        messagingFactory: () => messaging,
+        localNotifier: _FakeNotifier(),
+        httpClient: mockClient,
+      ),
+      poller: GuardIncidentPoller(httpClient: mockClient, observeLifecycle: false),
+      alarmPlatform: _FakeAlarmPlatform(),
+      httpClient: mockClient,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(
+      AsapGuardApp(controller: controller, mapTileProvider: _MemoryTileProvider()),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('GPS unavailable'), findsOneWidget);
+    expect(find.text('Nearest Safe Haven: Unavailable (no GPS)'), findsOneWidget);
+    expect(find.textContaining('Lulu Mall'), findsNothing);
   });
 }

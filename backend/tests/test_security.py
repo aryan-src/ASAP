@@ -299,6 +299,11 @@ def test_dashboard_security_headers_and_console_hardening():
     assert 'id="logoutBtn"' in html
     assert "/api/v1/auth/login" in html
     assert "/audio" in html
+    assert "/admin-close" in html
+    assert 'id="adminReviewBanner"' in html
+    assert 'id="muteReviewSoundBtn"' in html
+    assert "playAdminReviewAlertSound" in html
+    assert "authSession.role === 'admin'" in html
     assert "res.status === 401" in html
     assert "data.role !== 'guard' && data.role !== 'admin'" in html
     assert "localStorage" not in html

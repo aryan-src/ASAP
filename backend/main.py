@@ -1,10 +1,13 @@
+import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,6 +21,7 @@ from fastapi import (
     Form,
     HTTPException,
     Request,
+    Response,
     UploadFile,
     status,
 )
@@ -26,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from backend import auth, db, fcm_service, observability, redis_geo
 from backend.schemas import (
+    AdminCloseIncidentRequest,
     AudioSignedChunkResponse,
     AudioUploadResponse,
     CampusConfigResponse,
@@ -40,11 +45,17 @@ from backend.schemas import (
     PinVerifyRequest,
     PinVerifyResponse,
     ResolveIncidentRequest,
+    ResolveRequestRespondRequest,
+    ResolveRequestRespondResponse,
+    SOSCancelByClientRequest,
+    SOSCancelByClientResponse,
     SOSCancelRequest,
     SOSCancelResponse,
     SOSTriggerRequest,
     SOSTriggerResponse,
     SanctuaryResponse,
+    StudentMyActiveSosResponse,
+    StudentResolveRequestView,
 )
 
 DASHBOARD_HTML_PATH = Path(__file__).resolve().parent.parent / "web" / "console" / "index.html"
@@ -55,8 +66,132 @@ logger = logging.getLogger(__name__)
 observability.init_sentry()
 
 READINESS_CACHE_TTL_SECONDS = 10.0
+DEFAULT_RESOLVE_CONFIRM_TIMEOUT_SECONDS = 120
+RESOLVE_SWEEP_INTERVAL_SECONDS = 5.0
 _readiness_lock = threading.Lock()
 _readiness_cache: Optional[Tuple[float, int, Dict[str, Any]]] = None
+
+
+def get_resolve_confirm_timeout_seconds() -> int:
+    raw = os.getenv("RESOLVE_CONFIRM_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_RESOLVE_CONFIRM_TIMEOUT_SECONDS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_RESOLVE_CONFIRM_TIMEOUT_SECONDS
+    return max(1, min(3600, parsed))
+
+
+def _build_push_location_context(incident: Dict[str, Any]) -> Dict[str, Any]:
+    loc_status = incident.get("location_status") or (
+        "unavailable"
+        if incident.get("latitude") is None or incident.get("longitude") is None
+        else "live"
+    )
+    loc_age = incident.get("location_age_seconds")
+    if loc_status == "unavailable":
+        loc_summary = "Location unavailable"
+    elif loc_status == "stale":
+        loc_summary = (
+            f"Cached location (~{loc_age}s old)"
+            if loc_age is not None
+            else "Cached location"
+        )
+    else:
+        loc_summary = "Live GPS"
+
+    nearest_haven_name = None
+    nearest = incident.get("nearest_haven")
+    if isinstance(nearest, dict) and nearest.get("name"):
+        nearest_haven_name = str(nearest["name"])
+    elif incident.get("nearest_sanctuary_id"):
+        sanc_map = db.get_sanctuaries_map(
+            campus_id=incident.get("campus_id"), active_only=False
+        )
+        sanc = sanc_map.get(incident["nearest_sanctuary_id"])
+        if sanc and sanc.get("name"):
+            nearest_haven_name = str(sanc["name"])
+
+    return {
+        "nearest_haven_name": nearest_haven_name or "Campus Security Dispatch",
+        "location_status": loc_status,
+        "location_age_seconds": loc_age,
+        "location_summary": loc_summary,
+    }
+
+
+def _dispatch_needs_admin_review_alert(
+    incident: Dict[str, Any],
+    *,
+    reason: str,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> None:
+    requester = incident.get("resolve_requested_by")
+    exclude_ids = [requester] if requester else []
+    campus_id = incident.get("campus_id")
+    inc_id = incident.get("incident_id") or incident.get("id") or ""
+    loc_ctx = _build_push_location_context(incident)
+
+    def _send() -> None:
+        try:
+            tokens = db.get_responder_fcm_tokens(
+                campus_id=campus_id,
+                exclude_user_ids=exclude_ids,
+            )
+            if tokens:
+                fcm_service.send_needs_admin_review_push(
+                    tokens,
+                    incident_id=inc_id,
+                    student_id=incident.get("user_id", ""),
+                    reason=reason,
+                    resolve_request_status=incident.get("resolve_request_status", reason),
+                    excluded_guard_id=requester,
+                    nearest_haven_name=loc_ctx["nearest_haven_name"],
+                    location_status=loc_ctx["location_status"],
+                    location_age_seconds=loc_ctx["location_age_seconds"],
+                    location_summary=loc_ctx["location_summary"],
+                    visual_otp_color=incident.get("visual_otp_color", "#FFBF00"),
+                    visual_otp_code=incident.get("visual_otp_code", ""),
+                    timestamp=incident.get("needs_admin_review_at"),
+                )
+        except Exception as exc:
+            logger.warning("Failed to dispatch needs-admin-review alert for %s: %s", inc_id, exc)
+
+    if background_tasks is not None:
+        background_tasks.add_task(_send)
+    else:
+        _send()
+
+
+def _process_expired_resolve_requests(
+    *,
+    background_tasks: Optional[BackgroundTasks] = None,
+    now_iso: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    expired_list = db.expire_overdue_resolve_requests(now_iso=now_iso)
+    for inc in expired_list:
+        _dispatch_needs_admin_review_alert(
+            inc,
+            reason="timeout",
+            background_tasks=background_tasks,
+        )
+    return expired_list
+
+
+async def _resolve_timeout_sweep_loop(stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=RESOLVE_SWEEP_INTERVAL_SECONDS,
+            )
+            break
+        except asyncio.TimeoutError:
+            try:
+                _process_expired_resolve_requests()
+            except Exception as exc:
+                logger.warning("Background resolve timeout sweep error: %s", exc)
 
 
 def reset_readiness_cache() -> None:
@@ -85,7 +220,10 @@ async def lifespan(app: FastAPI):
             db.seed_mock_defaults()
             print("[ASAP Startup] Mock mode ON: loaded synthetic 'Test Campus (mock)' fixture.")
         if auth.is_mock_user_seeding_enabled():
-            seeded_users = db.seed_mock_users(auth.hash_secret)
+            seeded_users = db.seed_mock_users(
+                auth.hash_secret,
+                auth.build_offline_pin_bundle,
+            )
             if seeded_users:
                 print("[ASAP Startup] Mock dev users seeded (in-memory only, printed ONCE):")
                 for entry in seeded_users:
@@ -132,7 +270,25 @@ async def lifespan(app: FastAPI):
 
     fcm_ready = fcm_service.is_fcm_ready()
     print(f"[ASAP Startup] Firebase FCM Admin: {'CONNECTED' if fcm_ready else 'FALLBACK (push disabled)'}")
-    yield
+    try:
+        expired_on_boot = _process_expired_resolve_requests()
+        if expired_on_boot:
+            print(
+                f"[ASAP Startup] Escalated {len(expired_on_boot)} overdue resolve request(s) to admin review."
+            )
+    except Exception as exc:
+        logger.warning("Startup overdue resolve sweep skipped (%s).", exc)
+
+    sweep_stop_event = asyncio.Event()
+    sweep_task = asyncio.create_task(_resolve_timeout_sweep_loop(sweep_stop_event))
+    try:
+        yield
+    finally:
+        sweep_stop_event.set()
+        try:
+            await sweep_task
+        except Exception:
+            pass
 
 
 app = FastAPI(
@@ -270,23 +426,65 @@ def login(payload: LoginRequest, request: Request):
 
     auth.login_rate_limiter.record_success(user_id)
     campus_id = user_record.get("campus_id")
+    role = user_record["role"]
     token = auth.create_access_token(
         user_record["campus_reg_id"],
-        user_record["role"],
+        role,
         campus_id=campus_id,
     )
     return LoginResponse(
         access_token=token,
-        role=user_record["role"],
+        role=role,
         user_id=user_record["campus_reg_id"],
         campus_id=campus_id,
+        offline_pin_bundle=(
+            user_record.get("offline_pin_bundle") if role == "student" else None
+        ),
     )
 
 
-def _verify_student_pin_with_rate_limit(student_id: str, candidate_pin: str) -> str:
+def _maybe_enroll_offline_bundle(
+    student_id: str,
+    user_info: Optional[Dict[str, Any]],
+    candidate_pin: str,
+    matched_kind: str,
+) -> Optional[str]:
+    """
+    Lazily generate/upgrade a student's salted offline PBKDF2 bundle on an
+    online PIN check if their DB row pre-dated Migration 006.
+    """
+    if user_info is None:
+        return None
+    raw_existing = user_info.get("offline_pin_bundle")
+    has_slot = False
+    if raw_existing:
+        try:
+            parsed = json.loads(raw_existing) if isinstance(raw_existing, str) else raw_existing
+            if isinstance(parsed, dict) and isinstance(parsed.get(matched_kind), dict):
+                has_slot = True
+        except Exception:
+            pass
+    if has_slot:
+        return None
+
+    updated = auth.build_offline_pin_bundle(
+        student_id,
+        real_pin=candidate_pin if matched_kind == "real" else None,
+        duress_pin=candidate_pin if matched_kind == "duress" else None,
+        existing_bundle_json=raw_existing if isinstance(raw_existing, str) else None,
+    )
+    if updated:
+        db.update_user_offline_pin_bundle(student_id, updated)
+    return updated
+
+
+def _verify_student_pin_with_rate_limit(
+    student_id: str,
+    candidate_pin: str,
+) -> Tuple[str, Optional[str]]:
     """
     Shared constant-time PIN verification with 5-attempt/10-minute per-student lockout.
-    Returns 'real' or 'duress' on match; raises 429 or generic 403 otherwise.
+    Returns (match_kind, newly_enrolled_offline_bundle) on match; raises 429 or 403 otherwise.
     """
     allowed, retry_after = auth.pin_rate_limiter.check_allowed(student_id)
     if not allowed:
@@ -300,7 +498,54 @@ def _verify_student_pin_with_rate_limit(student_id: str, candidate_pin: str) -> 
     pin_match = auth.verify_student_pin(user_info, candidate_pin)
     if pin_match in ("real", "duress"):
         auth.pin_rate_limiter.record_success(student_id)
-        return pin_match
+        enrolled_bundle = _maybe_enroll_offline_bundle(
+            student_id, user_info, candidate_pin, pin_match
+        )
+        return pin_match, enrolled_bundle
+
+    auth.pin_rate_limiter.record_failure(student_id)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Invalid PIN",
+    )
+
+
+def _authorize_student_cancel_or_duress(
+    student_id: str,
+    target_id: str,
+    *,
+    pin: Optional[str] = None,
+    offline_proof: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Optional[str]]:
+    """
+    Authenticate a student cancel/duress request via plaintext PIN (live entry) or a
+    PIN-unlocked HMAC offline proof (delayed reconnect sync). Never trusts a bare JWT.
+    """
+    if pin is not None:
+        return _verify_student_pin_with_rate_limit(student_id, pin)
+
+    allowed, retry_after = auth.pin_rate_limiter.check_allowed(student_id)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed PIN attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    user_info = db.get_user_by_reg_id(student_id)
+    matched = (
+        auth.verify_offline_proof(
+            user_info,
+            student_id=student_id,
+            target_id=target_id,
+            proof=offline_proof,
+        )
+        if offline_proof is not None
+        else None
+    )
+    if matched in ("real", "duress"):
+        auth.pin_rate_limiter.record_success(student_id)
+        return matched, None
 
     auth.pin_rate_limiter.record_failure(student_id)
     raise HTTPException(
@@ -316,10 +561,15 @@ def _verify_student_pin_with_rate_limit(student_id: str, candidate_pin: str) -> 
 )
 def verify_pin(
     payload: PinVerifyRequest,
+    response: Response,
     current_user: Dict[str, Any] = Depends(auth.require_role("student")),
 ):
     student_id = current_user["sub"]
-    pin_match = _verify_student_pin_with_rate_limit(student_id, payload.pin)
+    pin_match, enrolled_bundle = _verify_student_pin_with_rate_limit(
+        student_id, payload.pin
+    )
+    if enrolled_bundle:
+        response.headers["X-ASAP-Offline-Bundle"] = enrolled_bundle
     if pin_match == "real":
         return PinVerifyResponse(action="STOP_ALL")
     return PinVerifyResponse(action="FAKE_CANCEL_CONTINUE_SILENTLY")
@@ -440,6 +690,49 @@ def classify_location_status(
     return "live", location_age_seconds, resolved_source
 
 
+def _build_trigger_response_from_record(record: Dict[str, Any]) -> SOSTriggerResponse:
+    haven_dict = record.get("nearest_haven")
+    haven_obj = NearestHavenResponse(**haven_dict) if haven_dict else None
+    return SOSTriggerResponse(
+        incident_id=record["incident_id"],
+        status=record["status"],
+        visual_otp_color=record["visual_otp_color"],
+        visual_otp_code=record["visual_otp_code"],
+        nearest_haven=haven_obj,
+        location_status=record.get("location_status") or "live",
+        location_age_seconds=record.get("location_age_seconds"),
+    )
+
+
+def _dispatch_emergency_push_bg(
+    campus_id: str,
+    incident_record: Dict[str, Any],
+) -> None:
+    """Look up campus responder FCM tokens and dispatch emergency push off the request path."""
+    incident_id = incident_record["incident_id"]
+    try:
+        responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
+        if responder_tokens:
+            print(
+                f"[ASAP FCM] Dispatching emergency push for {incident_id} "
+                f"to {len(responder_tokens)} responder token(s)."
+            )
+            logger.info(
+                "Dispatching FCM emergency push for %s to %d responder token(s).",
+                incident_id,
+                len(responder_tokens),
+            )
+            fcm_service.send_emergency_push(responder_tokens, incident_record)
+        else:
+            print(
+                f"[ASAP FCM] No responder FCM tokens registered for {incident_id}; push skipped."
+            )
+            logger.info("No responder FCM tokens registered for %s.", incident_id)
+    except Exception as exc:
+        logger.warning("Failed background FCM push for %s: %s", incident_id, exc)
+        print(f"[ASAP FCM] Failed background FCM push for {incident_id}: {exc}")
+
+
 @app.post(
     "/api/v1/sos/trigger",
     response_model=SOSTriggerResponse,
@@ -459,6 +752,41 @@ def trigger_sos(
             detail="Cannot trigger SOS for another user",
         )
 
+    client_sos_id = (
+        payload.client_sos_id.strip()
+        if payload.client_sos_id and payload.client_sos_id.strip()
+        else None
+    )
+
+    location_status, resolved_age_seconds, resolved_source = classify_location_status(
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        location_source=payload.location_source,
+        location_age_seconds=payload.location_age_seconds,
+    )
+
+    if client_sos_id is not None:
+        existing_incident = db.get_incident_by_client_sos_id(student_id, client_sos_id)
+        if existing_incident is not None:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content=_build_trigger_response_from_record(existing_incident).model_dump(),
+            )
+        if db.is_client_sos_cancelled(student_id, client_sos_id):
+            cancelled_resp = SOSTriggerResponse(
+                incident_id=f"CANCELLED_{client_sos_id}",
+                status="RESOLVED",
+                visual_otp_color="#1F6F3D",
+                visual_otp_code="RESOLVED SAFE",
+                nearest_haven=None,
+                location_status=location_status,
+                location_age_seconds=resolved_age_seconds,
+            )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content=cancelled_resp.model_dump(),
+            )
+
     campus = db.get_campus(campus_id)
     if campus is None or not campus.get("is_active", True):
         raise HTTPException(
@@ -468,14 +796,6 @@ def trigger_sos(
 
     incident_id = f"INC_{uuid.uuid4().hex[:8].upper()}"
 
-    location_status, resolved_age_seconds, resolved_source = classify_location_status(
-        latitude=payload.latitude,
-        longitude=payload.longitude,
-        location_source=payload.location_source,
-        location_age_seconds=payload.location_age_seconds,
-    )
-
-    nearest_haven_obj: Optional[NearestHavenResponse] = None
     nearest_haven_dict: Optional[dict] = None
 
     if location_status != "unavailable" and payload.latitude is not None and payload.longitude is not None:
@@ -499,7 +819,6 @@ def trigger_sos(
                 "latitude": best["latitude"],
                 "longitude": best["longitude"],
             }
-            nearest_haven_obj = NearestHavenResponse(**nearest_haven_dict)
 
     otp_color, otp_code = generate_visual_otp()
     created_at = payload.timestamp or datetime.now(timezone.utc).isoformat()
@@ -509,6 +828,7 @@ def trigger_sos(
     incident_record = {
         "incident_id": incident_id,
         "user_id": student_id,
+        "client_sos_id": client_sos_id,
         "user_name": user_info.get("full_name", "Campus Student"),
         "campus_id": campus_id,
         "latitude": payload.latitude if location_status != "unavailable" else None,
@@ -529,44 +849,21 @@ def trigger_sos(
         "audio_evidence": [],
     }
 
-    db.create_incident(incident_record)
+    persisted_record, created = db.create_incident(incident_record)
+    if not created:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=_build_trigger_response_from_record(persisted_record).model_dump(),
+        )
 
-    # Dispatch high-priority FCM wake push only to responders belonging to this campus
-    try:
-        responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
-        if responder_tokens:
-            print(
-                f"[ASAP FCM] Queueing emergency push for {incident_id} "
-                f"to {len(responder_tokens)} responder token(s)."
-            )
-            logger.info(
-                "Queueing FCM emergency push for %s to %d responder token(s).",
-                incident_id,
-                len(responder_tokens),
-            )
-            background_tasks.add_task(
-                fcm_service.send_emergency_push,
-                responder_tokens,
-                incident_record,
-            )
-        else:
-            print(
-                f"[ASAP FCM] No responder FCM tokens registered for {incident_id}; push skipped."
-            )
-            logger.info("No responder FCM tokens registered for %s.", incident_id)
-    except Exception as exc:
-        logger.warning("Failed to queue FCM push for %s: %s", incident_id, exc)
-        print(f"[ASAP FCM] Failed to queue FCM push for {incident_id}: {exc}")
-
-    return SOSTriggerResponse(
-        incident_id=incident_id,
-        status=initial_status,
-        visual_otp_color=otp_color,
-        visual_otp_code=otp_code,
-        nearest_haven=nearest_haven_obj,
-        location_status=location_status,
-        location_age_seconds=resolved_age_seconds,
+    # Dispatch high-priority FCM wake push (and query tokens) off the request path
+    background_tasks.add_task(
+        _dispatch_emergency_push_bg,
+        campus_id,
+        persisted_record,
     )
+
+    return _build_trigger_response_from_record(persisted_record)
 
 
 @app.post(
@@ -598,21 +895,32 @@ async def upload_audio_evidence(
     server_hash = hashlib.sha256(audio_bytes).hexdigest()
     hash_verified = server_hash.lower() == sha256_hash.strip().lower()
 
-    storage_path = db.save_audio_evidence(
-        incident_id=incident_id,
-        chunk_index=chunk_index,
-        audio_bytes=audio_bytes,
-        sha256_hash=server_hash,
-        hash_verified=hash_verified,
-        recorded_at=recorded_at,
-    )
+    try:
+        storage_path = db.save_audio_evidence(
+            incident_id=incident_id,
+            chunk_index=chunk_index,
+            audio_bytes=audio_bytes,
+            sha256_hash=server_hash,
+            hash_verified=hash_verified,
+            recorded_at=recorded_at,
+        )
+    except db.AudioConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
 
+    is_closed = (
+        incident.get("status") in ("RESOLVED", "CANCELLED")
+        or incident.get("lifecycle_state") == "resolved"
+    )
     return AudioUploadResponse(
         status="saved",
         incident_id=incident_id,
         chunk_index=chunk_index,
         storage_path=storage_path,
         hash_verified=hash_verified,
+        incident_closed=is_closed,
     )
 
 
@@ -638,6 +946,25 @@ def _authorize_responder_incident(
     return incident
 
 
+def _dispatch_campus_fcm_task(
+    *,
+    campus_id: Optional[str],
+    incident_id: str,
+    push_fn: Any,
+    push_kwargs: Dict[str, Any],
+) -> None:
+    try:
+        responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
+        if responder_tokens:
+            push_fn(
+                responder_tokens,
+                incident_id=incident_id,
+                **push_kwargs,
+            )
+    except Exception as exc:
+        logger.warning("Failed to dispatch FCM push for %s: %s", incident_id, exc)
+
+
 def _queue_campus_fcm(
     background_tasks: BackgroundTasks,
     *,
@@ -646,17 +973,13 @@ def _queue_campus_fcm(
     push_fn: Any,
     **push_kwargs: Any,
 ) -> None:
-    try:
-        responder_tokens = db.get_responder_fcm_tokens(campus_id=campus_id)
-        if responder_tokens:
-            background_tasks.add_task(
-                push_fn,
-                responder_tokens,
-                incident_id=incident_id,
-                **push_kwargs,
-            )
-    except Exception as exc:
-        logger.warning("Failed to queue FCM push for %s: %s", incident_id, exc)
+    background_tasks.add_task(
+        _dispatch_campus_fcm_task,
+        campus_id=campus_id,
+        incident_id=incident_id,
+        push_fn=push_fn,
+        push_kwargs=push_kwargs,
+    )
 
 
 def _conflict_response_for_incident(
@@ -733,6 +1056,47 @@ def _conflict_response_for_incident(
             },
         )
 
+    if expected_state == "resolve_request":
+        if bool(incident.get("is_duress")) or cur_status == "DURESS_ACTIVE":
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": "Duress incident requires admin closure; cannot send resolve prompt to student.",
+                    "conflict_reason": "duress_active",
+                    "lifecycle_state": cur_state,
+                    "acknowledged_by": ack_by,
+                },
+            )
+        if incident.get("resolve_request_status") == "pending":
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": "Confirmation is already pending from the student.",
+                    "conflict_reason": "resolve_request_pending",
+                    "lifecycle_state": cur_state,
+                    "acknowledged_by": ack_by,
+                },
+            )
+        if bool(incident.get("needs_admin_review")):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": "Incident is flagged for admin review; only an admin can close it.",
+                    "conflict_reason": "needs_admin_review",
+                    "lifecycle_state": cur_state,
+                    "acknowledged_by": ack_by,
+                },
+            )
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": "Incident must be acknowledged or en route before requesting resolve.",
+                "conflict_reason": "not_acknowledged",
+                "lifecycle_state": cur_state,
+                "acknowledged_by": ack_by,
+            },
+        )
+
     return JSONResponse(
         status_code=status.HTTP_409_CONFLICT,
         content={
@@ -742,6 +1106,35 @@ def _conflict_response_for_incident(
             "acknowledged_by": ack_by,
         },
     )
+
+
+def _is_masked_duress_requester(
+    incident: Dict[str, Any],
+    current_user: Dict[str, Any],
+) -> bool:
+    return (
+        current_user.get("role") == "guard"
+        and bool(incident.get("duress_masked_for_guard"))
+        and incident.get("duress_masked_for_guard") == current_user.get("sub")
+    )
+
+
+def _masked_resolved_snapshot(incident: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(incident)
+    out["status"] = "RESOLVED"
+    out["lifecycle_state"] = "resolved"
+    out["is_duress"] = False
+    out["resolve_request_status"] = "confirmed"
+    out["resolve_request_expires_at"] = None
+    out["resolve_responded_at"] = incident.get("duress_masked_at")
+    out["resolved_by"] = incident.get("user_id")
+    out["resolved_at"] = incident.get("duress_masked_at")
+    out["resolved_outcome"] = incident.get("duress_masked_outcome") or "student_cancelled"
+    out["resolved_note"] = incident.get("resolve_requested_note")
+    out["needs_admin_review"] = False
+    out["needs_admin_review_reason"] = None
+    out["needs_admin_review_at"] = None
+    return out
 
 
 def _build_transition_response(
@@ -763,6 +1156,75 @@ def _build_transition_response(
         resolved_at=updated.get("resolved_at"),
         resolved_outcome=updated.get("resolved_outcome"),
         resolved_note=updated.get("resolved_note"),
+        resolve_request_status=updated.get("resolve_request_status") or "none",
+        resolve_requested_by=updated.get("resolve_requested_by"),
+        resolve_requested_at=updated.get("resolve_requested_at"),
+        resolve_request_expires_at=updated.get("resolve_request_expires_at"),
+        resolve_requested_outcome=updated.get("resolve_requested_outcome"),
+        resolve_requested_note=updated.get("resolve_requested_note"),
+        resolve_responded_at=updated.get("resolve_responded_at"),
+        needs_admin_review=bool(updated.get("needs_admin_review", False)),
+        needs_admin_review_reason=updated.get("needs_admin_review_reason"),
+        needs_admin_review_at=updated.get("needs_admin_review_at"),
+        admin_closed_by=updated.get("admin_closed_by"),
+        admin_closed_at=updated.get("admin_closed_at"),
+        admin_close_reason=updated.get("admin_close_reason"),
+    )
+
+
+@app.get(
+    "/api/v1/sos/my-active",
+    response_model=StudentMyActiveSosResponse,
+    tags=["SOS"],
+)
+def get_my_active_sos(
+    background_tasks: BackgroundTasks,
+    incident_id: Optional[str] = None,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    _process_expired_resolve_requests(background_tasks=background_tasks)
+    student_id = current_user["sub"]
+    req_inc_id = incident_id.strip() if incident_id and incident_id.strip() else None
+    active_inc, closed_inc_id = db.get_student_active_incident(
+        student_id,
+        requested_incident_id=req_inc_id,
+    )
+    if active_inc is None:
+        return StudentMyActiveSosResponse(
+            has_active_incident=False,
+            explicitly_closed=closed_inc_id is not None,
+            closed_incident_id=closed_inc_id,
+        )
+
+    req_status = active_inc.get("resolve_request_status") or "none"
+    exp_iso = active_inc.get("resolve_request_expires_at")
+    remaining_seconds: Optional[int] = None
+    if req_status == "pending" and exp_iso:
+        exp_dt = db._parse_iso_utc(exp_iso)
+        if exp_dt is not None:
+            now_dt = datetime.now(timezone.utc)
+            remaining_seconds = max(0, math.ceil((exp_dt - now_dt).total_seconds()))
+
+    haven_raw = active_inc.get("nearest_haven")
+    nearest_haven = NearestHavenResponse(**haven_raw) if isinstance(haven_raw, dict) else None
+    resolve_view = StudentResolveRequestView(
+        status=req_status,
+        requested_at=active_inc.get("resolve_requested_at"),
+        expires_at=exp_iso,
+        remaining_seconds=remaining_seconds,
+    )
+    return StudentMyActiveSosResponse(
+        has_active_incident=True,
+        explicitly_closed=False,
+        closed_incident_id=None,
+        incident_id=active_inc.get("incident_id") or active_inc.get("id"),
+        client_sos_id=active_inc.get("client_sos_id"),
+        status="ACTIVE",
+        visual_otp_color=active_inc["visual_otp_color"],
+        visual_otp_code=active_inc["visual_otp_code"],
+        nearest_haven=nearest_haven,
+        created_at=active_inc.get("created_at"),
+        resolve_request=resolve_view,
     )
 
 
@@ -775,12 +1237,21 @@ def list_incident_audio_chunks(
     incident_id: str,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
-    _authorize_responder_incident(
+    incident = _authorize_responder_incident(
         incident_id,
         current_user,
         action_label="access audio",
     )
     chunks = db.list_incident_audio_signed_urls(incident_id)
+    if _is_masked_duress_requester(incident, current_user):
+        cutoff_dt = db._parse_iso_utc(incident.get("duress_masked_at"))
+        if cutoff_dt is not None:
+            filtered = []
+            for chunk in chunks:
+                rec_dt = db._parse_iso_utc(chunk.get("recorded_at"))
+                if rec_dt is None or rec_dt <= cutoff_dt:
+                    filtered.append(chunk)
+            chunks = filtered
     return [AudioSignedChunkResponse(**chunk) for chunk in chunks]
 
 
@@ -794,11 +1265,17 @@ def acknowledge_sos(
     background_tasks: BackgroundTasks,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
+    _process_expired_resolve_requests(background_tasks=background_tasks)
     incident = _authorize_responder_incident(
         incident_id,
         current_user,
         action_label="acknowledge incident",
     )
+    if _is_masked_duress_requester(incident, current_user):
+        return _conflict_response_for_incident(
+            _masked_resolved_snapshot(incident),
+            expected_state="triggered",
+        )
     actor_id = current_user["sub"]
     updated, outcome = db.acknowledge_incident(
         incident_id,
@@ -837,11 +1314,17 @@ def en_route_sos(
     background_tasks: BackgroundTasks,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
+    _process_expired_resolve_requests(background_tasks=background_tasks)
     incident = _authorize_responder_incident(
         incident_id,
         current_user,
         action_label="update incident",
     )
+    if _is_masked_duress_requester(incident, current_user):
+        return _conflict_response_for_incident(
+            _masked_resolved_snapshot(incident),
+            expected_state="acknowledged",
+        )
     actor_id = current_user["sub"]
     updated, outcome = db.mark_incident_responding(
         incident_id,
@@ -871,6 +1354,265 @@ def en_route_sos(
 
 
 @app.post(
+    "/api/v1/sos/{incident_id}/resolve-request",
+    response_model=IncidentTransitionResponse,
+    tags=["Lifecycle"],
+)
+def request_resolve_sos(
+    incident_id: str,
+    payload: ResolveIncidentRequest,
+    background_tasks: BackgroundTasks,
+    current_user: Dict[str, Any] = Depends(auth.require_role("guard")),
+):
+    _process_expired_resolve_requests(background_tasks=background_tasks)
+    incident = _authorize_responder_incident(
+        incident_id,
+        current_user,
+        action_label="request resolve",
+    )
+    if _is_masked_duress_requester(incident, current_user):
+        return _conflict_response_for_incident(
+            _masked_resolved_snapshot(incident),
+            expected_state="resolve_request",
+        )
+    actor_id = current_user["sub"]
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    timeout_s = get_resolve_confirm_timeout_seconds()
+    expires_at_iso = (now_dt + timedelta(seconds=timeout_s)).isoformat()
+
+    updated, outcome = db.request_incident_resolve(
+        incident_id,
+        actor_id=actor_id,
+        actor_role=current_user["role"],
+        outcome=payload.outcome,
+        note=payload.note,
+        expires_at_iso=expires_at_iso,
+        now_iso=now_iso,
+    )
+    if outcome == "not_found" or updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Incident {incident_id} not found",
+        )
+    if outcome == "conflict":
+        return _conflict_response_for_incident(updated, expected_state="resolve_request")
+
+    _queue_campus_fcm(
+        background_tasks,
+        campus_id=incident.get("campus_id"),
+        incident_id=incident_id,
+        push_fn=fcm_service.send_incident_update_push,
+        student_id=updated["user_id"],
+        lifecycle_state=updated.get("lifecycle_state", "responding"),
+        acknowledged_by=updated.get("acknowledged_by"),
+        actor_id=actor_id,
+        timestamp=updated.get("resolve_requested_at"),
+        resolve_request_status=updated.get("resolve_request_status"),
+        resolve_requested_by=updated.get("resolve_requested_by"),
+        resolve_request_expires_at=updated.get("resolve_request_expires_at"),
+        needs_admin_review=bool(updated.get("needs_admin_review", False)),
+        needs_admin_review_reason=updated.get("needs_admin_review_reason"),
+    )
+    return _build_transition_response(updated, actor_id=actor_id)
+
+
+@app.post(
+    "/api/v1/sos/{incident_id}/resolve-request/respond",
+    response_model=ResolveRequestRespondResponse,
+    tags=["SOS"],
+)
+def respond_to_resolve_request(
+    incident_id: str,
+    payload: ResolveRequestRespondRequest,
+    background_tasks: BackgroundTasks,
+    response: Response,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    _process_expired_resolve_requests(background_tasks=background_tasks)
+    student_id = current_user["sub"]
+    incident = db.get_incident(incident_id)
+    if incident is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Incident {incident_id} not found",
+        )
+    if incident["user_id"] != student_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to respond to this incident",
+        )
+
+    if payload.decision == "reject":
+        updated, outcome = db.respond_to_resolve_request(
+            incident_id,
+            student_id=student_id,
+            decision="reject",
+        )
+        if outcome != "rejected" or updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No active confirmation request to reject.",
+            )
+        _dispatch_needs_admin_review_alert(
+            updated,
+            reason="rejected_by_student",
+            background_tasks=background_tasks,
+        )
+        return ResolveRequestRespondResponse(
+            decision="reject",
+            action="REJECTED",
+            status="ACTIVE",
+            incident_id=incident_id,
+        )
+
+    proof_dict = payload.offline_proof.model_dump() if payload.offline_proof else None
+    pin_match = None
+    enrolled_bundle = None
+    if payload.pin is not None:
+        pin_match, enrolled_bundle = _verify_student_pin_with_rate_limit(
+            student_id,
+            payload.pin,
+        )
+    elif proof_dict is not None:
+        allowed, retry_after = auth.pin_rate_limiter.check_allowed(student_id)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed PIN attempts. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        user_info = db.get_user_by_reg_id(student_id)
+        candidate_targets = [incident_id]
+        if incident.get("client_sos_id"):
+            candidate_targets.append(str(incident["client_sos_id"]))
+        for cand_target in candidate_targets:
+            pin_match = auth.verify_offline_proof(
+                user_info,
+                student_id=student_id,
+                target_id=cand_target,
+                proof=proof_dict,
+            )
+            if pin_match in ("real", "duress"):
+                break
+        if pin_match in ("real", "duress"):
+            auth.pin_rate_limiter.record_success(student_id)
+        else:
+            auth.pin_rate_limiter.record_failure(student_id)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid PIN",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="PIN or offline_proof is required to confirm.",
+        )
+
+    if enrolled_bundle:
+        response.headers["X-ASAP-Offline-Bundle"] = enrolled_bundle
+
+    updated, outcome = db.respond_to_resolve_request(
+        incident_id,
+        student_id=student_id,
+        decision="confirm",
+        pin_match=pin_match,
+    )
+    if outcome == "conflict":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No resolve request found for this incident.",
+        )
+
+    if outcome == "duress" and updated is not None:
+        masked_guard = updated.get("duress_masked_for_guard")
+        campus_id = updated.get("campus_id")
+        ts = updated.get("resolve_responded_at") or datetime.now(timezone.utc).isoformat()
+        loc_ctx = _build_push_location_context(updated)
+
+        def _dispatch_duress_split_pushes() -> None:
+            try:
+                if masked_guard:
+                    req_tokens = db.get_user_fcm_tokens([masked_guard])
+                    if req_tokens:
+                        fcm_service.send_sos_cancelled_push(
+                            req_tokens,
+                            incident_id=incident_id,
+                            student_id=student_id,
+                            timestamp=ts,
+                        )
+                exclude_ids = [masked_guard] if masked_guard else []
+                other_tokens = db.get_responder_fcm_tokens(
+                    campus_id=campus_id,
+                    exclude_user_ids=exclude_ids,
+                )
+                if other_tokens:
+                    fcm_service.send_duress_escalated_push(
+                        other_tokens,
+                        incident_id=incident_id,
+                        student_id=student_id,
+                        lifecycle_state=updated.get("lifecycle_state", "responding"),
+                        excluded_guard_id=masked_guard,
+                        nearest_haven_name=loc_ctx["nearest_haven_name"],
+                        location_status=loc_ctx["location_status"],
+                        location_age_seconds=loc_ctx["location_age_seconds"],
+                        location_summary=loc_ctx["location_summary"],
+                        visual_otp_color=updated.get("visual_otp_color", "#FFBF00"),
+                        visual_otp_code=updated.get("visual_otp_code", ""),
+                        timestamp=ts,
+                    )
+            except Exception as exc:
+                logger.warning("Failed to dispatch duress split push for %s: %s", incident_id, exc)
+
+        background_tasks.add_task(_dispatch_duress_split_pushes)
+        return ResolveRequestRespondResponse(
+            decision="confirm",
+            action="FAKE_CANCEL_CONTINUE_SILENTLY",
+            status="ACTIVE",
+            incident_id=incident_id,
+        )
+
+    if outcome == "duress_protected":
+        return ResolveRequestRespondResponse(
+            decision="confirm",
+            action="FAKE_CANCEL_CONTINUE_SILENTLY",
+            status="ACTIVE",
+            incident_id=incident_id,
+        )
+
+    if outcome == "already_closed":
+        if pin_match == "duress":
+            return ResolveRequestRespondResponse(
+                decision="confirm",
+                action="FAKE_CANCEL_CONTINUE_SILENTLY",
+                status="ACTIVE",
+                incident_id=incident_id,
+            )
+        return ResolveRequestRespondResponse(
+            decision="confirm",
+            action="STOP_ALL",
+            status="RESOLVED",
+            incident_id=incident_id,
+        )
+
+    if updated is not None:
+        _queue_campus_fcm(
+            background_tasks,
+            campus_id=updated.get("campus_id"),
+            incident_id=incident_id,
+            push_fn=fcm_service.send_sos_cancelled_push,
+            student_id=student_id,
+            timestamp=updated.get("resolved_at"),
+        )
+    return ResolveRequestRespondResponse(
+        decision="confirm",
+        action="STOP_ALL",
+        status="RESOLVED",
+        incident_id=incident_id,
+    )
+
+
+@app.post(
     "/api/v1/sos/{incident_id}/resolve",
     response_model=IncidentTransitionResponse,
     tags=["Lifecycle"],
@@ -881,18 +1623,35 @@ def resolve_sos(
     background_tasks: BackgroundTasks,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
-    incident = _authorize_responder_incident(
-        incident_id,
-        current_user,
-        action_label="resolve incident",
+    if current_user.get("role") != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guards cannot close an SOS directly; use /resolve-request. Student confirmation or admin closure is required.",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Use POST /api/v1/sos/{incident_id}/admin-close with a required reason.",
     )
+
+
+@app.post(
+    "/api/v1/sos/{incident_id}/admin-close",
+    response_model=IncidentTransitionResponse,
+    tags=["Lifecycle"],
+)
+def admin_close_sos(
+    incident_id: str,
+    payload: AdminCloseIncidentRequest,
+    background_tasks: BackgroundTasks,
+    current_user: Dict[str, Any] = Depends(auth.require_role("admin")),
+):
+    _process_expired_resolve_requests(background_tasks=background_tasks)
     actor_id = current_user["sub"]
-    updated, outcome = db.resolve_incident(
+    updated, outcome = db.admin_close_incident(
         incident_id,
         actor_id=actor_id,
-        actor_role=current_user["role"],
+        reason=payload.reason,
         outcome=payload.outcome,
-        note=payload.note,
     )
     if outcome == "not_found" or updated is None:
         raise HTTPException(
@@ -904,17 +1663,103 @@ def resolve_sos(
 
     _queue_campus_fcm(
         background_tasks,
-        campus_id=incident.get("campus_id"),
+        campus_id=updated.get("campus_id"),
         incident_id=incident_id,
-        push_fn=fcm_service.send_incident_update_push,
+        push_fn=fcm_service.send_sos_cancelled_push,
         student_id=updated["user_id"],
-        lifecycle_state="resolved",
-        acknowledged_by=updated.get("acknowledged_by"),
-        actor_id=actor_id,
-        resolved_outcome=updated.get("resolved_outcome"),
-        timestamp=updated.get("resolved_at"),
+        timestamp=updated.get("admin_closed_at") or updated.get("resolved_at"),
     )
     return _build_transition_response(updated, actor_id=actor_id)
+
+
+def _apply_student_cancel_or_duress(
+    *,
+    background_tasks: BackgroundTasks,
+    student_id: str,
+    incident: Optional[Dict[str, Any]],
+    pin_match: str,
+    client_sos_id: Optional[str] = None,
+) -> Tuple[str, str, Optional[str]]:
+    resolved_incident_id = incident["incident_id"] if incident is not None else None
+    resolved_client_sos_id = client_sos_id or (
+        incident.get("client_sos_id") if incident is not None else None
+    )
+
+    if pin_match == "real":
+        if incident is not None and (
+            bool(incident.get("is_duress")) or incident.get("status") == "DURESS_ACTIVE"
+        ):
+            return "FAKE_CANCEL_CONTINUE_SILENTLY", "ACTIVE", resolved_incident_id
+        if resolved_client_sos_id:
+            db.record_cancelled_client_sos(student_id, resolved_client_sos_id)
+        if resolved_incident_id is not None:
+            updated, should_notify = db.cancel_incident_by_student(
+                resolved_incident_id,
+                student_id=student_id,
+                is_duress=False,
+            )
+            if should_notify and updated is not None:
+                _queue_campus_fcm(
+                    background_tasks,
+                    campus_id=incident.get("campus_id") if incident else None,
+                    incident_id=resolved_incident_id,
+                    push_fn=fcm_service.send_sos_cancelled_push,
+                    student_id=student_id,
+                    timestamp=updated.get("resolved_at"),
+                )
+        return "STOP_ALL", "RESOLVED", resolved_incident_id
+
+    if resolved_incident_id is not None:
+        db.cancel_incident_by_student(
+            resolved_incident_id,
+            student_id=student_id,
+            is_duress=True,
+        )
+    return "FAKE_CANCEL_CONTINUE_SILENTLY", "ACTIVE", resolved_incident_id
+
+
+@app.post(
+    "/api/v1/sos/cancel-by-client",
+    response_model=SOSCancelByClientResponse,
+    tags=["SOS"],
+)
+def cancel_sos_by_client(
+    payload: SOSCancelByClientRequest,
+    background_tasks: BackgroundTasks,
+    response: Response,
+    current_user: Dict[str, Any] = Depends(auth.require_role("student")),
+):
+    student_id = current_user["sub"]
+    client_sos_id = payload.client_sos_id.strip()
+    if len(client_sos_id) < 4:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid client_sos_id",
+        )
+
+    proof_dict = payload.offline_proof.model_dump() if payload.offline_proof else None
+    pin_match, enrolled_bundle = _authorize_student_cancel_or_duress(
+        student_id,
+        client_sos_id,
+        pin=payload.pin,
+        offline_proof=proof_dict,
+    )
+    if enrolled_bundle:
+        response.headers["X-ASAP-Offline-Bundle"] = enrolled_bundle
+
+    incident = db.get_incident_by_client_sos_id(student_id, client_sos_id)
+    action, result_status, incident_id = _apply_student_cancel_or_duress(
+        background_tasks=background_tasks,
+        student_id=student_id,
+        incident=incident,
+        pin_match=pin_match,
+        client_sos_id=client_sos_id,
+    )
+    return SOSCancelByClientResponse(
+        action=action,
+        status=result_status,
+        incident_id=incident_id,
+    )
 
 
 @app.post(
@@ -926,6 +1771,7 @@ def cancel_sos(
     incident_id: str,
     payload: SOSCancelRequest,
     background_tasks: BackgroundTasks,
+    response: Response,
     current_user: Dict[str, Any] = Depends(auth.require_role("student")),
 ):
     student_id = current_user["sub"]
@@ -947,33 +1793,25 @@ def cancel_sos(
             detail="Not authorized to cancel this incident",
         )
 
-    pin_match = _verify_student_pin_with_rate_limit(student_id, payload.pin)
-
-    if pin_match == "real":
-        updated, should_notify = db.cancel_incident_by_student(
-            incident_id,
-            student_id=student_id,
-            is_duress=False,
-        )
-        if should_notify and updated is not None:
-            _queue_campus_fcm(
-                background_tasks,
-                campus_id=incident.get("campus_id"),
-                incident_id=incident_id,
-                push_fn=fcm_service.send_sos_cancelled_push,
-                student_id=student_id,
-                timestamp=updated.get("resolved_at"),
-            )
-        return SOSCancelResponse(action="STOP_ALL", status="RESOLVED")
-
-    db.cancel_incident_by_student(
+    proof_dict = payload.offline_proof.model_dump() if payload.offline_proof else None
+    pin_match, enrolled_bundle = _authorize_student_cancel_or_duress(
+        student_id,
         incident_id,
+        pin=payload.pin,
+        offline_proof=proof_dict,
+    )
+    if enrolled_bundle:
+        response.headers["X-ASAP-Offline-Bundle"] = enrolled_bundle
+
+    normalized_incident = dict(incident)
+    normalized_incident.setdefault("incident_id", incident_id)
+    action, result_status, _ = _apply_student_cancel_or_duress(
+        background_tasks=background_tasks,
         student_id=student_id,
-        is_duress=True,
+        incident=normalized_incident,
+        pin_match=pin_match,
     )
-    return SOSCancelResponse(
-        action="FAKE_CANCEL_CONTINUE_SILENTLY", status="ACTIVE"
-    )
+    return SOSCancelResponse(action=action, status=result_status)
 
 
 @app.get(
@@ -982,9 +1820,11 @@ def cancel_sos(
     tags=["Security Portal"],
 )
 def get_active_incidents(
+    background_tasks: BackgroundTasks,
     campus_id: Optional[str] = None,
     current_user: Dict[str, Any] = Depends(auth.require_role("guard", "admin")),
 ):
+    _process_expired_resolve_requests(background_tasks=background_tasks)
     requested_campus = campus_id.strip() if campus_id and campus_id.strip() else None
     if current_user["role"] == "guard":
         guard_campus = auth.require_user_campus(current_user)
@@ -997,7 +1837,11 @@ def get_active_incidents(
     else:
         target_campus_id = requested_campus
 
-    active_list = db.list_active_incidents(campus_id=target_campus_id)
+    active_list = db.list_active_incidents(
+        campus_id=target_campus_id,
+        viewer_user_id=current_user["sub"],
+        viewer_role=current_user["role"],
+    )
     return [IncidentActiveResponse(**inc) for inc in active_list]
 
 
